@@ -14,7 +14,13 @@ const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
 const archiver = require('archiver');
 const { Pool } = require('pg');
-const { S3Client, GetObjectCommand, ListObjectsV2Command } = require('@aws-sdk/client-s3');
+const {
+    S3Client,
+    GetObjectCommand,
+    PutObjectCommand,
+    DeleteObjectCommand,
+    ListObjectsV2Command
+} = require('@aws-sdk/client-s3');
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
 
@@ -261,6 +267,7 @@ const SHOP_GOOGLE_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const REGISTRATION_DAILY_ACCOUNT_LIMIT = 5;
 const RESET_OTP_TTL_MS = 15 * 60 * 1000;
 
 const TG_OTP_TTL_MS = 5 * 60 * 1000;
@@ -677,6 +684,12 @@ function hashShopGoogleValue(value) {
     return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function hashRegistrationIp(ipAddress) {
+    const ip = String(ipAddress || '').trim().toLowerCase();
+    if (!ip) throw new Error('Không xác định được IP đăng ký.');
+    return crypto.createHmac('sha256', JWT_SECRET).update(ip, 'utf8').digest('hex');
+}
+
 function timingSafeHashEquals(left, right) {
     if (typeof left !== 'string' || typeof right !== 'string' ||
         !/^[a-f0-9]{64}$/.test(left) || !/^[a-f0-9]{64}$/.test(right)) {
@@ -912,6 +925,27 @@ async function initDB() {
     }
 }
 
+async function initRegistrationIpLimits() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS registration_ip_limits (
+                ip_hash VARCHAR(64) PRIMARY KEY,
+                registration_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                daily_registrations SMALLINT NOT NULL DEFAULT 0,
+                locked_at TIMESTAMPTZ
+            )
+        `);
+        await pool.query(`
+            DELETE FROM registration_ip_limits
+            WHERE locked_at IS NULL AND registration_date < CURRENT_DATE
+        `);
+    } catch (error) {
+        console.error('❌ Không thể khởi tạo giới hạn đăng ký theo IP:', error.message);
+        throw error;
+    }
+}
+
 async function initTuTienCheckinHistory() {
     if (!pool) return;
     try {
@@ -927,6 +961,147 @@ async function initTuTienCheckinHistory() {
         console.error('❌ Không thể khởi tạo lịch sử điểm danh tu vi:', error.message);
         throw error;
     }
+}
+
+async function initForumTables() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_threads (
+            id BIGSERIAL PRIMARY KEY,
+            title VARCHAR(160) NOT NULL,
+            body_html TEXT NOT NULL,
+            category VARCHAR(80) NOT NULL,
+            author_username VARCHAR(100) NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected', 'hidden', 'deleted')),
+            moderation_note TEXT,
+            reviewed_by VARCHAR(100),
+            reviewed_at TIMESTAMPTZ,
+            is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+            is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            views_count BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            deleted_at TIMESTAMPTZ
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_replies (
+            id BIGSERIAL PRIMARY KEY,
+            thread_id BIGINT NOT NULL REFERENCES public.forum_threads(id) ON DELETE CASCADE,
+            body_html TEXT NOT NULL,
+            author_username VARCHAR(100) NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'approved'
+                CHECK (status IN ('approved', 'hidden', 'deleted')),
+            moderation_note TEXT,
+            reviewed_by VARCHAR(100),
+            reviewed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            deleted_at TIMESTAMPTZ
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_reactions (
+            id BIGSERIAL PRIMARY KEY,
+            target_type VARCHAR(10) NOT NULL CHECK (target_type IN ('thread', 'reply')),
+            target_id BIGINT NOT NULL,
+            username VARCHAR(100) NOT NULL,
+            emoji VARCHAR(16) NOT NULL DEFAULT '👍',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`ALTER TABLE public.forum_threads
+        ADD COLUMN IF NOT EXISTS moderation_note TEXT,
+        ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(100),
+        ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ`);
+    await pool.query(`ALTER TABLE public.forum_replies
+        ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'approved',
+        ADD COLUMN IF NOT EXISTS moderation_note TEXT,
+        ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(100),
+        ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ`);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_notifications (
+            id BIGSERIAL PRIMARY KEY,
+            recipient_username VARCHAR(100) NOT NULL,
+            actor_username VARCHAR(100),
+            thread_id BIGINT REFERENCES public.forum_threads(id) ON DELETE CASCADE,
+            reply_id BIGINT REFERENCES public.forum_replies(id) ON DELETE CASCADE,
+            notification_type VARCHAR(24) NOT NULL
+                CHECK (notification_type IN ('reply', 'reaction', 'approved', 'rejected', 'hidden')),
+            message TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            read_at TIMESTAMPTZ
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_reports (
+            id BIGSERIAL PRIMARY KEY,
+            target_type VARCHAR(10) NOT NULL CHECK (target_type IN ('thread', 'reply')),
+            target_id BIGINT NOT NULL,
+            thread_id BIGINT REFERENCES public.forum_threads(id) ON DELETE CASCADE,
+            reporter_username VARCHAR(100) NOT NULL,
+            reason TEXT NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'reviewed', 'dismissed')),
+            admin_note TEXT,
+            reviewed_by VARCHAR(100),
+            reviewed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_ads (
+            id BIGSERIAL PRIMARY KEY,
+            username VARCHAR(100) NOT NULL,
+            target_url TEXT NOT NULL,
+            banner_url TEXT,
+            days INTEGER NOT NULL CHECK (days BETWEEN 1 AND 365),
+            status VARCHAR(20) NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+            admin_note TEXT,
+            reviewed_by VARCHAR(100),
+            reviewed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_moderation_log (
+            id BIGSERIAL PRIMARY KEY,
+            target_type VARCHAR(10) NOT NULL CHECK (target_type IN ('thread', 'reply', 'ad', 'report')),
+            target_id BIGINT NOT NULL,
+            action VARCHAR(24) NOT NULL,
+            note TEXT,
+            admin_username VARCHAR(100) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_threads_feed_idx
+        ON public.forum_threads (status, category, is_pinned DESC, last_activity_at DESC)
+        WHERE deleted_at IS NULL`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_threads_author_idx
+        ON public.forum_threads (LOWER(author_username), created_at DESC)
+        WHERE deleted_at IS NULL`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_replies_thread_idx
+        ON public.forum_replies (thread_id, created_at ASC)
+        WHERE deleted_at IS NULL`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_replies_author_idx
+        ON public.forum_replies (LOWER(author_username), created_at DESC)
+        WHERE deleted_at IS NULL`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_replies_moderation_idx
+        ON public.forum_replies (status, created_at DESC)
+        WHERE deleted_at IS NULL`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS forum_reactions_one_per_user_idx
+        ON public.forum_reactions (target_type, target_id, LOWER(username))`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_notifications_unread_idx
+        ON public.forum_notifications (LOWER(recipient_username), read_at, created_at DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_reports_queue_idx
+        ON public.forum_reports (status, created_at DESC)`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS forum_reports_one_open_report_idx
+        ON public.forum_reports (target_type, target_id, LOWER(reporter_username))
+        WHERE status = 'open'`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS forum_ads_queue_idx
+        ON public.forum_ads (status, created_at DESC)`);
 }
 
 async function migratePlaintextPasswords() {
@@ -1506,6 +1681,25 @@ const registrationAccountLimiter = rateLimit({
         error: 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.'
     }
 });
+async function checkRegistrationIpLock(req, res, next) {
+    try {
+        const ipHash = hashRegistrationIp(req.ip);
+        const { rowCount } = await pool.query(
+            'SELECT 1 FROM registration_ip_limits WHERE ip_hash = $1 AND locked_at IS NOT NULL',
+            [ipHash]
+        );
+        if (rowCount > 0) {
+            return res.status(403).json({
+                success: false,
+                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
+                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
+            });
+        }
+        return next();
+    } catch (error) {
+        return next(error);
+    }
+}
 const shopGoogleChallengeLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 20,
@@ -1543,7 +1737,7 @@ const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
     ...(FRONTEND_URL_1 ? [FRONTEND_URL_1] : []),
     'https://buyoptimizertc.infinityfreeapp.com',
-    'https://tcsmmo.infinityfreeapp.com',
+    'https://cqtmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'http://localhost:3000',
@@ -2898,7 +3092,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
    SECTION 28: USER AUTH (Register / Login / Reset)
    ═══════════════════════════════════════════════════════════════════════════ */
 
-app.post('/api/send-otp', registrationOtpLimiter, async (req, res) => {
+app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, async (req, res) => {
     try {
         const { email } = req.body || {};
         if (!email || !isValidEmail(email)) {
@@ -2972,7 +3166,7 @@ app.post('/api/send-register-otp', (req, res, next) => {
     app._router.handle(req, res, next);
 });
 
-app.post('/api/register', registrationAccountLimiter, async (req, res) => {
+app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, async (req, res) => {
     let client;
     let transactionOpen = false;
     try {
@@ -3035,6 +3229,55 @@ app.post('/api/register', registrationAccountLimiter, async (req, res) => {
         client = await pool.connect();
         await client.query('BEGIN');
         transactionOpen = true;
+
+        const registrationIpHash = hashRegistrationIp(req.ip);
+        await client.query(
+            `INSERT INTO registration_ip_limits (ip_hash, registration_date, daily_registrations)
+             VALUES ($1, CURRENT_DATE, 0)
+             ON CONFLICT (ip_hash) DO NOTHING`,
+            [registrationIpHash]
+        );
+        await client.query(
+            `UPDATE registration_ip_limits
+             SET registration_date = CURRENT_DATE, daily_registrations = 0
+             WHERE ip_hash = $1
+               AND registration_date < CURRENT_DATE
+               AND locked_at IS NULL`,
+            [registrationIpHash]
+        );
+        const { rows: ipLimitRows } = await client.query(
+            `SELECT daily_registrations, locked_at
+             FROM registration_ip_limits
+             WHERE ip_hash = $1
+             FOR UPDATE`,
+            [registrationIpHash]
+        );
+        const ipLimit = ipLimitRows[0];
+        if (!ipLimit) throw new Error('Không thể khóa bản ghi giới hạn đăng ký theo IP.');
+        if (ipLimit.locked_at) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(403).json({
+                success: false,
+                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
+                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
+            });
+        }
+        if (ipLimit.daily_registrations >= REGISTRATION_DAILY_ACCOUNT_LIMIT) {
+            await client.query(
+                `UPDATE registration_ip_limits
+                 SET locked_at = COALESCE(locked_at, NOW())
+                 WHERE ip_hash = $1`,
+                [registrationIpHash]
+            );
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return res.status(403).json({
+                success: false,
+                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
+                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
+            });
+        }
 
         const { rows: dup } = await client.query(
             'SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)',
@@ -3103,6 +3346,26 @@ app.post('/api/register', registrationAccountLimiter, async (req, res) => {
              VALUES ($1, $2, NOW(), NOW(), $3)`,
             [usernameTrim, sessionToken, expiresAt]
         );
+        const { rowCount: updatedIpLimitCount } = await client.query(
+            `UPDATE registration_ip_limits
+             SET daily_registrations = CASE
+                     WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1
+                     ELSE 1
+                 END,
+                 registration_date = CURRENT_DATE,
+                 locked_at = CASE
+                     WHEN (CASE
+                         WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1
+                         ELSE 1
+                     END) >= $2 THEN NOW()
+                     ELSE locked_at
+                 END
+             WHERE ip_hash = $1 AND locked_at IS NULL`,
+            [registrationIpHash, REGISTRATION_DAILY_ACCOUNT_LIMIT]
+        );
+        if (updatedIpLimitCount !== 1) {
+            throw new Error('Không cập nhật được số lượt đăng ký theo IP.');
+        }
         await client.query('COMMIT');
         transactionOpen = false;
 
@@ -3306,10 +3569,48 @@ const TUVI_REALMS = [
     { id: 'do-kiep', name: 'Độ Kiếp', threshold: 17976, frames: [17976, 18976, 19976, 20976, 21976, 22976] }
 ];
 const TUVI_DAILY_REWARD = 10;
+const TUVI_STREAK_REWARD_STEP = 2;
+const TUVI_STREAK_REWARD_CAP = 20;
+const TUVI_WEEKLY_STREAK_REWARD = 30;
+
+function getTuViCheckinReward(streakDay) {
+    const day = Number.isFinite(Number(streakDay))
+        ? Math.max(1, Math.floor(Number(streakDay)))
+        : 1;
+    const streakBonus = Math.min((day - 1) * TUVI_STREAK_REWARD_STEP, TUVI_STREAK_REWARD_CAP);
+    const weeklyBonus = day % 7 === 0 ? TUVI_WEEKLY_STREAK_REWARD : 0;
+    return TUVI_DAILY_REWARD + streakBonus + weeklyBonus;
+}
+
+function getTuViCheckinRewardSchedule(streakDays, checkedToday) {
+    const displayedStreakDay = checkedToday
+        ? Math.max(1, streakDays)
+        : Math.max(1, streakDays + 1);
+    const firstStreakDay = Math.floor((displayedStreakDay - 1) / 7) * 7 + 1;
+    return Array.from({ length: 7 }, (_, index) =>
+        getTuViCheckinReward(firstStreakDay + index)
+    );
+}
 
 function getTuViRealm(points) {
     return TUVI_REALMS.reduce((realm, candidate) =>
         points >= candidate.threshold ? candidate : realm, TUVI_REALMS[0]).name;
+}
+
+function getTuViProgress(points) {
+    let currentIndex = 0;
+    for (let index = 1; index < TUVI_REALMS.length; index += 1) {
+        if (points < TUVI_REALMS[index].threshold) break;
+        currentIndex = index;
+    }
+
+    const currentRealm = TUVI_REALMS[currentIndex];
+    const nextRealm = TUVI_REALMS[currentIndex + 1];
+    if (!nextRealm) return 100;
+
+    const progress = ((points - currentRealm.threshold) /
+        (nextRealm.threshold - currentRealm.threshold)) * 100;
+    return Math.min(100, Math.max(0, progress));
 }
 
 function getBestTuViFrame(points) {
@@ -3336,6 +3637,22 @@ function getEquippedTuViFrame(points, mode, realmId, frameIndex) {
         return { realmId: realm.id, frameIndex: index };
     }
     return getBestTuViFrame(points);
+}
+
+function getSocialTuViFrame(user) {
+    const points = Number(user.tu_vi_points);
+    const mode = ['auto', 'none', 'frame'].includes(user.equipped_frame_mode)
+        ? user.equipped_frame_mode
+        : 'auto';
+    const frameIndex = user.equipped_frame_index == null
+        ? null
+        : Number(user.equipped_frame_index);
+    return getEquippedTuViFrame(
+        Number.isFinite(points) && points >= 0 ? points : 0,
+        mode,
+        user.equipped_frame_realm,
+        frameIndex
+    );
 }
 
 app.get('/api/public/tu-tien/leaderboard', async (req, res) => {
@@ -3388,18 +3705,31 @@ app.get('/api/user/tu-tien', requireUserSession, async (req, res) => {
             [req.username]
         );
         const { rows } = await pool.query(
-            `SELECT points, streak_days, last_checkin_date, equipped_frame_mode,
+            `SELECT points, streak_days, equipped_frame_mode,
                     equipped_frame_realm, equipped_frame_index,
                     COALESCE(
                         last_checkin_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date,
                         FALSE
-                    ) AS checked_today
+                    ) AS checked_today,
+                    COALESCE(
+                        last_checkin_date = ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - 1),
+                        FALSE
+                    ) AS checked_yesterday,
+                    (SELECT COUNT(*)::int
+                     FROM user_cultivation_checkins
+                     WHERE username = $1) AS total_checkins
              FROM user_cultivation WHERE username = $1`,
             [req.username]
         );
         if (!rows.length) throw new Error('Tu Vi profile was not initialized.');
         const points = Number(rows[0].points);
-        const streakDays = Number(rows[0].streak_days);
+        const checkedToday = rows[0].checked_today === true;
+        const checkedYesterday = rows[0].checked_yesterday === true;
+        const storedStreakDays = Number(rows[0].streak_days);
+        const streakDays = checkedToday || checkedYesterday
+            ? Math.max(0, Number.isFinite(storedStreakDays) ? storedStreakDays : 0)
+            : 0;
+        const totalCheckins = Number(rows[0].total_checkins);
         const equippedFrameMode = ['auto', 'none', 'frame'].includes(rows[0].equipped_frame_mode)
             ? rows[0].equipped_frame_mode
             : 'auto';
@@ -3408,8 +3738,13 @@ app.get('/api/user/tu-tien', requireUserSession, async (req, res) => {
             data: {
                 points,
                 streakDays,
-                checkedToday: rows[0].checked_today === true,
-                todayReward: TUVI_DAILY_REWARD,
+                totalCheckins,
+                checkedToday,
+                checkedYesterday,
+                progressPercent: getTuViProgress(points),
+                todayReward: getTuViCheckinReward(checkedToday ? streakDays : streakDays + 1),
+                nextReward: getTuViCheckinReward(checkedToday ? streakDays + 1 : streakDays + 2),
+                streakRewards: getTuViCheckinRewardSchedule(streakDays, checkedToday),
                 realmName: getTuViRealm(points),
                 equippedFrame: {
                     mode: equippedFrameMode,
@@ -3491,7 +3826,8 @@ app.post('/api/user/tu-tien/check-in', requireUserSession, requireActiveUser, as
         const streakDays = profile.checked_yesterday
             ? Number(profile.streak_days) + 1
             : 1;
-        const points = Number(profile.points) + TUVI_DAILY_REWARD;
+        const todayReward = getTuViCheckinReward(streakDays);
+        const points = Number(profile.points) + todayReward;
         await client.query(
             `UPDATE user_cultivation
              SET points = $1, streak_days = $2,
@@ -3506,15 +3842,23 @@ app.post('/api/user/tu-tien/check-in', requireUserSession, requireActiveUser, as
              ON CONFLICT (username, checkin_date) DO NOTHING`,
             [req.username]
         );
+        const { rows: countRows } = await client.query(
+            'SELECT COUNT(*)::int AS total_checkins FROM user_cultivation_checkins WHERE username = $1',
+            [req.username]
+        );
+        const totalCheckins = Number(countRows[0].total_checkins);
         await client.query('COMMIT');
         return res.json({
             success: true,
-            pointsEarned: TUVI_DAILY_REWARD,
+            pointsEarned: todayReward,
             data: {
                 points,
                 streakDays,
+                totalCheckins,
                 checkedToday: true,
-                todayReward: TUVI_DAILY_REWARD,
+                todayReward,
+                nextReward: getTuViCheckinReward(streakDays + 1),
+                streakRewards: getTuViCheckinRewardSchedule(streakDays, true),
                 realmName: getTuViRealm(points),
                 frame: getEquippedTuViFrame(
                     points,
@@ -3667,11 +4011,51 @@ function getSocialRecordId(value) {
     return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
+function parseSocialImageAttachment(attachment) {
+    if (!attachment || typeof attachment !== 'object') return null;
+    const dataUrl = typeof attachment.dataUrl === 'string' ? attachment.dataUrl : '';
+    const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/i);
+    if (!match || match[2].length > Math.ceil(5 * 1024 * 1024 / 3) * 4) {
+        throw new Error('Ảnh phải là JPEG, PNG, WebP hoặc GIF và không vượt quá 5 MB.');
+    }
+
+    const mimeType = match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (!buffer.length || buffer.length > 5 * 1024 * 1024) {
+        throw new Error('Ảnh đính kèm không được vượt quá 5 MB.');
+    }
+
+    const signatureMatches = {
+        'image/jpeg': buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff,
+        'image/png': buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+        'image/gif': buffer.length >= 6 && /^GIF8[79]a$/.test(buffer.subarray(0, 6).toString('ascii')),
+        'image/webp': buffer.length >= 12 &&
+            buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    };
+    if (!signatureMatches[mimeType]) {
+        throw new Error('Nội dung ảnh không khớp với định dạng tệp.');
+    }
+
+    const extension = {
+        'image/jpeg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+        'image/gif': 'gif'
+    }[mimeType];
+    const originalName = typeof attachment.name === 'string' ? attachment.name : '';
+    const safeName = originalName
+        .replace(/[\\/]/g, '_')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(-120) || `image.${extension}`;
+    return { buffer, mimeType, name: safeName, extension };
+}
+
 function handleSocialApiError(res, error, action) {
-    if (error.code === '42P01') {
+    if (error.code === '42P01' || error.code === '42703') {
         return res.status(503).json({
             success: false,
-            error: 'Hộp thư chưa được khởi tạo. Vui lòng chạy migration Supabase mới nhất.'
+            error: 'Hộp thư chưa được cập nhật. Vui lòng chạy migration Supabase mới nhất.'
         });
     }
     console.error(`${action}:`, error);
@@ -3689,8 +4073,12 @@ app.get('/api/user/messages/users', requireUserSession, async (req, res) => {
         const search = `%${query}%`;
         const { rows } = await pool.query(
             `SELECT u.username, u.full_name, u.avatar_url, u.blue_tick_active,
-                    u.blue_tick_expires_at
+                    u.blue_tick_expires_at, cultivation.points AS tu_vi_points,
+                    cultivation.equipped_frame_mode, cultivation.equipped_frame_realm,
+                    cultivation.equipped_frame_index
              FROM public.users u
+             LEFT JOIN public.user_cultivation cultivation
+               ON LOWER(cultivation.username) = LOWER(u.username)
              WHERE LOWER(u.username) <> $1
                AND COALESCE(LOWER(u.status), 'active') <> 'banned'
                AND (u.username ILIKE $2 OR COALESCE(u.full_name, '') ILIKE $2)
@@ -3710,6 +4098,8 @@ app.get('/api/user/messages/users', requireUserSession, async (req, res) => {
                 username: user.username,
                 fullName: user.full_name || '',
                 avatar: user.avatar_url || '',
+                tuViFrame: getSocialTuViFrame(user),
+                tuViRealm: getTuViRealm(Number(user.tu_vi_points) || 0),
                 blueTickActive: Boolean(user.blue_tick_active) &&
                     user.blue_tick_expires_at &&
                     new Date(user.blue_tick_expires_at).getTime() > Date.now()
@@ -3725,8 +4115,13 @@ app.get('/api/user/messages/conversations', requireUserSession, async (req, res)
         const username = getSocialUsername(req.username);
         const { rows } = await pool.query(
             `SELECT c.id, u.username, u.full_name, u.avatar_url, u.blue_tick_active,
-                    u.blue_tick_expires_at, latest.body AS last_message,
-                    latest.created_at AS last_message_at,
+                    u.blue_tick_expires_at, cultivation.points AS tu_vi_points,
+                    cultivation.equipped_frame_mode, cultivation.equipped_frame_realm,
+                    cultivation.equipped_frame_index, latest.body AS last_message,
+                    latest.created_at AS last_message_at, latest.attachment_key,
+                    activity.last_activity,
+                    own_block.blocker_username IS NOT NULL AS blocked_by_me,
+                    other_block.blocker_username IS NOT NULL AS blocked_by_them,
                     (SELECT COUNT(*)::INTEGER
                      FROM public.direct_messages unread
                      WHERE unread.conversation_id = c.id
@@ -3738,18 +4133,32 @@ app.get('/api/user/messages/conversations', requireUserSession, async (req, res)
                     WHEN c.participant_one = $1 THEN c.participant_two
                     ELSE c.participant_one
                   END
+             LEFT JOIN public.user_cultivation cultivation
+               ON LOWER(cultivation.username) = LOWER(u.username)
+             LEFT JOIN public.user_blocks own_block
+               ON own_block.blocker_username = $1
+              AND own_block.blocked_username = LOWER(u.username)
+             LEFT JOIN public.user_blocks other_block
+               ON other_block.blocker_username = LOWER(u.username)
+              AND other_block.blocked_username = $1
              LEFT JOIN LATERAL (
-                 SELECT m.body, m.created_at
+                 SELECT MAX(s.last_activity) AS last_activity
+                 FROM sessions s
+                 WHERE LOWER(s.username) = LOWER(u.username)
+                   AND s.expires_at > NOW()
+             ) activity ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT m.body, m.created_at, m.attachment_key
                  FROM public.direct_messages m
                  WHERE m.conversation_id = c.id
                  ORDER BY m.id DESC
                  LIMIT 1
              ) latest ON TRUE
              WHERE (c.participant_one = $1 OR c.participant_two = $1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM public.user_blocks b
-                   WHERE (b.blocker_username = $1 AND b.blocked_username = LOWER(u.username))
-                      OR (b.blocker_username = LOWER(u.username) AND b.blocked_username = $1)
+               AND (
+                   CASE WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END IS NULL
+                   OR latest.created_at > CASE
+                       WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END
                )
              ORDER BY COALESCE(latest.created_at, c.updated_at) DESC
              LIMIT 100`,
@@ -3762,10 +4171,15 @@ app.get('/api/user/messages/conversations', requireUserSession, async (req, res)
                 username: conversation.username,
                 fullName: conversation.full_name || '',
                 avatar: conversation.avatar_url || '',
+                tuViFrame: getSocialTuViFrame(conversation),
+                tuViRealm: getTuViRealm(Number(conversation.tu_vi_points) || 0),
+                lastActivityAt: conversation.last_activity || null,
+                blockedByMe: Boolean(conversation.blocked_by_me),
+                blockedByThem: Boolean(conversation.blocked_by_them),
                 blueTickActive: Boolean(conversation.blue_tick_active) &&
                     conversation.blue_tick_expires_at &&
                     new Date(conversation.blue_tick_expires_at).getTime() > Date.now(),
-                lastMessage: conversation.last_message || '',
+                lastMessage: conversation.last_message || (conversation.attachment_key ? '📷 Hình ảnh' : ''),
                 lastMessageAt: conversation.last_message_at || null,
                 unreadCount: Number(conversation.unread_count) || 0
             }))
@@ -3787,10 +4201,21 @@ app.post('/api/user/messages/conversations', requireUserSession, requireActiveUs
 
     try {
         const { rows: users } = await pool.query(
-            `SELECT username, full_name, avatar_url, blue_tick_active, blue_tick_expires_at
-             FROM public.users
-             WHERE LOWER(username) = $1
-               AND COALESCE(LOWER(status), 'active') <> 'banned'
+            `SELECT u.username, u.full_name, u.avatar_url, u.blue_tick_active,
+                    u.blue_tick_expires_at, cultivation.points AS tu_vi_points,
+                    cultivation.equipped_frame_mode, cultivation.equipped_frame_realm,
+                    cultivation.equipped_frame_index, activity.last_activity
+             FROM public.users u
+             LEFT JOIN public.user_cultivation cultivation
+               ON LOWER(cultivation.username) = LOWER(u.username)
+             LEFT JOIN LATERAL (
+                 SELECT MAX(s.last_activity) AS last_activity
+                 FROM sessions s
+                 WHERE LOWER(s.username) = LOWER(u.username)
+                   AND s.expires_at > NOW()
+             ) activity ON TRUE
+             WHERE LOWER(u.username) = $1
+               AND COALESCE(LOWER(u.status), 'active') <> 'banned'
              LIMIT 1`,
             [targetUsername]
         );
@@ -3822,6 +4247,13 @@ app.post('/api/user/messages/conversations', requireUserSession, requireActiveUs
                 [participantOne, participantTwo]
             ));
         }
+        await pool.query(
+            `UPDATE public.direct_conversations
+             SET deleted_by_one_at = CASE WHEN participant_one = $2 THEN NULL ELSE deleted_by_one_at END,
+                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NULL ELSE deleted_by_two_at END
+             WHERE id = $1`,
+            [rows[0].id, ownUsername]
+        );
 
         const target = users[0];
         return res.json({
@@ -3831,6 +4263,11 @@ app.post('/api/user/messages/conversations', requireUserSession, requireActiveUs
                 username: target.username,
                 fullName: target.full_name || '',
                 avatar: target.avatar_url || '',
+                tuViFrame: getSocialTuViFrame(target),
+                tuViRealm: getTuViRealm(Number(target.tu_vi_points) || 0),
+                lastActivityAt: target.last_activity || null,
+                blockedByMe: false,
+                blockedByThem: false,
                 blueTickActive: Boolean(target.blue_tick_active) &&
                     target.blue_tick_expires_at &&
                     new Date(target.blue_tick_expires_at).getTime() > Date.now()
@@ -3838,6 +4275,26 @@ app.post('/api/user/messages/conversations', requireUserSession, requireActiveUs
         });
     } catch (error) {
         return handleSocialApiError(res, error, 'Mở hội thoại');
+    }
+});
+
+app.delete('/api/user/messages/conversations/:conversationId', requireUserSession, requireActiveUser, async (req, res) => {
+    const conversationId = getSocialRecordId(req.params.conversationId);
+    if (!conversationId) return res.status(400).json({ success: false, error: 'Hội thoại không hợp lệ.' });
+
+    try {
+        const username = getSocialUsername(req.username);
+        const { rowCount } = await pool.query(
+            `UPDATE public.direct_conversations
+             SET deleted_by_one_at = CASE WHEN participant_one = $2 THEN NOW() ELSE deleted_by_one_at END,
+                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NOW() ELSE deleted_by_two_at END
+             WHERE id = $1 AND (participant_one = $2 OR participant_two = $2)`,
+            [conversationId, username]
+        );
+        if (!rowCount) return res.status(404).json({ success: false, error: 'Không tìm thấy hội thoại.' });
+        return res.json({ success: true, message: 'Đã ẩn hội thoại khỏi hộp thư của bạn.' });
+    } catch (error) {
+        return handleSocialApiError(res, error, 'Ẩn hội thoại');
     }
 });
 
@@ -3877,7 +4334,8 @@ app.get('/api/user/messages/conversations/:conversationId/messages', requireUser
         }
 
         const { rows } = await client.query(
-            `SELECT id, sender_username, body, created_at, read_at
+            `SELECT id, sender_username, body, created_at, read_at,
+                    attachment_key, attachment_mime_type, attachment_name
              FROM public.direct_messages
              WHERE conversation_id = $1
                AND ($2::BIGINT IS NULL OR id < $2)
@@ -3906,6 +4364,10 @@ app.get('/api/user/messages/conversations/:conversationId/messages', requireUser
                 senderUsername: message.sender_username,
                 body: message.body,
                 createdAt: message.created_at,
+                attachment: message.attachment_key ? {
+                    mimeType: message.attachment_mime_type,
+                    name: message.attachment_name
+                } : null,
                 readAt: message.read_at || (messageIds.includes(String(message.id)) ? new Date().toISOString() : null)
             }))
         });
@@ -3926,20 +4388,32 @@ app.get('/api/user/messages/conversations/:conversationId/messages', requireUser
 app.post('/api/user/messages/conversations/:conversationId/messages', requireUserSession, requireActiveUser, async (req, res) => {
     const conversationId = getSocialRecordId(req.params.conversationId);
     const body = req.body && typeof req.body.body === 'string' ? req.body.body.trim() : '';
+    let attachment;
+    try {
+        attachment = parseSocialImageAttachment(req.body && req.body.attachment);
+    } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+    }
     if (!conversationId) return res.status(400).json({ success: false, error: 'Hội thoại không hợp lệ.' });
-    if (!body || body.length > 4000) {
-        return res.status(400).json({ success: false, error: 'Tin nhắn phải có từ 1 đến 4.000 ký tự.' });
+    if ((!body && !attachment) || body.length > 4000) {
+        return res.status(400).json({ success: false, error: 'Tin nhắn cần có nội dung hoặc một ảnh đính kèm; nội dung tối đa 4.000 ký tự.' });
+    }
+    if (attachment && !process.env.R2_BUCKET_NAME) {
+        return res.status(503).json({ success: false, error: 'Chức năng gửi ảnh chưa được cấu hình lưu trữ.' });
     }
 
     let client;
     let transactionOpen = false;
+    let attachmentKey = null;
+    let attachmentUploaded = false;
     try {
         client = await pool.connect();
         const username = getSocialUsername(req.username);
         await client.query('BEGIN');
         transactionOpen = true;
         const access = await client.query(
-            `SELECT c.id
+            `SELECT c.id,
+                    CASE WHEN c.participant_one = $2 THEN c.participant_two ELSE c.participant_one END AS recipient_username
              FROM public.direct_conversations c
              WHERE c.id = $1
                AND (c.participant_one = $2 OR c.participant_two = $2)
@@ -3957,26 +4431,74 @@ app.post('/api/user/messages/conversations/:conversationId/messages', requireUse
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy hội thoại hoặc quyền nhắn tin đã bị thu hồi.' });
         }
+        const recipientUsername = getSocialUsername(access.rows[0].recipient_username);
+        if (attachment) {
+            attachmentKey = `social-messages/${conversationId}/${crypto.randomBytes(16).toString('hex')}.${attachment.extension}`;
+            await s3Client.send(new PutObjectCommand({
+                Bucket: process.env.R2_BUCKET_NAME,
+                Key: attachmentKey,
+                Body: attachment.buffer,
+                ContentType: attachment.mimeType
+            }));
+            attachmentUploaded = true;
+        }
         const { rows } = await client.query(
-            `INSERT INTO public.direct_messages (conversation_id, sender_username, body)
-             VALUES ($1, $2, $3)
-             RETURNING id, sender_username, body, created_at, read_at`,
-            [conversationId, username, body]
+            `INSERT INTO public.direct_messages (
+                 conversation_id, sender_username, body, attachment_key, attachment_mime_type, attachment_name
+             )
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id, sender_username, body, created_at, read_at,
+                       attachment_key, attachment_mime_type, attachment_name`,
+            [
+                conversationId,
+                username,
+                body,
+                attachmentKey,
+                attachment ? attachment.mimeType : null,
+                attachment ? attachment.name : null
+            ]
         );
         await client.query(
-            'UPDATE public.direct_conversations SET updated_at = NOW() WHERE id = $1',
-            [conversationId]
+            `UPDATE public.direct_conversations
+             SET updated_at = NOW(),
+                 deleted_by_one_at = CASE WHEN participant_one = $2 THEN NULL ELSE deleted_by_one_at END,
+                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NULL ELSE deleted_by_two_at END
+             WHERE id = $1`,
+            [conversationId, username]
         );
         await client.query('COMMIT');
         transactionOpen = false;
+        attachmentUploaded = false;
+        client.release();
+        client = null;
         const message = rows[0];
+        let notificationWarning = '';
+        try {
+            const preview = body ? body.slice(0, 200) : 'Đã gửi một ảnh';
+            await createUserNotification({
+                username: recipientUsername,
+                title: 'Bạn có tin nhắn mới trong Social Messenger',
+                contentHtml: `<p><strong>@${escapeHtml(username)}</strong>: ${escapeHtml(preview)}</p>`,
+                contentText: `@${username}: ${preview}`,
+                type: 'message',
+                targetUrl: `/user/social/inbox.html?user=${encodeURIComponent(username)}`
+            });
+        } catch (notificationError) {
+            console.error('Không thể tạo thông báo tin nhắn:', notificationError);
+            notificationWarning = 'Tin nhắn đã gửi, nhưng chưa thể tạo thông báo cho người nhận.';
+        }
         return res.status(201).json({
             success: true,
+            ...(notificationWarning ? { notificationWarning } : {}),
             data: {
                 id: String(message.id),
                 senderUsername: message.sender_username,
                 body: message.body,
                 createdAt: message.created_at,
+                attachment: message.attachment_key ? {
+                    mimeType: message.attachment_mime_type,
+                    name: message.attachment_name
+                } : null,
                 readAt: null
             }
         });
@@ -3988,9 +4510,76 @@ app.post('/api/user/messages/conversations/:conversationId/messages', requireUse
                 console.error('Rollback gửi tin nhắn thất bại:', rollbackError.message);
             }
         }
+        if (attachmentUploaded && attachmentKey) {
+            try {
+                await s3Client.send(new DeleteObjectCommand({
+                    Bucket: process.env.R2_BUCKET_NAME,
+                    Key: attachmentKey
+                }));
+            } catch (cleanupError) {
+                console.error('Không thể dọn ảnh đính kèm chưa lưu:', cleanupError);
+            }
+        }
         return handleSocialApiError(res, error, 'Gửi tin nhắn');
     } finally {
         if (client) client.release();
+    }
+});
+
+app.get('/api/user/messages/attachments/:messageId', requireUserSession, async (req, res) => {
+    const messageId = getSocialRecordId(req.params.messageId);
+    if (!messageId) return res.status(400).json({ success: false, error: 'Ảnh đính kèm không hợp lệ.' });
+    if (!process.env.R2_BUCKET_NAME) {
+        return res.status(503).json({ success: false, error: 'Chức năng tải ảnh chưa được cấu hình lưu trữ.' });
+    }
+
+    try {
+        const username = getSocialUsername(req.username);
+        const { rows } = await pool.query(
+            `SELECT m.attachment_key, m.attachment_mime_type, m.attachment_name,
+                    CASE WHEN c.participant_one = $2 THEN c.participant_two ELSE c.participant_one END AS other_username
+             FROM public.direct_messages m
+             JOIN public.direct_conversations c ON c.id = m.conversation_id
+             WHERE m.id = $1
+               AND (c.participant_one = $2 OR c.participant_two = $2)
+               AND m.attachment_key IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM public.user_blocks b
+                   WHERE (b.blocker_username = $2 AND b.blocked_username =
+                          CASE WHEN c.participant_one = $2 THEN c.participant_two ELSE c.participant_one END)
+                      OR (b.blocker_username =
+                          CASE WHEN c.participant_one = $2 THEN c.participant_two ELSE c.participant_one END
+                          AND b.blocked_username = $2)
+               )
+             LIMIT 1`,
+            [messageId, username]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy ảnh đính kèm.' });
+
+        const attachment = rows[0];
+        const object = await s3Client.send(new GetObjectCommand({
+            Bucket: process.env.R2_BUCKET_NAME,
+            Key: attachment.attachment_key
+        }));
+        if (!object.Body) return res.status(404).json({ success: false, error: 'Không tìm thấy ảnh đính kèm.' });
+
+        const buffer = await streamToBuffer(object.Body);
+        const safeMimeType = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(attachment.attachment_mime_type)
+            ? attachment.attachment_mime_type
+            : 'application/octet-stream';
+        const filename = String(attachment.attachment_name || 'image').replace(/[\r\n"]/g, '_');
+        const encodedFilename = encodeURIComponent(filename).replace(/['()*]/g, character =>
+            `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+        );
+        res.set({
+            'Content-Type': safeMimeType,
+            'Content-Disposition': `inline; filename*=UTF-8''${encodedFilename}`,
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff'
+        });
+        return res.send(buffer);
+    } catch (error) {
+        return handleSocialApiError(res, error, 'Tải ảnh đính kèm');
     }
 });
 
@@ -4001,36 +4590,52 @@ app.get('/api/user/friends', requireUserSession, async (req, res) => {
             pool.query(
                 `SELECT r.id,
                         u.username, u.full_name, u.avatar_url, u.blue_tick_active,
-                        u.blue_tick_expires_at
+                        u.blue_tick_expires_at, cultivation.points AS tu_vi_points,
+                        cultivation.equipped_frame_mode, cultivation.equipped_frame_realm,
+                        cultivation.equipped_frame_index
                  FROM public.user_friend_requests r
                  JOIN public.users u ON LOWER(u.username) = CASE
                     WHEN r.requester_username = $1 THEN r.recipient_username
                     ELSE r.requester_username END
+                 LEFT JOIN public.user_cultivation cultivation
+                   ON LOWER(cultivation.username) = LOWER(u.username)
                  WHERE r.status = 'accepted'
                    AND (r.requester_username = $1 OR r.recipient_username = $1)
                  ORDER BY LOWER(COALESCE(u.full_name, u.username)), u.username`,
                 [username]
             ),
             pool.query(
-                `SELECT r.id, u.username, u.full_name, u.avatar_url
+                `SELECT r.id, u.username, u.full_name, u.avatar_url,
+                        cultivation.points AS tu_vi_points, cultivation.equipped_frame_mode,
+                        cultivation.equipped_frame_realm, cultivation.equipped_frame_index
                  FROM public.user_friend_requests r
                  JOIN public.users u ON LOWER(u.username) = r.requester_username
+                 LEFT JOIN public.user_cultivation cultivation
+                   ON LOWER(cultivation.username) = LOWER(u.username)
                  WHERE r.recipient_username = $1 AND r.status = 'pending'
                  ORDER BY r.created_at DESC`,
                 [username]
             ),
             pool.query(
-                `SELECT r.id, u.username, u.full_name, u.avatar_url
+                `SELECT r.id, u.username, u.full_name, u.avatar_url,
+                        cultivation.points AS tu_vi_points, cultivation.equipped_frame_mode,
+                        cultivation.equipped_frame_realm, cultivation.equipped_frame_index
                  FROM public.user_friend_requests r
                  JOIN public.users u ON LOWER(u.username) = r.recipient_username
+                 LEFT JOIN public.user_cultivation cultivation
+                   ON LOWER(cultivation.username) = LOWER(u.username)
                  WHERE r.requester_username = $1 AND r.status = 'pending'
                  ORDER BY r.created_at DESC`,
                 [username]
             ),
             pool.query(
-                `SELECT u.username, u.full_name, u.avatar_url
+                `SELECT u.username, u.full_name, u.avatar_url,
+                        cultivation.points AS tu_vi_points, cultivation.equipped_frame_mode,
+                        cultivation.equipped_frame_realm, cultivation.equipped_frame_index
                  FROM public.user_blocks b
                  JOIN public.users u ON LOWER(u.username) = b.blocked_username
+                 LEFT JOIN public.user_cultivation cultivation
+                   ON LOWER(cultivation.username) = LOWER(u.username)
                  WHERE b.blocker_username = $1
                  ORDER BY b.created_at DESC`,
                 [username]
@@ -4040,6 +4645,7 @@ app.get('/api/user/friends', requireUserSession, async (req, res) => {
             username: user.username,
             fullName: user.full_name || '',
             avatar: user.avatar_url || '',
+            tuViFrame: getSocialTuViFrame(user),
             blueTickActive: Boolean(user.blue_tick_active) &&
                 user.blue_tick_expires_at &&
                 new Date(user.blue_tick_expires_at).getTime() > Date.now()
@@ -4067,6 +4673,8 @@ app.get('/api/user/friends/search', requireUserSession, async (req, res) => {
         const username = getSocialUsername(req.username);
         const { rows } = await pool.query(
             `SELECT u.username, u.full_name, u.avatar_url,
+                    cultivation.points AS tu_vi_points, cultivation.equipped_frame_mode,
+                    cultivation.equipped_frame_realm, cultivation.equipped_frame_index,
                     CASE
                       WHEN blocked.blocker_username IS NOT NULL THEN 'blocked'
                       WHEN relation.status = 'accepted' THEN 'friends'
@@ -4077,6 +4685,8 @@ app.get('/api/user/friends/search', requireUserSession, async (req, res) => {
                     (blocked.blocker_username = $1) AS blocked_by_me,
                     relation.id AS request_id
              FROM public.users u
+             LEFT JOIN public.user_cultivation cultivation
+               ON LOWER(cultivation.username) = LOWER(u.username)
              LEFT JOIN LATERAL (
                  SELECT r.id, r.status, r.requester_username, r.recipient_username
                  FROM public.user_friend_requests r
@@ -4105,6 +4715,7 @@ app.get('/api/user/friends/search', requireUserSession, async (req, res) => {
                 username: user.username,
                 fullName: user.full_name || '',
                 avatar: user.avatar_url || '',
+                tuViFrame: getSocialTuViFrame(user),
                 relationship: user.relationship,
                 blockedByMe: Boolean(user.blocked_by_me),
                 requestId: user.request_id ? String(user.request_id) : null
@@ -4412,7 +5023,7 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
             });
         }
 
-        const key = `tyon_api_${crypto.randomBytes(32).toString('hex')}`;
+        const key = `tcmmo_game_${crypto.randomBytes(32).toString('hex')}`;
         const encrypted = encryptPartnerApiKey(key);
         const keyHash = crypto.createHash('sha256').update(key).digest('hex');
         const saved = await pool.query(
@@ -4591,7 +5202,7 @@ app.post('/api/user/affiliate/code', requireUserSession, requireActiveUser, asyn
         }
 
         for (let attempt = 0; attempt < 5; attempt += 1) {
-            const code = requestedCode || `TYON${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+            const code = requestedCode || crypto.randomBytes(6).toString('hex').toUpperCase();
             try {
                 const inserted = await pool.query(
                     `INSERT INTO public.affiliate_codes (code, username, is_current)
@@ -7308,11 +7919,12 @@ app.post('/api/admin/notifications/test', requireAdminToken, async (req, res) =>
 
 app.get('/api/user/notifications', requireAuthOnly, async (req, res) => { 
     try {
+        const typeFilter = String(req.query.type || '').trim().toLowerCase();
         // ✅ FIX: Dùng LEFT JOIN với band_schedules thay vì N+1 query
         const { rows } = await pool.query(`
             SELECT 
                 n.id, n.title, n.subject, n.content_html, n.content_text, n.created_at,
-                n.type, n.band_id,
+                n.type, n.band_id, n.target_url,
                 r.read_status,
                 r.email_status,
                 r.appeal_status,
@@ -7322,11 +7934,12 @@ app.get('/api/user/notifications', requireAuthOnly, async (req, res) => {
             JOIN notification_recipients r ON n.id = r.notification_id
             LEFT JOIN band_schedules bs ON n.band_id = bs.id
             WHERE LOWER(r.username) = LOWER($1)
+              AND ($2 = '' OR LOWER(n.type) = $2)
             ORDER BY 
-                CASE WHEN n.type = 'band_warning' THEN 0 ELSE 1 END,
+                CASE WHEN $2 = '' AND n.type = 'band_warning' THEN 0 ELSE 1 END,
                 n.created_at DESC
             LIMIT 50
-        `, [req.username]);
+        `, [req.username, typeFilter]);
 
         const notifications = rows.map(n => ({
             ...n,
@@ -7457,21 +8070,23 @@ async function createUserNotification({
     username,
     title,
     contentHtml,
+    contentText = null,
     type = 'general',
-    bandId = null
+    bandId = null,
+    targetUrl = null
 }) {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
 
-        const contentText = stripHtml(contentHtml);
+        const notificationText = contentText == null ? stripHtml(contentHtml) : String(contentText);
 
         const { rows: notifRows } = await client.query(
             `INSERT INTO notifications 
-             (title, subject, content_html, content_text, target_type, target_usernames, sent_by, total_recipients, status, type, band_id)
-             VALUES ($1, $2, $3, $4, 'specific', $5, 'system', 1, 'completed', $6, $7)
+             (title, subject, content_html, content_text, target_type, target_usernames, sent_by, total_recipients, status, type, band_id, target_url)
+             VALUES ($1, $2, $3, $4, 'specific', $5, 'system', 1, 'completed', $6, $7, $8)
              RETURNING id`,
-            [title, title, contentHtml, contentText, [username], type, bandId]
+            [title, title, contentHtml, notificationText, [username], type, bandId, targetUrl]
         );
         const notifId = notifRows[0].id;
 
@@ -7943,6 +8558,8 @@ async function initNotificationTables() {
             console.log('✅ [Notification] Bảng notifications đã tồn tại.');
         }
 
+        await client.query('ALTER TABLE notifications ADD COLUMN IF NOT EXISTS target_url TEXT');
+
         // ================== BƯỚC 2: BẢNG notification_recipients ==================
         const { rows: recipTableCheck } = await client.query(`
             SELECT column_name, data_type 
@@ -7990,7 +8607,6 @@ async function initNotificationTables() {
             }
         }
 
-        // ================== BƯỚC 3: BẢNG email_unsubscribes ==================
         const { rows: unsubTableCheck } = await client.query(`
             SELECT column_name, data_type 
             FROM information_schema.columns 
@@ -8011,14 +8627,12 @@ async function initNotificationTables() {
             console.log('✅ [Notification] Bảng email_unsubscribes đã tồn tại.');
         }
 
-        // ================== BƯỚC 4: TẠO INDEX ==================
         console.log('🔧 [Notification] Đang tạo index...');
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_notif_recipients_notif ON notification_recipients(notification_id);
             CREATE INDEX IF NOT EXISTS idx_unsub_email ON email_unsubscribes(LOWER(email));
         `);
 
-        // ================== BƯỚC 5: THÊM CỘT MỚI CHO BAND SYSTEM ==================
         console.log('🔧 [Notification] Đang thêm cột cho Band System...');
 
         await client.query(`
@@ -8207,7 +8821,1128 @@ setInterval(async () => {
 }, 10 * 60 * 1000);
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 51: 404 & GLOBAL ERROR HANDLERS
+   SECTION 51: FORUM API
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const FORUM_CATEGORIES = [
+    'Facebook MMO', 'TikTok MMO', 'Game Buy & Sell', 'Chat', 'Chợ trung gian',
+    'AI Manager TUT TRICK', 'Buy, Sell, Trade or Rent', 'Software & Tools',
+    'Questions & Answers', 'MMO News', 'Affiliate & Referral', 'Digital Marketing',
+    'Google AdSense', 'Dropshipping', 'Crypto currency', 'Forex', 'Stock',
+    'YouTube MMO', 'Instagram MMO', 'Pay Per Click Advertising (PTC)', 'Airdrop & Bounty',
+    'Captcha', 'Offers', 'Social Media Platforms', 'Game Online Market', 'Offline',
+    'Big Services', 'Money Exchange', 'MMO Trading Market', 'HYIP & Matrix',
+    'Rules Forum MMO', 'Điều Khoản Và Chính Sách', 'Khác'
+];
+const FORUM_RULES = [
+    { title: 'Không spam, không lừa đảo', description: 'Không spam, không kéo traffic bẩn, không đăng nội dung lừa đảo hoặc cố tình gây nhiễu cộng đồng.' },
+    { title: 'Mua bán phải minh bạch', description: 'Nêu rõ điều kiện, giá, bảo hành, cách giao hàng và bằng chứng uy tín nếu có.' },
+    { title: 'Giữ kín thông tin của người khác', description: 'Không công khai thông tin cá nhân, API key, token hoặc dữ liệu nhạy cảm của người khác.' },
+    { title: 'Tôn trọng quy định và quyền xử lý', description: 'Quản trị viên có thể ẩn, khóa hoặc gỡ bài vi phạm theo log và report.' }
+];
+const FORUM_ALLOWED_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'p', 'div', 'br', 'ul', 'ol', 'li', 'blockquote', 'a', 'img', 'h2', 'h3', 'pre', 'code']);
+const FORUM_VOID_TAGS = new Set(['br', 'img']);
+const FORUM_THREAD_STATUSES = new Set(['pending', 'approved', 'rejected', 'hidden', 'deleted']);
+
+function optionalForumSession(req, res, next) {
+    const authorization = String(req.headers.authorization || '');
+    if (!authorization.startsWith('Bearer ')) return next();
+    return requireUserSession(req, res, next);
+}
+
+function forumRecordId(value) {
+    const id = String(value == null ? '' : value).trim();
+    return /^\d{1,18}$/.test(id) && BigInt(id) > 0n ? id : '';
+}
+
+function forumUsername(value) {
+    const username = String(value || '').trim().normalize('NFC');
+    return username.length >= 2 && username.length <= 100 ? username : '';
+}
+
+function sanitizeForumHtml(value) {
+    const source = String(value == null ? '' : value).normalize('NFC').trim();
+    if (source.length > 5 * 1024 * 1024) throw new Error('Nội dung bài viết vượt quá dung lượng cho phép.');
+    const withoutActiveContent = source
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<\s*(script|style|iframe|object|embed|svg|math|form|video|audio)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+        .replace(/<\s*(script|style|iframe|object|embed|svg|math|form|video|audio)\b[^>]*\/?\s*>/gi, '');
+    return withoutActiveContent.replace(/<\s*(\/?)\s*([a-z][a-z0-9]*)\b([^>]*)>/gi, (match, closing, rawTag, attrs) => {
+        const tag = rawTag.toLowerCase();
+        if (!FORUM_ALLOWED_TAGS.has(tag)) return '';
+        if (closing) return FORUM_VOID_TAGS.has(tag) ? '' : `</${tag}>`;
+        if (tag === 'img') {
+            const srcMatch = String(attrs).match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            const altMatch = String(attrs).match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            const src = String(srcMatch && (srcMatch[1] || srcMatch[2] || srcMatch[3]) || '').trim();
+            const safeSrc = /^(https?:\/\/|\/)/i.test(src) || /^data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/=]+$/i.test(src);
+            if (!safeSrc || src.length > 2600000) return '';
+            const alt = String(altMatch && (altMatch[1] || altMatch[2] || altMatch[3]) || '').slice(0, 120);
+            return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`;
+        }
+        if (tag === 'a') {
+            const hrefMatch = String(attrs).match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+            const href = String(hrefMatch && (hrefMatch[1] || hrefMatch[2] || hrefMatch[3]) || '').trim();
+            if (/^(https?:\/\/|mailto:|#)/i.test(href)) return `<a href="${escapeHtml(href)}" rel="noopener noreferrer" target="_blank">`;
+            return '<a>';
+        }
+        return `<${tag}>`;
+    });
+}
+
+function forumApiError(res, error, action = 'thực hiện yêu cầu forum') {
+    if (error && ['42P01', '42703', '42883'].includes(error.code)) {
+        return res.status(503).json({
+            success: false,
+            error: 'Cơ sở dữ liệu forum chưa sẵn sàng. Khởi động lại API để chạy migration forum.'
+        });
+    }
+    console.error(`Forum API (${action}):`, error);
+    return res.status(500).json({ success: false, error: `Không thể ${action}.` });
+}
+
+function forumThreadSelectSql(viewerParam = '$1', preview = false) {
+    const bodyField = preview
+        ? `LEFT(REGEXP_REPLACE(t.body_html, '<img[^>]*>', '', 'gi'), 2400)`
+        : 't.body_html';
+    return `
+        SELECT t.id, t.title, ${bodyField} AS body_html, t.category, t.author_username, t.status,
+               t.moderation_note, t.is_pinned, t.is_locked, t.views_count,
+               t.created_at, t.updated_at, t.last_activity_at,
+               COALESCE(u.full_name, '') AS full_name,
+               COALESCE(u.avatar_url, '') AS avatar_url,
+               cultivation.points AS tu_vi_points,
+               cultivation.equipped_frame_mode,
+               cultivation.equipped_frame_realm,
+               cultivation.equipped_frame_index,
+               COALESCE((SELECT COUNT(*) FROM public.forum_replies r
+                         WHERE r.thread_id = t.id AND r.deleted_at IS NULL
+                           AND (r.status = 'approved' OR LOWER(r.author_username) = LOWER(${viewerParam}))), 0)::int AS reply_count,
+               COALESCE((SELECT COUNT(*) FROM public.forum_reactions x
+                         WHERE x.target_type = 'thread' AND x.target_id = t.id), 0)::int AS likes_count,
+               EXISTS(SELECT 1 FROM public.forum_reactions mine
+                      WHERE mine.target_type = 'thread' AND mine.target_id = t.id
+                        AND LOWER(mine.username) = LOWER(${viewerParam})) AS liked_by_me
+        FROM public.forum_threads t
+        LEFT JOIN public.users u ON LOWER(u.username) = LOWER(t.author_username)
+        LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(t.author_username)
+    `;
+}
+
+function forumThreadDto(row) {
+    return {
+        id: String(row.id),
+        title: row.title,
+        body: row.body_html,
+        category: row.category,
+        authorId: `user:${String(row.author_username || '').toLowerCase()}`,
+        authorUsername: row.author_username,
+        authorName: row.full_name || row.author_username,
+        avatar: row.avatar_url || '',
+        tuViFrame: getSocialTuViFrame(row),
+        status: row.status,
+        moderationNote: row.moderation_note || '',
+        isPinned: Boolean(row.is_pinned),
+        isLocked: Boolean(row.is_locked),
+        viewsCount: Number(row.views_count) || 0,
+        createdAt: new Date(row.created_at).getTime(),
+        updatedAt: new Date(row.updated_at).getTime(),
+        lastActivityAt: new Date(row.last_activity_at || row.updated_at || row.created_at).getTime(),
+        likesCount: Number(row.likes_count) || 0,
+        likedByMe: Boolean(row.liked_by_me),
+        replyCount: Number(row.reply_count) || 0
+    };
+}
+
+async function queryForumThreads(viewer, options = {}) {
+    const username = String(viewer || '');
+    const values = [username];
+    const clauses = options.status === 'deleted' ? [`t.status = 'deleted'`] : ['t.deleted_at IS NULL'];
+    if (options.ownerOnly) {
+        clauses.push('LOWER(t.author_username) = LOWER($1)');
+    } else if (options.status) {
+        values.push(options.status);
+        clauses.push(`t.status = $${values.length}`);
+    } else {
+        clauses.push(`(t.status = 'approved' OR ($1 <> '' AND LOWER(t.author_username) = LOWER($1)))`);
+    }
+    if (options.category) {
+        values.push(options.category);
+        clauses.push(`t.category = $${values.length}`);
+    }
+    if (options.search) {
+        values.push(`%${options.search}%`);
+        clauses.push(`(t.title ILIKE $${values.length} OR t.body_html ILIKE $${values.length})`);
+    }
+    if (options.unanswered) {
+        clauses.push(`NOT EXISTS (SELECT 1 FROM public.forum_replies r WHERE r.thread_id = t.id AND r.deleted_at IS NULL AND r.status = 'approved')`);
+    }
+    if (options.lastDays) {
+        values.push(options.lastDays);
+        clauses.push(`t.created_at >= NOW() - ($${values.length}::int * INTERVAL '1 day')`);
+    }
+    const whereSql = clauses.join(' AND ');
+    const countResult = await pool.query(
+        `SELECT COUNT(*)::int AS total FROM public.forum_threads t WHERE ${whereSql}`,
+        values
+    );
+    const total = Number(countResult.rows[0] && countResult.rows[0].total) || 0;
+    const page = Math.max(1, Math.floor(Number(options.page) || 1));
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(options.limit) || 30)));
+    const orderBy = options.sort === 'new'
+        ? 't.is_pinned DESC, t.created_at DESC'
+        : options.sort === 'unanswered'
+            ? 'reply_count ASC, t.is_pinned DESC, t.last_activity_at DESC'
+            : options.sort === 'week'
+                ? '((likes_count * 2) + reply_count) DESC, t.is_pinned DESC, t.created_at DESC'
+                : 't.is_pinned DESC, ((likes_count * 2) + reply_count) DESC, t.last_activity_at DESC';
+    const queryValues = [...values, limit, (page - 1) * limit];
+    const { rows } = await pool.query(
+        `${forumThreadSelectSql('$1', true)} WHERE ${whereSql}
+         ORDER BY ${orderBy} LIMIT $${queryValues.length - 1} OFFSET $${queryValues.length}`,
+        queryValues
+    );
+    return { threads: rows.map(forumThreadDto), pagination: { page, limit, total, pages: Math.ceil(total / limit) } };
+}
+
+async function loadForumThread(threadId, viewer, client = pool) {
+    const username = String(viewer || '');
+    const { rows } = await client.query(
+        `${forumThreadSelectSql('$1')} WHERE t.id = $2 AND t.deleted_at IS NULL
+           AND (t.status = 'approved' OR ($1 <> '' AND LOWER(t.author_username) = LOWER($1)))`,
+        [username, threadId]
+    );
+    if (!rows.length) return null;
+    const thread = forumThreadDto(rows[0]);
+    const replies = await client.query(
+        `SELECT r.id, r.thread_id, r.body_html, r.author_username, r.status, r.moderation_note, r.created_at, r.updated_at,
+                COALESCE(u.full_name, '') AS full_name, COALESCE(u.avatar_url, '') AS avatar_url,
+                cultivation.points AS tu_vi_points,
+                cultivation.equipped_frame_mode,
+                cultivation.equipped_frame_realm,
+                cultivation.equipped_frame_index,
+                COALESCE((SELECT COUNT(*) FROM public.forum_reactions x
+                          WHERE x.target_type = 'reply' AND x.target_id = r.id), 0)::int AS likes_count,
+                EXISTS(SELECT 1 FROM public.forum_reactions mine
+                       WHERE mine.target_type = 'reply' AND mine.target_id = r.id
+                         AND LOWER(mine.username) = LOWER($2)) AS liked_by_me
+         FROM public.forum_replies r
+         LEFT JOIN public.users u ON LOWER(u.username) = LOWER(r.author_username)
+         LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(r.author_username)
+         WHERE r.thread_id = $1 AND r.deleted_at IS NULL
+           AND (r.status = 'approved' OR LOWER(r.author_username) = LOWER($2))
+         ORDER BY r.created_at ASC`,
+        [threadId, username]
+    );
+    thread.replies = replies.rows.map(row => ({
+        id: String(row.id),
+        threadId: String(row.thread_id),
+        body: row.body_html,
+        authorId: `user:${String(row.author_username || '').toLowerCase()}`,
+        authorUsername: row.author_username,
+        authorName: row.full_name || row.author_username,
+        avatar: row.avatar_url || '',
+        tuViFrame: getSocialTuViFrame(row),
+        status: row.status,
+        moderationNote: row.moderation_note || '',
+        createdAt: new Date(row.created_at).getTime(),
+        updatedAt: new Date(row.updated_at).getTime(),
+        likesCount: Number(row.likes_count) || 0,
+        likedByMe: Boolean(row.liked_by_me)
+    }));
+    thread.replyCount = thread.replies.length;
+    return thread;
+}
+
+function validateForumIdParam(value, res) {
+    const id = forumRecordId(value);
+    if (!id) res.status(400).json({ success: false, error: 'Mã chủ đề không hợp lệ.' });
+    return id;
+}
+
+function handleForumRouteError(res, error, action) {
+    if (error instanceof TypeError && /URL/.test(error.message)) {
+        return res.status(400).json({ success: false, error: 'Đường dẫn không hợp lệ.' });
+    }
+    return forumApiError(res, error, action);
+}
+
+async function createForumNotification(client, { recipient, actor, threadId, replyId = null, type, message }) {
+    if (!recipient || !actor || String(recipient).toLowerCase() === String(actor).toLowerCase()) return;
+    await client.query(
+        `INSERT INTO public.forum_notifications
+            (recipient_username, actor_username, thread_id, reply_id, notification_type, message)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [recipient, actor, threadId, replyId, type, message]
+    );
+}
+
+app.get('/api/forum/categories', optionalForumSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT t.category, COUNT(*)::int AS thread_count,
+                    COALESCE(SUM((SELECT COUNT(*) FROM public.forum_replies r
+                                  WHERE r.thread_id = t.id AND r.deleted_at IS NULL AND r.status = 'approved')), 0)::int AS reply_count
+             FROM public.forum_threads t
+             WHERE t.status = 'approved' AND t.deleted_at IS NULL
+             GROUP BY t.category`
+        );
+        const countByCategory = new Map(rows.map(row => [row.category, row]));
+        return res.json({ success: true, data: FORUM_CATEGORIES.map(name => ({
+            name,
+            threadCount: Number(countByCategory.get(name)?.thread_count) || 0,
+            replyCount: Number(countByCategory.get(name)?.reply_count) || 0
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải chuyên mục forum');
+    }
+});
+
+app.get('/api/forum/rules', (req, res) => res.json({ success: true, data: FORUM_RULES }));
+
+app.get('/api/forum/threads', optionalForumSession, async (req, res) => {
+    const category = String(req.query.category || '').trim();
+    const search = String(req.query.q || '').trim().slice(0, 100);
+    if (category && !FORUM_CATEGORIES.includes(category)) {
+        return res.status(400).json({ success: false, error: 'Chuyên mục không hợp lệ.' });
+    }
+    const sort = ['hot', 'new', 'week', 'unanswered'].includes(String(req.query.sort)) ? String(req.query.sort) : 'hot';
+    try {
+        const data = await queryForumThreads(req.username || '', {
+            category,
+            search,
+            sort,
+            unanswered: sort === 'unanswered',
+            lastDays: sort === 'week' ? 7 : 0,
+            page: req.query.page,
+            limit: req.query.limit
+        });
+        return res.json({ success: true, data });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải chủ đề forum');
+    }
+});
+
+app.get('/api/forum/threads/:threadId', optionalForumSession, async (req, res) => {
+    const threadId = validateForumIdParam(req.params.threadId, res);
+    if (!threadId) return;
+    try {
+        const thread = await loadForumThread(threadId, req.username || '');
+        if (!thread) return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề.' });
+        if (req.username && String(req.username).toLowerCase() !== String(thread.authorUsername).toLowerCase()) {
+            await pool.query('UPDATE public.forum_threads SET views_count = views_count + 1 WHERE id = $1', [threadId]);
+            thread.viewsCount += 1;
+        }
+        return res.json({ success: true, data: thread });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải bài viết forum');
+    }
+});
+
+app.get('/api/forum/me/threads', requireUserSession, async (req, res) => {
+    try {
+        const data = await queryForumThreads(req.username, { ownerOnly: true, sort: 'new', page: req.query.page, limit: req.query.limit });
+        return res.json({ success: true, data });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải chủ đề của bạn');
+    }
+});
+
+app.get('/api/forum/me/posts', requireUserSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT r.id AS reply_id, LEFT(REGEXP_REPLACE(r.body_html, '<img[^>]*>', '', 'gi'), 2400) AS reply_body, r.created_at AS reply_created_at,
+                    r.author_username AS reply_author_username,
+                    t.id AS thread_id, t.title AS thread_title, t.category AS thread_category,
+                    LEFT(REGEXP_REPLACE(t.body_html, '<img[^>]*>', '', 'gi'), 2400) AS thread_body, t.author_username AS thread_author_username,
+                    t.status AS thread_status, t.created_at AS thread_created_at,
+                    COALESCE(thread_author.full_name, '') AS thread_author_name,
+                    COALESCE(thread_author.avatar_url, '') AS thread_author_avatar,
+                    thread_cultivation.points AS thread_tu_vi_points,
+                    thread_cultivation.equipped_frame_mode AS thread_equipped_frame_mode,
+                    thread_cultivation.equipped_frame_realm AS thread_equipped_frame_realm,
+                    thread_cultivation.equipped_frame_index AS thread_equipped_frame_index,
+                    COALESCE(reply_author.full_name, '') AS reply_author_name,
+                    COALESCE(reply_author.avatar_url, '') AS reply_author_avatar,
+                    reply_cultivation.points AS reply_tu_vi_points,
+                    reply_cultivation.equipped_frame_mode AS reply_equipped_frame_mode,
+                    reply_cultivation.equipped_frame_realm AS reply_equipped_frame_realm,
+                    reply_cultivation.equipped_frame_index AS reply_equipped_frame_index
+             FROM public.forum_replies r
+             JOIN public.forum_threads t ON t.id = r.thread_id
+             LEFT JOIN public.users thread_author ON LOWER(thread_author.username) = LOWER(t.author_username)
+             LEFT JOIN public.user_cultivation thread_cultivation ON LOWER(thread_cultivation.username) = LOWER(t.author_username)
+             LEFT JOIN public.users reply_author ON LOWER(reply_author.username) = LOWER(r.author_username)
+             LEFT JOIN public.user_cultivation reply_cultivation ON LOWER(reply_cultivation.username) = LOWER(r.author_username)
+             WHERE LOWER(r.author_username) = LOWER($1) AND r.deleted_at IS NULL AND t.deleted_at IS NULL
+               AND (r.status = 'approved' OR LOWER(r.author_username) = LOWER($1))
+               AND (t.status = 'approved' OR LOWER(t.author_username) = LOWER($1))
+             ORDER BY r.created_at DESC LIMIT $2`,
+            [req.username, Math.max(1, Math.min(100, Number(req.query.limit) || 100))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.reply_id),
+            body: row.reply_body,
+            authorId: `user:${String(row.reply_author_username).toLowerCase()}`,
+            authorUsername: row.reply_author_username,
+            authorName: row.reply_author_name || row.reply_author_username,
+            avatar: row.reply_author_avatar || '',
+            tuViFrame: getSocialTuViFrame({
+                tu_vi_points: row.reply_tu_vi_points,
+                equipped_frame_mode: row.reply_equipped_frame_mode,
+                equipped_frame_realm: row.reply_equipped_frame_realm,
+                equipped_frame_index: row.reply_equipped_frame_index
+            }),
+            createdAt: new Date(row.reply_created_at).getTime(),
+            thread: {
+                id: String(row.thread_id), title: row.thread_title, category: row.thread_category,
+                body: row.thread_body, authorId: `user:${String(row.thread_author_username).toLowerCase()}`,
+                authorUsername: row.thread_author_username,
+                authorName: row.thread_author_name || row.thread_author_username,
+                avatar: row.thread_author_avatar || '',
+                tuViFrame: getSocialTuViFrame({
+                    tu_vi_points: row.thread_tu_vi_points,
+                    equipped_frame_mode: row.thread_equipped_frame_mode,
+                    equipped_frame_realm: row.thread_equipped_frame_realm,
+                    equipped_frame_index: row.thread_equipped_frame_index
+                }),
+                status: row.thread_status,
+                createdAt: new Date(row.thread_created_at).getTime()
+            }
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải bài viết của bạn');
+    }
+});
+
+app.get('/api/forum/members', optionalForumSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT u.username, COALESCE(u.full_name, '') AS full_name,
+                    COALESCE(u.avatar_url, '') AS avatar_url,
+                    cultivation.points AS tu_vi_points,
+                    cultivation.equipped_frame_mode,
+                    cultivation.equipped_frame_realm,
+                    cultivation.equipped_frame_index,
+                    (SELECT COUNT(*) FROM public.forum_threads t
+                     WHERE LOWER(t.author_username) = LOWER(u.username) AND t.deleted_at IS NULL AND t.status = 'approved')::int AS thread_count,
+                    (SELECT COUNT(*) FROM public.forum_replies r
+                     JOIN public.forum_threads t ON t.id = r.thread_id
+                     WHERE LOWER(r.author_username) = LOWER(u.username) AND r.deleted_at IS NULL AND r.status = 'approved'
+                       AND t.deleted_at IS NULL AND t.status = 'approved')::int AS reply_count,
+                    GREATEST(
+                        (SELECT MAX(t.last_activity_at) FROM public.forum_threads t
+                         WHERE LOWER(t.author_username) = LOWER(u.username) AND t.status = 'approved' AND t.deleted_at IS NULL),
+                        (SELECT MAX(r.created_at) FROM public.forum_replies r
+                         JOIN public.forum_threads t ON t.id = r.thread_id
+                         WHERE LOWER(r.author_username) = LOWER(u.username) AND r.deleted_at IS NULL AND r.status = 'approved'
+                           AND t.status = 'approved' AND t.deleted_at IS NULL)
+                    ) AS last_activity
+             FROM public.users u
+             LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(u.username)
+             WHERE COALESCE(LOWER(u.status), 'active') <> 'banned'
+               AND (EXISTS(SELECT 1 FROM public.forum_threads t WHERE LOWER(t.author_username) = LOWER(u.username) AND t.status = 'approved' AND t.deleted_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM public.forum_replies r JOIN public.forum_threads t ON t.id = r.thread_id
+                           WHERE LOWER(r.author_username) = LOWER(u.username) AND r.deleted_at IS NULL AND r.status = 'approved' AND t.status = 'approved' AND t.deleted_at IS NULL))
+             ORDER BY last_activity DESC NULLS LAST, LOWER(COALESCE(u.full_name, u.username))
+             LIMIT $1`,
+            [Math.max(1, Math.min(200, Number(req.query.limit) || 120))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: `user:${String(row.username).toLowerCase()}`,
+            username: row.username,
+            name: row.full_name || row.username,
+            avatar: row.avatar_url || '',
+            tuViFrame: getSocialTuViFrame(row),
+            posts: Number(row.thread_count) + Number(row.reply_count),
+            threads: Number(row.thread_count),
+            replies: Number(row.reply_count),
+            latest: row.last_activity ? new Date(row.last_activity).getTime() : 0
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải thành viên forum');
+    }
+});
+
+app.get('/api/forum/activity', optionalForumSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT * FROM (
+                SELECT 'thread'::text AS event_type, t.id::text AS event_id, t.id::text AS thread_id,
+                       t.title AS thread_title, t.category AS thread_category, t.author_username AS actor_username,
+                       t.created_at AS event_at,
+                       COALESCE(u.full_name, '') AS actor_name, COALESCE(u.avatar_url, '') AS actor_avatar,
+                       cultivation.points AS actor_tu_vi_points,
+                       cultivation.equipped_frame_mode AS actor_equipped_frame_mode,
+                       cultivation.equipped_frame_realm AS actor_equipped_frame_realm,
+                       cultivation.equipped_frame_index AS actor_equipped_frame_index
+                FROM public.forum_threads t
+                LEFT JOIN public.users u ON LOWER(u.username) = LOWER(t.author_username)
+                LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(t.author_username)
+                WHERE t.status = 'approved' AND t.deleted_at IS NULL
+                UNION ALL
+                SELECT 'reply'::text AS event_type, r.id::text AS event_id, t.id::text AS thread_id,
+                       t.title AS thread_title, t.category AS thread_category, r.author_username AS actor_username,
+                       r.created_at AS event_at,
+                       COALESCE(u.full_name, '') AS actor_name, COALESCE(u.avatar_url, '') AS actor_avatar,
+                       cultivation.points AS actor_tu_vi_points,
+                       cultivation.equipped_frame_mode AS actor_equipped_frame_mode,
+                       cultivation.equipped_frame_realm AS actor_equipped_frame_realm,
+                       cultivation.equipped_frame_index AS actor_equipped_frame_index
+                FROM public.forum_replies r
+                JOIN public.forum_threads t ON t.id = r.thread_id
+                LEFT JOIN public.users u ON LOWER(u.username) = LOWER(r.author_username)
+                LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(r.author_username)
+                WHERE t.status = 'approved' AND t.deleted_at IS NULL AND r.deleted_at IS NULL
+                  AND r.status = 'approved'
+             ) activity ORDER BY event_at DESC LIMIT $1`,
+            [Math.max(1, Math.min(100, Number(req.query.limit) || 50))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            type: row.event_type, id: String(row.event_id), threadId: String(row.thread_id),
+            title: row.thread_title, category: row.thread_category, actorUsername: row.actor_username,
+            name: row.actor_name || row.actor_username, avatar: row.actor_avatar || '',
+            tuViFrame: getSocialTuViFrame({
+                tu_vi_points: row.actor_tu_vi_points,
+                equipped_frame_mode: row.actor_equipped_frame_mode,
+                equipped_frame_realm: row.actor_equipped_frame_realm,
+                equipped_frame_index: row.actor_equipped_frame_index
+            }),
+            time: new Date(row.event_at).getTime(), body: row.content_html
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải hoạt động forum');
+    }
+});
+
+app.get('/api/forum/ads', requireUserSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, target_url, banner_url, days, status, admin_note, created_at
+             FROM public.forum_ads WHERE LOWER(username) = LOWER($1) ORDER BY created_at DESC LIMIT 100`,
+            [req.username]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), url: row.target_url, banner: row.banner_url || '', days: Number(row.days),
+            status: row.status, note: row.admin_note || '', createdAt: new Date(row.created_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải quảng cáo forum');
+    }
+});
+
+app.get('/api/forum/ads/active', optionalForumSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, username, target_url, banner_url, days, reviewed_at,
+                    reviewed_at + (days * INTERVAL '1 day') AS expires_at
+             FROM public.forum_ads
+             WHERE status = 'approved' AND reviewed_at IS NOT NULL
+               AND reviewed_at + (days * INTERVAL '1 day') > NOW()
+             ORDER BY reviewed_at DESC LIMIT $1`,
+            [Math.max(1, Math.min(100, Math.floor(Number(req.query.limit) || 30)))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), username: row.username, url: row.target_url, banner: row.banner_url || '',
+            days: Number(row.days), status: 'Đang hiển thị',
+            startsAt: new Date(row.reviewed_at).getTime(), expiresAt: new Date(row.expires_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải quảng cáo đang hiển thị');
+    }
+});
+
+app.get('/api/forum/notifications', requireUserSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT n.id, n.actor_username, n.thread_id, n.reply_id, n.notification_type, n.message,
+                    n.created_at, n.read_at, t.title AS thread_title,
+                    COALESCE(u.full_name, '') AS actor_name, COALESCE(u.avatar_url, '') AS actor_avatar,
+                    cultivation.points AS actor_tu_vi_points,
+                    cultivation.equipped_frame_mode AS actor_equipped_frame_mode,
+                    cultivation.equipped_frame_realm AS actor_equipped_frame_realm,
+                    cultivation.equipped_frame_index AS actor_equipped_frame_index
+             FROM public.forum_notifications n
+             LEFT JOIN public.forum_threads t ON t.id = n.thread_id
+             LEFT JOIN public.users u ON LOWER(u.username) = LOWER(n.actor_username)
+             LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(n.actor_username)
+             WHERE LOWER(n.recipient_username) = LOWER($1)
+             ORDER BY n.created_at DESC LIMIT $2`,
+            [req.username, Math.max(1, Math.min(100, Number(req.query.limit) || 50))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), type: row.notification_type,
+            title: row.notification_type === 'reply' ? 'Có câu trả lời mới' : row.notification_type === 'reaction' ? 'Có cảm xúc mới' : 'Cập nhật chủ đề',
+            message: row.message, actorName: row.actor_name || row.actor_username || '',
+            actorUsername: row.actor_username || '', avatar: row.actor_avatar || '',
+            tuViFrame: getSocialTuViFrame({
+                tu_vi_points: row.actor_tu_vi_points,
+                equipped_frame_mode: row.actor_equipped_frame_mode,
+                equipped_frame_realm: row.actor_equipped_frame_realm,
+                equipped_frame_index: row.actor_equipped_frame_index
+            }),
+            threadId: row.thread_id == null ? '' : String(row.thread_id), replyId: row.reply_id == null ? '' : String(row.reply_id),
+            threadTitle: row.thread_title || '', read: Boolean(row.read_at), createdAt: new Date(row.created_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải thông báo forum');
+    }
+});
+
+app.patch('/api/forum/notifications/read-all', requireUserSession, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `UPDATE public.forum_notifications SET read_at = NOW()
+             WHERE LOWER(recipient_username) = LOWER($1) AND read_at IS NULL`,
+            [req.username]
+        );
+        return res.json({ success: true, data: { updated: result.rowCount } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'đánh dấu thông báo đã đọc');
+    }
+});
+
+app.patch('/api/forum/notifications/:notificationId/read', requireUserSession, async (req, res) => {
+    const notificationId = forumRecordId(req.params.notificationId);
+    if (!notificationId) return res.status(400).json({ success: false, error: 'Mã thông báo không hợp lệ.' });
+    try {
+        const result = await pool.query(
+            `UPDATE public.forum_notifications SET read_at = NOW()
+             WHERE id = $1 AND LOWER(recipient_username) = LOWER($2) RETURNING id`,
+            [notificationId, req.username]
+        );
+        if (!result.rowCount) return res.status(404).json({ success: false, error: 'Không tìm thấy thông báo.' });
+        return res.json({ success: true, data: { id: String(notificationId), read: true } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'đánh dấu thông báo đã đọc');
+    }
+});
+
+const forumWriteLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 45,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Bạn đã thao tác quá nhanh. Vui lòng thử lại sau.' }
+});
+
+app.post('/api/forum/threads', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const title = String(req.body && req.body.title || '').trim().normalize('NFC');
+    const category = String(req.body && req.body.category || '').trim();
+    if (title.length < 5 || title.length > 160) return res.status(400).json({ success: false, error: 'Tiêu đề cần dài từ 5 đến 160 ký tự.' });
+    if (!FORUM_CATEGORIES.includes(category)) return res.status(400).json({ success: false, error: 'Hãy chọn chuyên mục hợp lệ.' });
+    let bodyHtml;
+    try { bodyHtml = sanitizeForumHtml(req.body && (req.body.bodyHtml || req.body.body)); }
+    catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+    if (stripHtml(bodyHtml).length < 3) return res.status(400).json({ success: false, error: 'Nội dung bài viết cần có ít nhất 3 ký tự.' });
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO public.forum_threads (title, body_html, category, author_username, status)
+             VALUES ($1, $2, $3, $4, 'pending') RETURNING id`,
+            [title, bodyHtml, category, req.username]
+        );
+        const thread = await loadForumThread(String(rows[0].id), req.username);
+        return res.status(201).json({ success: true, data: thread, message: 'Chủ đề đã được gửi và đang chờ duyệt.' });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tạo chủ đề forum');
+    }
+});
+
+app.patch('/api/forum/threads/:threadId', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const threadId = validateForumIdParam(req.params.threadId, res);
+    if (!threadId) return;
+    const title = req.body && req.body.title != null ? String(req.body.title).trim().normalize('NFC') : null;
+    const category = req.body && req.body.category != null ? String(req.body.category).trim() : null;
+    if (title !== null && (title.length < 5 || title.length > 160)) return res.status(400).json({ success: false, error: 'Tiêu đề cần dài từ 5 đến 160 ký tự.' });
+    if (category !== null && !FORUM_CATEGORIES.includes(category)) return res.status(400).json({ success: false, error: 'Chuyên mục không hợp lệ.' });
+    let bodyHtml = null;
+    if (req.body && (req.body.bodyHtml != null || req.body.body != null)) {
+        try { bodyHtml = sanitizeForumHtml(req.body.bodyHtml || req.body.body); }
+        catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+        if (stripHtml(bodyHtml).length < 3) return res.status(400).json({ success: false, error: 'Nội dung bài viết cần có ít nhất 3 ký tự.' });
+    }
+    try {
+        const { rowCount } = await pool.query(
+            `UPDATE public.forum_threads
+             SET title = COALESCE($1, title), body_html = COALESCE($2, body_html),
+                 category = COALESCE($3, category),
+                 status = CASE WHEN status = 'approved' THEN 'pending' ELSE status END,
+                 updated_at = NOW(), last_activity_at = NOW()
+             WHERE id = $4 AND LOWER(author_username) = LOWER($5)
+               AND deleted_at IS NULL AND status NOT IN ('rejected', 'deleted')`,
+            [title, bodyHtml, category, threadId, req.username]
+        );
+        if (!rowCount) return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề hoặc bạn không có quyền sửa.' });
+        const thread = await loadForumThread(threadId, req.username);
+        return res.json({ success: true, data: thread, message: 'Đã cập nhật chủ đề. Bài sửa đang chờ duyệt lại.' });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'cập nhật chủ đề forum');
+    }
+});
+
+app.delete('/api/forum/threads/:threadId', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const threadId = validateForumIdParam(req.params.threadId, res);
+    if (!threadId) return;
+    try {
+        const result = await pool.query(
+            `UPDATE public.forum_threads SET status = 'deleted', deleted_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND LOWER(author_username) = LOWER($2) AND deleted_at IS NULL RETURNING id`,
+            [threadId, req.username]
+        );
+        if (!result.rowCount) return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề hoặc bạn không có quyền xóa.' });
+        return res.json({ success: true, data: { id: String(threadId), deleted: true } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'xóa chủ đề forum');
+    }
+});
+
+app.post('/api/forum/threads/:threadId/replies', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const threadId = validateForumIdParam(req.params.threadId, res);
+    if (!threadId) return;
+    let bodyHtml;
+    try { bodyHtml = sanitizeForumHtml(req.body && (req.body.bodyHtml || req.body.body)); }
+    catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+    if (stripHtml(bodyHtml).length < 3) return res.status(400).json({ success: false, error: 'Nội dung trả lời cần có ít nhất 3 ký tự.' });
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows: threadRows } = await client.query(
+            `SELECT id, author_username, status, is_locked FROM public.forum_threads
+             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+            [threadId]
+        );
+        if (!threadRows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề.' });
+        }
+        const thread = threadRows[0];
+        const isOwner = String(thread.author_username).toLowerCase() === String(req.username).toLowerCase();
+        if (thread.status !== 'approved' && !isOwner) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề.' });
+        }
+        if (thread.is_locked) {
+            await client.query('ROLLBACK');
+            return res.status(423).json({ success: false, error: 'Chủ đề này đã khóa trả lời.' });
+        }
+        const { rows } = await client.query(
+            `INSERT INTO public.forum_replies (thread_id, body_html, author_username)
+             VALUES ($1, $2, $3) RETURNING id, thread_id, body_html, author_username, created_at`,
+            [threadId, bodyHtml, req.username]
+        );
+        await client.query('UPDATE public.forum_threads SET last_activity_at = NOW(), updated_at = NOW() WHERE id = $1', [threadId]);
+        await createForumNotification(client, {
+            recipient: thread.author_username, actor: req.username, threadId, replyId: rows[0].id,
+            type: 'reply', message: `${req.username} đã trả lời chủ đề của bạn.`
+        });
+        await client.query('COMMIT');
+        const reply = await pool.query(
+            `SELECT r.id, r.thread_id, r.body_html, r.author_username, r.created_at,
+                    COALESCE(u.full_name, '') AS full_name, COALESCE(u.avatar_url, '') AS avatar_url,
+                    cultivation.points AS tu_vi_points,
+                    cultivation.equipped_frame_mode,
+                    cultivation.equipped_frame_realm,
+                    cultivation.equipped_frame_index
+             FROM public.forum_replies r LEFT JOIN public.users u ON LOWER(u.username) = LOWER(r.author_username)
+             LEFT JOIN public.user_cultivation cultivation ON LOWER(cultivation.username) = LOWER(r.author_username)
+             WHERE r.id = $1`,
+            [rows[0].id]
+        );
+        const row = reply.rows[0];
+        return res.status(201).json({ success: true, data: {
+            id: String(row.id), threadId: String(row.thread_id), body: row.body_html,
+            authorId: `user:${String(row.author_username).toLowerCase()}`, authorUsername: row.author_username,
+            authorName: row.full_name || row.author_username, avatar: row.avatar_url || '',
+            tuViFrame: getSocialTuViFrame(row),
+            createdAt: new Date(row.created_at).getTime(), likesCount: 0, likedByMe: false
+        } });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        return handleForumRouteError(res, error, 'trả lời chủ đề forum');
+    } finally {
+        client.release();
+    }
+});
+
+app.patch('/api/forum/replies/:replyId', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const replyId = forumRecordId(req.params.replyId);
+    if (!replyId) return res.status(400).json({ success: false, error: 'Mã trả lời không hợp lệ.' });
+    let bodyHtml;
+    try { bodyHtml = sanitizeForumHtml(req.body && (req.body.bodyHtml || req.body.body)); }
+    catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+    if (stripHtml(bodyHtml).length < 3) return res.status(400).json({ success: false, error: 'Nội dung trả lời cần có ít nhất 3 ký tự.' });
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.forum_replies SET body_html = $1, updated_at = NOW()
+             WHERE id = $2 AND LOWER(author_username) = LOWER($3) AND deleted_at IS NULL
+             RETURNING id, thread_id, body_html, author_username, created_at, updated_at`,
+            [bodyHtml, replyId, req.username]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy câu trả lời hoặc bạn không có quyền sửa.' });
+        return res.json({ success: true, data: { ...rows[0], id: String(rows[0].id), threadId: String(rows[0].thread_id), body: rows[0].body_html } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'cập nhật trả lời forum');
+    }
+});
+
+app.delete('/api/forum/replies/:replyId', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const replyId = forumRecordId(req.params.replyId);
+    if (!replyId) return res.status(400).json({ success: false, error: 'Mã trả lời không hợp lệ.' });
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.forum_replies SET deleted_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND LOWER(author_username) = LOWER($2) AND deleted_at IS NULL
+             RETURNING thread_id`,
+            [replyId, req.username]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy câu trả lời hoặc bạn không có quyền xóa.' });
+        await pool.query('UPDATE public.forum_threads SET last_activity_at = NOW() WHERE id = $1', [rows[0].thread_id]);
+        return res.json({ success: true, data: { id: String(replyId), deleted: true } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'xóa trả lời forum');
+    }
+});
+
+app.post('/api/forum/reactions', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const targetType = String(req.body && req.body.targetType || '');
+    const targetId = forumRecordId(req.body && req.body.targetId);
+    if (!['thread', 'reply'].includes(targetType) || !targetId) {
+        return res.status(400).json({ success: false, error: 'Đối tượng cảm xúc không hợp lệ.' });
+    }
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        let target;
+        if (targetType === 'thread') {
+            const result = await client.query(
+                `SELECT id AS target_id, id AS thread_id, author_username, status
+                 FROM public.forum_threads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [targetId]
+            );
+            target = result.rows[0];
+        } else {
+            const result = await client.query(
+                `SELECT r.id AS target_id, r.thread_id, t.author_username, t.status
+                 FROM public.forum_replies r JOIN public.forum_threads t ON t.id = r.thread_id
+                 WHERE r.id = $1 AND r.deleted_at IS NULL AND t.deleted_at IS NULL FOR UPDATE OF r`, [targetId]
+            );
+            target = result.rows[0];
+        }
+        if (!target || (target.status !== 'approved' && String(target.author_username).toLowerCase() !== String(req.username).toLowerCase())) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy nội dung cần thả cảm xúc.' });
+        }
+        const existing = await client.query(
+            `DELETE FROM public.forum_reactions
+             WHERE target_type = $1 AND target_id = $2 AND LOWER(username) = LOWER($3) RETURNING id`,
+            [targetType, targetId, req.username]
+        );
+        const likedByMe = existing.rowCount === 0;
+        if (likedByMe) {
+            await client.query(
+                `INSERT INTO public.forum_reactions (target_type, target_id, username, emoji)
+                 VALUES ($1, $2, $3, '👍') ON CONFLICT DO NOTHING`,
+                [targetType, targetId, req.username]
+            );
+            await createForumNotification(client, {
+                recipient: target.author_username, actor: req.username, threadId: target.thread_id,
+                replyId: targetType === 'reply' ? targetId : null, type: 'reaction',
+                message: `${req.username} đã thả cảm xúc cho bài viết của bạn.`
+            });
+        }
+        const { rows: countRows } = await client.query(
+            'SELECT COUNT(*)::int AS count FROM public.forum_reactions WHERE target_type = $1 AND target_id = $2',
+            [targetType, targetId]
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { targetType, targetId: String(targetId), likedByMe, likesCount: Number(countRows[0].count) || 0 } });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        return handleForumRouteError(res, error, 'thả cảm xúc forum');
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/forum/reports', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const targetType = String(req.body && req.body.targetType || '');
+    const targetId = forumRecordId(req.body && req.body.targetId);
+    const reason = String(req.body && req.body.reason || 'Nội dung cần được quản trị viên xem xét.').trim().slice(0, 1000);
+    if (!['thread', 'reply'].includes(targetType) || !targetId) return res.status(400).json({ success: false, error: 'Đối tượng báo cáo không hợp lệ.' });
+    try {
+        const target = targetType === 'thread'
+            ? await pool.query('SELECT id, author_username FROM public.forum_threads WHERE id = $1 AND deleted_at IS NULL', [targetId])
+            : await pool.query('SELECT r.id, r.thread_id, r.author_username FROM public.forum_replies r WHERE r.id = $1 AND r.deleted_at IS NULL', [targetId]);
+        if (!target.rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy nội dung cần báo cáo.' });
+        if (String(target.rows[0].author_username).toLowerCase() === String(req.username).toLowerCase()) {
+            return res.status(400).json({ success: false, error: 'Bạn không thể báo cáo nội dung của chính mình.' });
+        }
+        const threadId = targetType === 'thread' ? targetId : target.rows[0].thread_id;
+        const { rows } = await pool.query(
+            `INSERT INTO public.forum_reports (target_type, target_id, thread_id, reporter_username, reason)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING id, status, created_at`,
+            [targetType, targetId, threadId, req.username, reason || 'Nội dung cần được quản trị viên xem xét.']
+        );
+        if (rows.length) return res.status(201).json({ success: true, data: { id: String(rows[0].id), status: rows[0].status, createdAt: new Date(rows[0].created_at).getTime() } });
+        const existing = await pool.query(
+            `SELECT id, status, created_at FROM public.forum_reports
+             WHERE target_type = $1 AND target_id = $2 AND LOWER(reporter_username) = LOWER($3) AND status = 'open' LIMIT 1`,
+            [targetType, targetId, req.username]
+        );
+        return res.json({ success: true, data: { id: String(existing.rows[0].id), status: existing.rows[0].status, alreadyReported: true } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'gửi báo cáo forum');
+    }
+});
+
+app.post('/api/forum/ads', requireUserSession, requireActiveUser, forumWriteLimiter, async (req, res) => {
+    const rawUrl = String(req.body && (req.body.url || req.body.targetUrl) || '').trim();
+    let targetUrl;
+    try {
+        const parsed = new URL(rawUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('bad-url');
+        targetUrl = parsed.href;
+    } catch (_) {
+        return res.status(400).json({ success: false, error: 'Đường dẫn đích cần bắt đầu bằng http:// hoặc https://.' });
+    }
+    const days = Number(req.body && req.body.days);
+    if (!Number.isInteger(days) || days < 1 || days > 365) return res.status(400).json({ success: false, error: 'Thời lượng quảng cáo cần từ 1 đến 365 ngày.' });
+    const banner = String(req.body && req.body.banner || '').trim();
+    const safeBanner = /^(https?:\/\/|\/|data:image\/(?:jpeg|png|webp|gif);base64,)/i.test(banner) && banner.length <= 2600000 ? banner : '';
+    if (banner && !safeBanner) return res.status(400).json({ success: false, error: 'Ảnh banner hoặc đường dẫn banner không hợp lệ.' });
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO public.forum_ads (username, target_url, banner_url, days)
+             VALUES ($1, $2, $3, $4) RETURNING id, target_url, banner_url, days, status, created_at`,
+            [req.username, targetUrl, safeBanner || null, days]
+        );
+        const ad = rows[0];
+        return res.status(201).json({ success: true, data: {
+            id: String(ad.id), url: ad.target_url, banner: ad.banner_url || '', days: Number(ad.days),
+            status: ad.status, createdAt: new Date(ad.created_at).getTime()
+        }, message: 'Yêu cầu quảng cáo đang chờ duyệt.' });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'gửi yêu cầu quảng cáo forum');
+    }
+});
+
+app.get('/api/admin/forum/threads', requireAdminToken, async (req, res) => {
+    const status = FORUM_THREAD_STATUSES.has(String(req.query.status || 'pending')) ? String(req.query.status || 'pending') : 'pending';
+    try {
+        const data = await queryForumThreads('', { status, sort: 'new', page: req.query.page, limit: req.query.limit });
+        return res.json({ success: true, data });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải hàng chờ kiểm duyệt forum');
+    }
+});
+
+app.patch('/api/admin/forum/threads/:threadId/review', requireAdminToken, async (req, res) => {
+    const threadId = forumRecordId(req.params.threadId);
+    const status = String(req.body && req.body.status || '');
+    if (!threadId || !['approved', 'rejected', 'hidden', 'deleted'].includes(status)) {
+        return res.status(400).json({ success: false, error: 'Trạng thái kiểm duyệt không hợp lệ.' });
+    }
+    const note = String(req.body && req.body.note || '').trim().slice(0, 1000);
+    const isPinned = req.body && typeof req.body.isPinned === 'boolean' ? req.body.isPinned : null;
+    const isLocked = req.body && typeof req.body.isLocked === 'boolean' ? req.body.isLocked : null;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.forum_threads
+             SET status = $1, moderation_note = $2, reviewed_by = $3, reviewed_at = NOW(),
+                 is_pinned = COALESCE($5, is_pinned), is_locked = COALESCE($6, is_locked),
+                 deleted_at = CASE WHEN $1 = 'deleted' THEN NOW() ELSE NULL END,
+                 updated_at = NOW(), last_activity_at = NOW()
+             WHERE id = $4
+             RETURNING id, author_username`,
+            [status, note || null, req.admin.username, threadId, isPinned, isLocked]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề cần duyệt.' });
+        }
+        if (['approved', 'rejected', 'hidden'].includes(status)) {
+            await createForumNotification(client, {
+                recipient: rows[0].author_username, actor: req.admin.username, threadId,
+                type: status, message: status === 'approved' ? 'Chủ đề của bạn đã được duyệt.' : `Trạng thái chủ đề đã cập nhật: ${status}.${note ? ` ${note}` : ''}`
+            });
+        }
+        await client.query(
+            `INSERT INTO public.forum_moderation_log (target_type, target_id, action, note, admin_username)
+             VALUES ('thread', $1, $2, $3, $4)`,
+            [threadId, status, note || null, req.admin.username]
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { id: String(threadId), status, note, isPinned, isLocked } });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        return handleForumRouteError(res, error, 'duyệt chủ đề forum');
+    } finally {
+        client.release();
+    }
+});
+
+app.get('/api/admin/forum/replies', requireAdminToken, async (req, res) => {
+    const status = ['approved', 'hidden', 'deleted'].includes(String(req.query.status)) ? String(req.query.status) : 'hidden';
+    try {
+        const { rows } = await pool.query(
+            `SELECT r.id, r.thread_id, LEFT(REGEXP_REPLACE(r.body_html, '<img[^>]*>', '', 'gi'), 2400) AS body_html,
+                    r.author_username, r.status, r.moderation_note,
+                    r.created_at, t.title AS thread_title, t.category,
+                    COALESCE(u.full_name, '') AS full_name, COALESCE(u.avatar_url, '') AS avatar_url
+             FROM public.forum_replies r
+             JOIN public.forum_threads t ON t.id = r.thread_id
+             LEFT JOIN public.users u ON LOWER(u.username) = LOWER(r.author_username)
+             WHERE r.status = $1 ORDER BY r.created_at DESC LIMIT $2`,
+            [status, Math.max(1, Math.min(200, Number(req.query.limit) || 100))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), threadId: String(row.thread_id), threadTitle: row.thread_title,
+            category: row.category, body: sanitizeForumHtml(row.body_html),
+            authorUsername: row.author_username, authorName: row.full_name || row.author_username,
+            avatar: row.avatar_url || '', status: row.status, note: row.moderation_note || '',
+            createdAt: new Date(row.created_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải hàng chờ kiểm duyệt câu trả lời');
+    }
+});
+
+app.patch('/api/admin/forum/replies/:replyId/review', requireAdminToken, async (req, res) => {
+    const replyId = forumRecordId(req.params.replyId);
+    const status = String(req.body && req.body.status || '');
+    if (!replyId || !['approved', 'hidden', 'deleted'].includes(status)) {
+        return res.status(400).json({ success: false, error: 'Trạng thái kiểm duyệt câu trả lời không hợp lệ.' });
+    }
+    const note = String(req.body && req.body.note || '').trim().slice(0, 1000);
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.forum_replies SET status = $1, moderation_note = $2,
+                 reviewed_by = $3, reviewed_at = NOW(),
+                 deleted_at = CASE WHEN $1 = 'deleted' THEN NOW() ELSE NULL END,
+                 updated_at = NOW()
+             WHERE id = $4 RETURNING id, thread_id, author_username`,
+            [status, note || null, req.admin.username, replyId]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy câu trả lời.' });
+        }
+        await client.query('UPDATE public.forum_threads SET last_activity_at = NOW(), updated_at = NOW() WHERE id = $1', [rows[0].thread_id]);
+        if (status !== 'deleted') {
+            await createForumNotification(client, {
+                recipient: rows[0].author_username, actor: req.admin.username, threadId: rows[0].thread_id,
+                replyId, type: status === 'approved' ? 'approved' : 'hidden',
+                message: status === 'approved' ? 'Câu trả lời của bạn đã được duyệt.' : `Câu trả lời đã bị ẩn.${note ? ` ${note}` : ''}`
+            });
+        }
+        await client.query(
+            `INSERT INTO public.forum_moderation_log (target_type, target_id, action, note, admin_username)
+             VALUES ('reply', $1, $2, $3, $4)`,
+            [replyId, status, note || null, req.admin.username]
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { id: String(replyId), status, note } });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        return handleForumRouteError(res, error, 'duyệt câu trả lời forum');
+    } finally {
+        client.release();
+    }
+});
+
+app.get('/api/admin/forum/reports', requireAdminToken, async (req, res) => {
+    const status = ['open', 'reviewed', 'dismissed'].includes(String(req.query.status)) ? String(req.query.status) : 'open';
+    try {
+        const { rows } = await pool.query(
+            `SELECT report.id, report.target_type, report.target_id, report.thread_id,
+                    report.reporter_username, report.reason, report.status, report.admin_note, report.created_at,
+                    thread.title AS thread_title,
+                    COALESCE(reporter.full_name, report.reporter_username) AS reporter_name
+             FROM public.forum_reports report
+             LEFT JOIN public.forum_threads thread ON thread.id = report.thread_id
+             LEFT JOIN public.users reporter ON LOWER(reporter.username) = LOWER(report.reporter_username)
+             WHERE report.status = $1 ORDER BY report.created_at ASC LIMIT $2`,
+            [status, Math.max(1, Math.min(200, Number(req.query.limit) || 100))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), targetType: row.target_type, targetId: String(row.target_id),
+            threadId: String(row.thread_id), threadTitle: row.thread_title || '',
+            reporterUsername: row.reporter_username, reporterName: row.reporter_name,
+            reason: row.reason, status: row.status, note: row.admin_note || '', createdAt: new Date(row.created_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải báo cáo forum');
+    }
+});
+
+app.patch('/api/admin/forum/reports/:reportId/review', requireAdminToken, async (req, res) => {
+    const reportId = forumRecordId(req.params.reportId);
+    const status = String(req.body && req.body.status || '');
+    if (!reportId || !['reviewed', 'dismissed'].includes(status)) return res.status(400).json({ success: false, error: 'Trạng thái báo cáo không hợp lệ.' });
+    const note = String(req.body && req.body.note || '').trim().slice(0, 1000);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.forum_reports SET status = $1, admin_note = $2, reviewed_by = $3, reviewed_at = NOW()
+             WHERE id = $4 RETURNING id`,
+            [status, note || null, req.admin.username, reportId]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy báo cáo.' });
+        await pool.query(
+            `INSERT INTO public.forum_moderation_log (target_type, target_id, action, note, admin_username)
+             VALUES ('report', $1, $2, $3, $4)`,
+            [reportId, status, note || null, req.admin.username]
+        );
+        return res.json({ success: true, data: { id: String(reportId), status, note } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'duyệt báo cáo forum');
+    }
+});
+
+app.get('/api/admin/forum/ads', requireAdminToken, async (req, res) => {
+    const status = ['pending', 'approved', 'rejected', 'expired'].includes(String(req.query.status)) ? String(req.query.status) : 'pending';
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, username, target_url, banner_url, days, status, admin_note, created_at
+             FROM public.forum_ads WHERE status = $1 ORDER BY created_at ASC LIMIT $2`,
+            [status, Math.max(1, Math.min(200, Number(req.query.limit) || 100))]
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            id: String(row.id), username: row.username, url: row.target_url, banner: row.banner_url || '',
+            days: Number(row.days), status: row.status, note: row.admin_note || '', createdAt: new Date(row.created_at).getTime()
+        })) });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'tải quảng cáo chờ duyệt');
+    }
+});
+
+app.patch('/api/admin/forum/ads/:adId/review', requireAdminToken, async (req, res) => {
+    const adId = forumRecordId(req.params.adId);
+    const status = String(req.body && req.body.status || '');
+    if (!adId || !['approved', 'rejected', 'expired'].includes(status)) return res.status(400).json({ success: false, error: 'Trạng thái quảng cáo không hợp lệ.' });
+    const note = String(req.body && req.body.note || '').trim().slice(0, 1000);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.forum_ads SET status = $1, admin_note = $2, reviewed_by = $3, reviewed_at = NOW()
+             WHERE id = $4 RETURNING id`,
+            [status, note || null, req.admin.username, adId]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu quảng cáo.' });
+        await pool.query(
+            `INSERT INTO public.forum_moderation_log (target_type, target_id, action, note, admin_username)
+             VALUES ('ad', $1, $2, $3, $4)`,
+            [adId, status, note || null, req.admin.username]
+        );
+        return res.json({ success: true, data: { id: String(adId), status, note } });
+    } catch (error) {
+        return handleForumRouteError(res, error, 'duyệt quảng cáo forum');
+    }
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   SECTION 52: 404 & GLOBAL ERROR HANDLERS
    ═══════════════════════════════════════════════════════════════════════════ */
 
 app.use((req, res) => res.status(404).json({ error: 'API không tồn tại: ' + req.path }));
@@ -8218,12 +9953,14 @@ app.use((err, req, res, next) => {
 });
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 52: START SERVER
+   SECTION 53: START SERVER
    ═══════════════════════════════════════════════════════════════════════════ */
 
 async function startServer() {
     await initDB();
+    await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
+    await initForumTables();
     await initNotificationTables();
 
     const server = app.listen(PORT, async () => {
