@@ -7,6 +7,8 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const PRESS_PUBLICATIONS = require('./data/press-publications.json');
+const TIKTOK_CHANNELS = require('./data/tiktok-channels.json');
 const https = require('https');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -963,6 +965,93 @@ async function initTuTienCheckinHistory() {
     }
 }
 
+async function initPressTables() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.press_orders (
+                id BIGSERIAL PRIMARY KEY,
+                order_code VARCHAR(40) NOT NULL UNIQUE,
+                customer_username VARCHAR(100) NOT NULL,
+                publication_id INTEGER NOT NULL,
+                publication_key VARCHAR(100) NOT NULL,
+                publication_name VARCHAR(180) NOT NULL,
+                publication_url TEXT,
+                title VARCHAR(240) NOT NULL,
+                contact VARCHAR(180) NOT NULL,
+                customer_note TEXT NOT NULL DEFAULT '',
+                price_vnd BIGINT NOT NULL CHECK (price_vnd > 0),
+                docx_object_key TEXT,
+                docx_filename VARCHAR(255),
+                status VARCHAR(20) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'processing', 'published', 'rejected')),
+                admin_note TEXT NOT NULL DEFAULT '',
+                refunded_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT press_orders_docx_pair CHECK (
+                    (docx_object_key IS NULL AND docx_filename IS NULL)
+                    OR (docx_object_key IS NOT NULL AND docx_filename IS NOT NULL)
+                )
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS press_orders_customer_created_idx
+            ON public.press_orders (LOWER(customer_username), created_at DESC)
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS press_orders_status_created_idx
+            ON public.press_orders (status, created_at DESC)
+        `);
+    } catch (error) {
+        console.error('❌ Không thể khởi tạo đơn dịch vụ lên báo:', error.message);
+        throw error;
+    }
+}
+
+async function initTikTokChannelTables() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.tiktok_channel_orders (
+                id BIGSERIAL PRIMARY KEY,
+                order_code VARCHAR(40) NOT NULL UNIQUE,
+                customer_username VARCHAR(100) NOT NULL,
+                channel_id INTEGER NOT NULL,
+                channel_title VARCHAR(180) NOT NULL,
+                channel_username VARCHAR(100) NOT NULL,
+                category VARCHAR(60) NOT NULL DEFAULT '',
+                market VARCHAR(12) NOT NULL DEFAULT 'VN',
+                followers BIGINT NOT NULL DEFAULT 0 CHECK (followers >= 0),
+                likes BIGINT NOT NULL DEFAULT 0 CHECK (likes >= 0),
+                price_vnd BIGINT NOT NULL CHECK (price_vnd > 0),
+                status VARCHAR(20) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'processing', 'completed', 'rejected')),
+                admin_note TEXT NOT NULL DEFAULT '',
+                refunded_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS tiktok_channel_orders_active_channel_idx
+            ON public.tiktok_channel_orders (channel_id)
+            WHERE status IN ('pending', 'processing', 'completed')
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS tiktok_channel_orders_customer_created_idx
+            ON public.tiktok_channel_orders (LOWER(customer_username), created_at DESC)
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS tiktok_channel_orders_status_created_idx
+            ON public.tiktok_channel_orders (status, created_at DESC)
+        `);
+    } catch (error) {
+        console.error('❌ Không thể khởi tạo đơn Kênh TikTok:', error.message);
+        throw error;
+    }
+}
+
 async function initForumTables() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS public.forum_threads (
@@ -1074,6 +1163,14 @@ async function initForumTables() {
             note TEXT,
             admin_username VARCHAR(100) NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.forum_member_settings (
+            username VARCHAR(100) PRIMARY KEY,
+            cover_image_url TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
     `);
     await pool.query(`CREATE INDEX IF NOT EXISTS forum_threads_feed_idx
@@ -1737,7 +1834,7 @@ const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
     ...(FRONTEND_URL_1 ? [FRONTEND_URL_1] : []),
     'https://buyoptimizertc.infinityfreeapp.com',
-    'https://cqtmmo.infinityfreeapp.com',
+    'http://testtcmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'http://localhost:3000',
@@ -2411,6 +2508,1005 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
     } catch (err) {
         console.error('Lỗi lấy đơn hàng người dùng:', err.message);
         return res.status(500).json({ success: false, error: 'Không thể tải đơn hàng.' });
+    }
+});
+
+const claudeUsageCheckLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 12,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Bạn kiểm tra quá nhiều lần. Vui lòng thử lại sau.' }
+});
+
+async function requestAnthropicAccountApi(pathname, apiKey, params = {}, beta = false) {
+    const url = new URL(`https://api.anthropic.com${pathname}`);
+    for (const [name, value] of Object.entries(params)) {
+        if (Array.isArray(value)) value.forEach(item => url.searchParams.append(name, String(item)));
+        else if (value !== undefined && value !== null && value !== '') url.searchParams.set(name, String(value));
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    try {
+        const response = await fetch(url, {
+            method: 'GET',
+            headers: {
+                'Accept': 'application/json',
+                'anthropic-version': '2026-10-21',
+                'x-api-key': apiKey,
+                ...(beta ? { 'anthropic-beta': 'analytics-usage-cost-2026-08-24' } : {})
+            },
+            signal: controller.signal
+        });
+        const text = await response.text();
+        let data = {};
+        try { data = text ? JSON.parse(text) : {}; } catch (_) { data = {}; }
+        if (!response.ok) {
+            const error = new Error('Anthropic API request failed.');
+            error.status = response.status;
+            error.providerErrorType = data && data.error && data.error.type;
+            throw error;
+        }
+        return data;
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
+function anthropicKeyHintMatches(secret, hint) {
+    if (typeof secret !== 'string' || typeof hint !== 'string' || !hint.includes('...')) return false;
+    const [prefix, suffix] = hint.split('...');
+    return Boolean(prefix && suffix && secret.startsWith(prefix) && secret.endsWith(suffix));
+}
+
+async function findAnthropicKeyMetadata(apiKey) {
+    const records = [];
+    let afterId = '';
+    for (let page = 0; page < 5; page += 1) {
+        const params = { limit: 1000 };
+        if (afterId) params.after_id = afterId;
+        const data = await requestAnthropicAccountApi('/v1/organizations/api_keys', apiKey, params);
+        const pageRecords = Array.isArray(data.data) ? data.data : [];
+        records.push(...pageRecords);
+        const matched = pageRecords.find(record => anthropicKeyHintMatches(apiKey, record.partial_key_hint));
+        if (matched) return { available: true, matched, records };
+        if (!data.has_more || !data.last_id) break;
+        afterId = String(data.last_id);
+    }
+    return { available: true, matched: null, records };
+}
+
+function claudeAnalyticsRange() {
+    const ending = new Date();
+    ending.setUTCHours(0, 0, 0, 0);
+    ending.setUTCDate(ending.getUTCDate() + 1);
+    const starting = new Date(ending);
+    starting.setUTCDate(starting.getUTCDate() - 30);
+    return { starting_at: starting.toISOString(), ending_at: ending.toISOString() };
+}
+
+function anthropicAnalyticsDaily(usageReport, costReport) {
+    const byDay = new Map();
+    const getDay = date => {
+        const day = String(date || '').slice(0, 10);
+        if (!byDay.has(day)) byDay.set(day, {
+            date: day,
+            requests: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            costUsd: 0
+        });
+        return byDay.get(day);
+    };
+
+    for (const item of (Array.isArray(usageReport.data) ? usageReport.data : [])) {
+        const row = getDay(item.starting_at);
+        const usage = item.usage || {};
+        const cacheCreation = usage.cache_creation || {};
+        const cacheTokens = Object.values(cacheCreation).reduce((sum, value) => sum + (Number(value) || 0), 0);
+        const inputTokens = (Number(usage.uncached_input_tokens) || 0) +
+            (Number(usage.cache_read_input_tokens) || 0) + cacheTokens;
+        const outputTokens = Number(usage.output_tokens) || 0;
+        row.requests += Number(usage.requests) || 0;
+        row.inputTokens += inputTokens;
+        row.outputTokens += outputTokens;
+        row.totalTokens += Number(usage.total_tokens) || (inputTokens + outputTokens);
+    }
+
+    for (const item of (Array.isArray(costReport.data) ? costReport.data : [])) {
+        const row = getDay(item.starting_at);
+        const amount = Number(item.cost && item.cost.amount) || 0;
+        row.costUsd += amount / 100;
+    }
+
+    return [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function legacyAnthropicUsageDaily(report) {
+    const byDay = new Map();
+    for (const bucket of (Array.isArray(report.data) ? report.data : [])) {
+        const date = String(bucket.starting_at || '').slice(0, 10);
+        if (!date) continue;
+        const row = byDay.get(date) || { date, requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 };
+        for (const usage of (Array.isArray(bucket.results) ? bucket.results : [])) {
+            const cacheCreation = usage.cache_creation || {};
+            const cacheTokens = Object.values(cacheCreation).reduce((sum, value) => sum + (Number(value) || 0), 0);
+            const inputTokens = (Number(usage.uncached_input_tokens) || 0) + (Number(usage.cache_read_input_tokens) || 0) + cacheTokens;
+            const outputTokens = Number(usage.output_tokens) || 0;
+            row.inputTokens += inputTokens;
+            row.outputTokens += outputTokens;
+            row.totalTokens += inputTokens + outputTokens;
+        }
+        byDay.set(date, row);
+    }
+    return [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+app.post('/api/ai-agent/claude-usage', requireUserSession, requireActiveUser, claudeUsageCheckLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const apiKey = String(req.body && req.body.apiKey || '').trim();
+    if (!/^sk-ant-[A-Za-z0-9_-]{16,}$/.test(apiKey) || apiKey.length > 300) {
+        return res.status(400).json({ success: false, error: 'API Key Claude không đúng định dạng.' });
+    }
+
+    try {
+        // Validate the exact key first. It is never written to logs or persistent storage.
+        await requestAnthropicAccountApi('/v1/models', apiKey, { limit: 1 });
+    } catch (error) {
+        if (error.status === 401) {
+            return res.status(401).json({ success: false, error: 'API Key không hợp lệ, đã bị thu hồi hoặc hết hạn.' });
+        }
+        if (error.status === 429) {
+            return res.status(429).json({ success: false, error: 'Anthropic đang giới hạn yêu cầu. Vui lòng thử lại sau.' });
+        }
+        if (error.name === 'AbortError') {
+            return res.status(504).json({ success: false, error: 'Anthropic phản hồi quá thời gian chờ.' });
+        }
+        return res.status(502).json({ success: false, error: 'Không thể kết nối Anthropic để xác thực API Key.' });
+    }
+
+    let metadata = { available: false, matched: null, records: [] };
+    try {
+        metadata = await findAnthropicKeyMetadata(apiKey);
+    } catch (_) {
+        // A valid workspace-scoped key may not have organization key-list permissions.
+    }
+
+    const matchedKey = metadata.matched;
+    const keyId = matchedKey && typeof matchedKey.id === 'string' ? matchedKey.id : '';
+    const keyStatus = String(matchedKey && matchedKey.status || 'active');
+    if (keyStatus !== 'active') {
+        const message = keyStatus === 'expired' ? 'API Key đã hết hạn.' : 'API Key đang bị vô hiệu hóa hoặc đã lưu trữ.';
+        return res.status(401).json({ success: false, error: message });
+    }
+
+    const range = claudeAnalyticsRange();
+    if (keyId) {
+        const analyticsParams = {
+            ...range,
+            time_bucket_width: '1d',
+            order_by: 'time',
+            order: 'asc',
+            limit: 1000,
+            'api_key_ids[]': [keyId]
+        };
+        try {
+            const [usageReport, costReport] = await Promise.all([
+                requestAnthropicAccountApi('/v1/organizations/analytics/usage', apiKey, analyticsParams, true),
+                requestAnthropicAccountApi('/v1/organizations/analytics/cost', apiKey, analyticsParams, true)
+            ]);
+            const daily = anthropicAnalyticsDaily(usageReport, costReport);
+            const summary = daily.reduce((total, day) => ({
+                requests: total.requests + day.requests,
+                inputTokens: total.inputTokens + day.inputTokens,
+                outputTokens: total.outputTokens + day.outputTokens,
+                totalTokens: total.totalTokens + day.totalTokens,
+                costUsd: total.costUsd + day.costUsd
+            }), { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 });
+            return res.json({
+                success: true,
+                data: {
+                    key: { valid: true, status: keyStatus, expiresAt: matchedKey.expires_at || null, metadataAvailable: true },
+                    summary: { ...summary, requestsAvailable: true, costAvailable: true },
+                    daily,
+                    refreshedAt: usageReport.data_refreshed_at || null,
+                    message: 'Kiểm tra thành công: key, Usage, Cost.'
+                }
+            });
+        } catch (error) {
+            if (error.name === 'AbortError') {
+                return res.status(504).json({ success: false, error: 'Báo cáo Usage/Cost phản hồi quá thời gian chờ.' });
+            }
+            if (error.status === 429) {
+                return res.status(429).json({ success: false, error: 'Anthropic đang giới hạn truy vấn Usage/Cost. Vui lòng thử lại sau.' });
+            }
+            if (error.status !== 403 && error.status !== 400) {
+                return res.status(502).json({ success: false, error: 'Không thể tải báo cáo Usage/Cost từ Anthropic.' });
+            }
+        }
+    }
+
+    // The legacy Usage API accepts organization-scoped personal/service keys and can filter by key ID.
+    // It does not provide per-key request counts or per-key cost, so those values remain explicitly unavailable.
+    if (keyId) {
+        try {
+            const legacyUsage = await requestAnthropicAccountApi('/v1/organizations/usage_report/messages', apiKey, {
+                ...range,
+                bucket_width: '1d',
+                limit: 31,
+                'api_key_ids[]': [keyId]
+            });
+            const daily = legacyAnthropicUsageDaily(legacyUsage);
+            const summary = daily.reduce((total, day) => ({
+                inputTokens: total.inputTokens + day.inputTokens,
+                outputTokens: total.outputTokens + day.outputTokens,
+                totalTokens: total.totalTokens + day.totalTokens
+            }), { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+            return res.json({
+                success: true,
+                data: {
+                    key: { valid: true, status: keyStatus, expiresAt: matchedKey.expires_at || null, metadataAvailable: true },
+                    summary: { requests: 0, costUsd: 0, ...summary, requestsAvailable: false, costAvailable: false },
+                    daily,
+                    refreshedAt: null,
+                    message: 'Key còn hoạt động. Anthropic chỉ trả token usage cho key này; quyền hiện tại chưa cho xem request/cost.'
+                }
+            });
+        } catch (error) {
+            if (error.status === 429) {
+                return res.status(429).json({ success: false, error: 'Anthropic đang giới hạn truy vấn Usage. Vui lòng thử lại sau.' });
+            }
+            if (error.status === 401) {
+                return res.status(401).json({ success: false, error: 'API Key không còn quyền truy cập báo cáo Usage.' });
+            }
+        }
+    }
+
+    return res.json({
+        success: true,
+        data: {
+            key: {
+                valid: true,
+                status: 'active',
+                expiresAt: matchedKey && matchedKey.expires_at || null,
+                metadataAvailable: Boolean(matchedKey)
+            },
+            summary: { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, requestsAvailable: false, costAvailable: false },
+            daily: [],
+            refreshedAt: null,
+            message: 'Key đang hoạt động. Key hiện tại chưa có quyền xem báo cáo Usage/Cost theo key.'
+        }
+    });
+});
+
+const assistantChatLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 12,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Bạn gửi tin nhắn quá nhanh. Vui lòng chờ một chút.' }
+});
+
+const ASSISTANT_SYSTEM_INSTRUCTIONS = [
+    'Bạn là trợ lý tư vấn dịch vụ của TYON CAO MMO. Trả lời bằng tiếng Việt, ngắn gọn, thân thiện và thực tế.',
+    'Tư vấn các dịch vụ: Tăng Tương Tác, Auto MXH, Tick Xanh, Kênh TikTok, Quản lý Zalo, VPS, Proxy Cloud, Proxy Ngoại, Đấu API, AI Agent, Web Service, Dịch vụ lên báo, Forum MMO, Việc Làm, khóa học MMO, khóa học Code, Tài Nguyên.',
+    'Hỏi thêm nền tảng, mục tiêu, số lượng, khu vực và ngân sách nếu thông tin chưa đủ. Chỉ báo giá hoặc tồn kho khi dữ liệu được cung cấp trong cuộc trò chuyện; không tự tạo giá, số dư, trạng thái đơn hay cam kết kết quả.',
+    'Không yêu cầu người dùng gửi mật khẩu, OTP, cookie hoặc API key. Không tự đặt hàng, thanh toán hay thay đổi tài khoản. Dẫn người dùng tới trang dịch vụ hoặc hỗ trợ khi cần xác nhận thông tin riêng.',
+    'Nếu câu hỏi yêu cầu kiểm tra đơn hàng hoặc số dư cá nhân, hướng dẫn người dùng mở mục tương ứng trong tài khoản; không đoán dữ liệu cá nhân.'
+].join(' ');
+
+app.post('/api/assistant/chat', requireUserSession, requireActiveUser, assistantChatLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const apiKey = String(process.env.AI_ASSISTANT_API_KEY || '').trim();
+    if (!apiKey) {
+        return res.status(503).json({ success: false, code: 'AI_NOT_CONFIGURED', error: 'Trợ lý đang dùng chế độ tư vấn dự phòng.' });
+    }
+
+    const rawMessages = req.body && req.body.messages;
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+        return res.status(400).json({ success: false, error: 'Hãy nhập nội dung cần tư vấn.' });
+    }
+    const messages = rawMessages.slice(-12).map(item => ({
+        role: item && item.role === 'assistant' ? 'assistant' : 'user',
+        content: String(item && item.content || '').trim().slice(0, 2000)
+    })).filter(item => item.content);
+    if (!messages.length || messages.reduce((sum, item) => sum + item.content.length, 0) > 9000) {
+        return res.status(400).json({ success: false, error: 'Nội dung trò chuyện quá dài. Hãy rút gọn rồi thử lại.' });
+    }
+
+    const baseUrl = String(process.env.AI_ASSISTANT_BASE_URL || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+    const model = String(process.env.AI_ASSISTANT_MODEL || 'gpt-6.2-sol').trim();
+    let parsedBase;
+    try { parsedBase = new URL(baseUrl); } catch (_) {
+        return res.status(500).json({ success: false, error: 'Cấu hình địa chỉ AI không hợp lệ.' });
+    }
+    if (parsedBase.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(parsedBase.hostname)) {
+        return res.status(500).json({ success: false, error: 'Địa chỉ AI phải dùng HTTPS.' });
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    try {
+        const providerResponse = await fetch(`${baseUrl}/responses`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+            },
+            body: JSON.stringify({
+                model,
+                instructions: ASSISTANT_SYSTEM_INSTRUCTIONS,
+                input: messages,
+                max_output_tokens: 700,
+                store: false
+            }),
+            signal: controller.signal
+        });
+        const providerText = await providerResponse.text();
+        let providerData = {};
+        try { providerData = providerText ? JSON.parse(providerText) : {}; } catch (_) { providerData = {}; }
+        if (!providerResponse.ok) {
+            const status = providerResponse.status === 429 ? 503 : 502;
+            return res.status(status).json({ success: false, code: 'AI_PROVIDER_UNAVAILABLE', error: 'Trợ lý AI đang tạm bận; đã bật tư vấn dự phòng.' });
+        }
+
+        const reply = typeof providerData.output_text === 'string'
+            ? providerData.output_text.trim()
+            : (Array.isArray(providerData.output) ? providerData.output : [])
+                .filter(item => item && item.type === 'message')
+                .flatMap(item => Array.isArray(item.content) ? item.content : [])
+                .filter(item => item && item.type === 'output_text' && typeof item.text === 'string')
+                .map(item => item.text)
+                .join('\n')
+                .trim();
+        if (!reply) return res.status(502).json({ success: false, code: 'AI_EMPTY_REPLY', error: 'Trợ lý chưa tạo được câu trả lời; đã bật tư vấn dự phòng.' });
+        return res.json({ success: true, reply });
+    } catch (error) {
+        const timeout = error && error.name === 'AbortError';
+        return res.status(timeout ? 504 : 503).json({
+            success: false,
+            code: timeout ? 'AI_TIMEOUT' : 'AI_PROVIDER_UNAVAILABLE',
+            error: timeout ? 'Trợ lý phản hồi chậm; đã bật tư vấn dự phòng.' : 'Không kết nối được trợ lý AI; đã bật tư vấn dự phòng.'
+        });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+});
+
+function serializePressOrder(order) {
+    return {
+        id: Number(order.id),
+        order_code: order.order_code,
+        customer_username: order.customer_username || null,
+        publication_id: Number(order.publication_id),
+        publication_key: order.publication_key,
+        publication_name: order.publication_name,
+        publication_url: order.publication_url || null,
+        title: order.title,
+        contact: order.contact,
+        customer_note: order.customer_note || '',
+        docx_filename: order.docx_filename || null,
+        has_docx: Boolean(order.docx_object_key),
+        price_vnd: Number(order.price_vnd) || 0,
+        status: order.status,
+        admin_note: order.admin_note || '',
+        refunded_at: order.refunded_at || null,
+        created_at: order.created_at,
+        updated_at: order.updated_at
+    };
+}
+
+function serializeTikTokChannelOrder(order) {
+    return {
+        id: String(order.id),
+        order_code: String(order.order_code || ''),
+        channel_id: Number(order.channel_id),
+        channel_title: String(order.channel_title || ''),
+        channel_username: String(order.channel_username || ''),
+        category: String(order.category || ''),
+        market: String(order.market || 'VN'),
+        followers: Number(order.followers) || 0,
+        likes: Number(order.likes) || 0,
+        price_vnd: Number(order.price_vnd) || 0,
+        status: String(order.status || 'pending'),
+        admin_note: String(order.admin_note || ''),
+        created_at: order.created_at,
+        updated_at: order.updated_at
+    };
+}
+
+app.get('/api/tiktok/channels', async (req, res) => {
+    try {
+        const reservedIds = new Set();
+        if (pool) {
+            const { rows } = await pool.query(
+                `SELECT channel_id FROM public.tiktok_channel_orders
+                 WHERE status IN ('pending', 'processing', 'completed')`
+            );
+            rows.forEach(row => reservedIds.add(Number(row.channel_id)));
+        }
+        const data = TIKTOK_CHANNELS
+            .filter(channel => !reservedIds.has(Number(channel.id)) && channel.status !== 'inactive')
+            .map(channel => ({
+                ...channel,
+                tags: Array.isArray(channel.tags) ? channel.tags : [],
+                purchasable: channel.purchasable === true,
+                status: 'active'
+            }));
+        res.set('Cache-Control', 'no-store');
+        return res.json({ success: true, data });
+    } catch (error) {
+        console.error('Không thể tải danh sách Kênh TikTok:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách kênh.' });
+    }
+});
+
+app.get('/api/tiktok/orders', requireUserSession, async (req, res) => {
+    try {
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(requestedLimit)
+            ? Math.min(Math.max(requestedLimit, 1), 50)
+            : 30;
+        const { rows } = await pool.query(
+            `SELECT id, order_code, channel_id, channel_title, channel_username,
+                    category, market, followers, likes, price_vnd, status, admin_note,
+                    created_at, updated_at
+             FROM public.tiktok_channel_orders
+             WHERE LOWER(customer_username) = LOWER($1)
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [req.username, limit]
+        );
+        return res.json({ success: true, data: rows.map(serializeTikTokChannelOrder) });
+    } catch (error) {
+        console.error('Không thể tải đơn Kênh TikTok:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải đơn Kênh TikTok.' });
+    }
+});
+
+app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req, res) => {
+    const channelId = Number(req.body && req.body.channel_id);
+    const channel = TIKTOK_CHANNELS.find(item => Number(item.id) === channelId && item.status !== 'inactive');
+    if (!Number.isSafeInteger(channelId) || !channel) {
+        return res.status(400).json({ success: false, error: 'Kênh TikTok không hợp lệ.' });
+    }
+    if (channel.purchasable !== true) {
+        return res.status(409).json({ success: false, error: 'Kênh tham khảo chưa được mở bán.' });
+    }
+    const price = Number(channel.price_vnd);
+    if (!Number.isSafeInteger(price) || price <= 0) {
+        return res.status(503).json({ success: false, error: 'Giá kênh chưa sẵn sàng.' });
+    }
+
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        await client.query('SELECT pg_advisory_xact_lock($1)', [channelId]);
+        const { rows: existingOrders } = await client.query(
+            `SELECT id FROM public.tiktok_channel_orders
+             WHERE channel_id = $1 AND status IN ('pending', 'processing', 'completed')
+             LIMIT 1`,
+            [channelId]
+        );
+        if (existingOrders.length) {
+            const error = new Error('Kênh này vừa được người khác mua. Vui lòng chọn kênh khác.');
+            error.statusCode = 409;
+            throw error;
+        }
+
+        const { rows: users } = await client.query(
+            `SELECT username, full_name, balance FROM users
+             WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+            [req.username]
+        );
+        const user = users[0];
+        if (!user) {
+            const error = new Error('Không tìm thấy tài khoản.');
+            error.statusCode = 404;
+            throw error;
+        }
+        const { rows: updatedUsers } = await client.query(
+            `UPDATE users SET balance = balance - $1
+             WHERE LOWER(username) = LOWER($2) AND balance >= $1
+             RETURNING balance`,
+            [price, user.username]
+        );
+        if (!updatedUsers.length) {
+            const error = new Error('Số dư ví không đủ. Vui lòng nạp thêm tiền.');
+            error.statusCode = 400;
+            throw error;
+        }
+
+        const orderCode = `TIKTOK-${generateOrderCode().slice(4)}`;
+        const category = Array.isArray(channel.tags) ? String(channel.tags[0] || '') : '';
+        const { rows: inserted } = await client.query(
+            `INSERT INTO public.tiktok_channel_orders (
+                order_code, customer_username, channel_id, channel_title,
+                channel_username, category, market, followers, likes, price_vnd, status
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending')
+             RETURNING id, order_code, channel_id, channel_title, channel_username,
+                       category, market, followers, likes, price_vnd, status, admin_note,
+                       created_at, updated_at`,
+            [
+                orderCode,
+                user.username,
+                channelId,
+                String(channel.title || 'Kênh TikTok'),
+                String(channel.username || ''),
+                category,
+                String(channel.market || 'VN'),
+                Number(channel.followers) || 0,
+                Number(channel.likes) || 0,
+                price
+            ]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+
+        const order = serializeTikTokChannelOrder(inserted[0]);
+        return res.status(201).json({
+            success: true,
+            message: 'Đã thanh toán và tạo đơn mua kênh.',
+            data: { balance_after: Number(updatedUsers[0].balance), order }
+        });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); }
+            catch (rollbackError) { console.error('Rollback đơn TikTok thất bại:', rollbackError.message); }
+        }
+        if (error.statusCode) return res.status(error.statusCode).json({ success: false, error: error.message });
+        if (error.code === '23505') {
+            return res.status(409).json({ success: false, error: 'Kênh này vừa được người khác mua. Vui lòng chọn kênh khác.' });
+        }
+        console.error('Lỗi tạo đơn Kênh TikTok:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tạo đơn mua kênh. Vui lòng thử lại.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/admin/tiktok/orders', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, order_code, customer_username, channel_id, channel_title,
+                    channel_username, category, market, followers, likes, price_vnd,
+                    status, admin_note, created_at, updated_at
+             FROM public.tiktok_channel_orders ORDER BY created_at DESC LIMIT 200`
+        );
+        return res.json({ success: true, data: rows.map(row => ({
+            ...serializeTikTokChannelOrder(row),
+            customer_username: String(row.customer_username || '')
+        })) });
+    } catch (error) {
+        console.error('Không thể tải đơn TikTok cho admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải đơn Kênh TikTok.' });
+    }
+});
+
+app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const nextStatus = String(req.body && req.body.status || '').trim();
+    const adminNote = typeof (req.body && req.body.admin_note) === 'string' ? req.body.admin_note.trim() : '';
+    if (!/^\d{1,18}$/.test(orderId) || !['processing', 'completed', 'rejected'].includes(nextStatus)) {
+        return res.status(400).json({ success: false, error: 'Trạng thái đơn TikTok không hợp lệ.' });
+    }
+    if (adminNote.length > 2000) return res.status(400).json({ success: false, error: 'Ghi chú tối đa 2.000 ký tự.' });
+
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows } = await client.query(
+            `SELECT id, customer_username, price_vnd, status
+             FROM public.tiktok_channel_orders WHERE id = $1 FOR UPDATE`,
+            [orderId]
+        );
+        const order = rows[0];
+        if (!order) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn Kênh TikTok.' });
+        }
+        if (order.status === 'rejected' || order.status === 'completed') {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(409).json({ success: false, error: 'Đơn này đã kết thúc và không thể đổi trạng thái.' });
+        }
+        if (order.status === 'processing' && nextStatus === 'processing') {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(409).json({ success: false, error: 'Đơn đang được xử lý.' });
+        }
+        if (nextStatus === 'rejected') {
+            await client.query(
+                `UPDATE users SET balance = balance + $1 WHERE LOWER(username) = LOWER($2)`,
+                [Number(order.price_vnd), order.customer_username]
+            );
+        }
+        const { rows: updated } = await client.query(
+            `UPDATE public.tiktok_channel_orders
+             SET status = $1, admin_note = $2,
+                 refunded_at = CASE WHEN $1 = 'rejected' THEN NOW() ELSE refunded_at END,
+                 updated_at = NOW()
+             WHERE id = $3
+             RETURNING id, order_code, channel_id, channel_title, channel_username,
+                       category, market, followers, likes, price_vnd, status, admin_note,
+                       created_at, updated_at`,
+            [nextStatus, adminNote, orderId]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.json({ success: true, data: serializeTikTokChannelOrder(updated[0]) });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); }
+            catch (rollbackError) { console.error('Rollback trạng thái đơn TikTok thất bại:', rollbackError.message); }
+        }
+        console.error('Không thể cập nhật đơn TikTok:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật đơn Kênh TikTok.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/press/publications', (req, res) => {
+    const data = PRESS_PUBLICATIONS
+        .filter(publication => Number.isSafeInteger(Number(publication.id)) &&
+            Number(publication.price_vnd) > 0)
+        .sort((a, b) => Number(a.display_order) - Number(b.display_order))
+        .map(publication => ({
+            id: Number(publication.id),
+            publication_key: String(publication.publication_key || ''),
+            name: String(publication.name || ''),
+            url: publication.url || null,
+            price_vnd: Number(publication.price_vnd),
+            note: String(publication.note || ''),
+            display_order: Number(publication.display_order) || 0,
+            status: 'active'
+        }));
+
+    res.set('Cache-Control', 'public, max-age=60');
+    return res.json({
+        success: true,
+        data,
+        sample_docx: '/uploads/press/kinhdoanhnews.docx'
+    });
+});
+
+app.get('/api/press/orders', requireUserSession, async (req, res) => {
+    try {
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(requestedLimit)
+            ? Math.min(Math.max(requestedLimit, 1), 50)
+            : 20;
+        const { rows } = await pool.query(
+            `SELECT id, order_code, publication_id, publication_key, publication_name,
+                    publication_url, title, contact, docx_object_key, docx_filename,
+                    price_vnd, status, admin_note, created_at, updated_at
+             FROM public.press_orders
+             WHERE LOWER(customer_username) = LOWER($1)
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [req.username, limit]
+        );
+        return res.json({ success: true, data: rows.map(serializePressOrder) });
+    } catch (error) {
+        console.error('Không thể tải đơn lên báo:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải đơn lên báo.' });
+    }
+});
+
+app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req, res) => {
+    const publicationId = Number(req.body && req.body.publication_id);
+    const publication = PRESS_PUBLICATIONS.find(item => Number(item.id) === publicationId);
+    if (!Number.isSafeInteger(publicationId) || !publication) {
+        return res.status(400).json({ success: false, error: 'Đầu báo không hợp lệ.' });
+    }
+
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    const contact = typeof req.body.contact === 'string' ? req.body.contact.trim() : '';
+    const note = typeof req.body.note === 'string' ? req.body.note.trim() : '';
+    if (title.length < 5 || title.length > 240) {
+        return res.status(400).json({ success: false, error: 'Tiêu đề bài viết cần từ 5 đến 240 ký tự.' });
+    }
+    if (contact.length < 3 || contact.length > 180) {
+        return res.status(400).json({ success: false, error: 'Thông tin liên hệ cần từ 3 đến 180 ký tự.' });
+    }
+    if (note.length > 4000) {
+        return res.status(400).json({ success: false, error: 'Ghi chú tối đa 4.000 ký tự.' });
+    }
+
+    let docx;
+    try {
+        docx = parsePressDocxAttachment(req.body && req.body.docx_file);
+    } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+    }
+    if (docx && !process.env.R2_BUCKET_NAME) {
+        return res.status(503).json({ success: false, error: 'Chưa cấu hình lưu trữ tệp DOCX.' });
+    }
+
+    const price = Number(publication.price_vnd);
+    if (!Number.isSafeInteger(price) || price <= 0) {
+        return res.status(503).json({ success: false, error: 'Giá đầu báo chưa sẵn sàng.' });
+    }
+
+    const orderCode = `PRESS-${generateOrderCode().slice(4)}`;
+    let docxObjectKey = null;
+    let docxUploaded = false;
+    let client;
+    let transactionOpen = false;
+
+    try {
+        if (docx) {
+            docxObjectKey = `press-orders/${orderCode}/${crypto.randomBytes(16).toString('hex')}.docx`;
+            try {
+                await s3Client.send(new PutObjectCommand({
+                    Bucket: process.env.R2_BUCKET_NAME,
+                    Key: docxObjectKey,
+                    Body: docx.buffer,
+                    ContentType: docx.mimeType
+                }));
+                docxUploaded = true;
+            } catch (uploadError) {
+                console.error('Không thể lưu DOCX đơn lên báo:', uploadError.message);
+                return res.status(503).json({ success: false, error: 'Không tải được tệp DOCX lên hệ thống.' });
+            }
+        }
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows: users } = await client.query(
+            `SELECT username, full_name, balance
+             FROM users
+             WHERE LOWER(username) = LOWER($1)
+             FOR UPDATE`,
+            [req.username]
+        );
+        const user = users[0];
+        if (!user) {
+            const error = new Error('Không tìm thấy tài khoản.');
+            error.statusCode = 404;
+            throw error;
+        }
+
+        const { rows: updatedUsers } = await client.query(
+            `UPDATE users
+             SET balance = balance - $1
+             WHERE LOWER(username) = LOWER($2) AND balance >= $1
+             RETURNING balance`,
+            [price, user.username]
+        );
+        if (!updatedUsers.length) {
+            const error = new Error('Số dư ví không đủ. Vui lòng nạp thêm tiền.');
+            error.statusCode = 400;
+            throw error;
+        }
+
+        const { rows: inserted } = await client.query(
+            `INSERT INTO public.press_orders (
+                order_code, customer_username, publication_id, publication_key,
+                publication_name, publication_url, title, contact, customer_note,
+                price_vnd, docx_object_key, docx_filename, status
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
+             RETURNING id, order_code, customer_username, publication_id, publication_key, publication_name,
+                       publication_url, title, contact, customer_note, docx_object_key, docx_filename,
+                       price_vnd, status, admin_note, refunded_at, created_at, updated_at`,
+            [
+                orderCode,
+                user.username,
+                publicationId,
+                publication.publication_key,
+                publication.name,
+                publication.url || null,
+                title,
+                contact,
+                note,
+                price,
+                docxObjectKey,
+                docx ? docx.name : null
+            ]
+        );
+
+        await client.query('COMMIT');
+        transactionOpen = false;
+        docxUploaded = false;
+
+        const order = serializePressOrder(inserted[0]);
+        if (TELEGRAM_ENABLED && bot && ADMIN_ID) {
+            const message = [
+                'ĐƠN LÊN BÁO MỚI',
+                `Mã đơn: ${order.order_code}`,
+                `Khách: ${user.full_name || user.username} (@${user.username})`,
+                `Đầu báo: ${publication.name}`,
+                `Giá: ${fmtMoney(price)}`,
+                `Tiêu đề: ${title}`,
+                `Liên hệ: ${contact}`,
+                `DOCX: ${docx ? docx.name : 'chưa đính kèm'}`
+            ].join('\n');
+            bot.telegram.sendMessage(ADMIN_ID, message)
+                .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: 'Đã thanh toán và tạo đơn lên báo.',
+            data: {
+                balance_after: Number(updatedUsers[0].balance),
+                order
+            }
+        });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('Rollback đơn lên báo thất bại:', rollbackError.message);
+            }
+        }
+        if (docxUploaded && docxObjectKey) {
+            try {
+                await s3Client.send(new DeleteObjectCommand({
+                    Bucket: process.env.R2_BUCKET_NAME,
+                    Key: docxObjectKey
+                }));
+            } catch (cleanupError) {
+                console.error('Không thể dọn DOCX đơn lên báo chưa lưu:', cleanupError.message);
+            }
+        }
+        if (error.statusCode) {
+            return res.status(error.statusCode).json({ success: false, error: error.message });
+        }
+        console.error('Lỗi tạo đơn lên báo:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tạo đơn lên báo. Vui lòng thử lại.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/admin/press/orders', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, order_code, customer_username, publication_id, publication_key,
+                    publication_name, publication_url, title, contact, customer_note,
+                    docx_object_key, docx_filename, price_vnd, status, admin_note,
+                    refunded_at, created_at, updated_at
+             FROM public.press_orders
+             ORDER BY created_at DESC
+             LIMIT 200`
+        );
+        return res.json({ success: true, data: rows.map(serializePressOrder) });
+    } catch (error) {
+        console.error('Không thể tải đơn báo chí cho admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải đơn báo chí.' });
+    }
+});
+
+app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res) => {
+    const orderId = Number(req.params.orderId);
+    const nextStatus = typeof req.body.status === 'string' ? req.body.status.trim() : '';
+    const adminNote = typeof req.body.admin_note === 'string' ? req.body.admin_note.trim() : '';
+    if (!Number.isSafeInteger(orderId) || orderId < 1 ||
+        !['processing', 'published', 'rejected'].includes(nextStatus) || adminNote.length > 2000) {
+        return res.status(400).json({ success: false, error: 'Trạng thái hoặc ghi chú không hợp lệ.' });
+    }
+
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows } = await client.query(
+            `SELECT id, order_code, customer_username, price_vnd, status
+             FROM public.press_orders
+             WHERE id = $1
+             FOR UPDATE`,
+            [orderId]
+        );
+        const order = rows[0];
+        if (!order) {
+            const error = new Error('Không tìm thấy đơn lên báo.');
+            error.statusCode = 404;
+            throw error;
+        }
+        if (order.status === 'rejected' && nextStatus !== 'rejected') {
+            const error = new Error('Đơn đã bị từ chối và hoàn tiền, không thể mở lại.');
+            error.statusCode = 409;
+            throw error;
+        }
+        if (order.status === 'published' && nextStatus !== 'published') {
+            const error = new Error('Đơn đã đăng bài, không thể đổi trạng thái.');
+            error.statusCode = 409;
+            throw error;
+        }
+
+        let refundedAt = null;
+        if (nextStatus === 'rejected' && order.status !== 'rejected') {
+            const { rowCount } = await client.query(
+                `UPDATE users
+                 SET balance = balance + $1
+                 WHERE LOWER(username) = LOWER($2)`,
+                [Number(order.price_vnd), order.customer_username]
+            );
+            if (!rowCount) {
+                const error = new Error('Không tìm thấy tài khoản để hoàn tiền cho đơn.');
+                error.statusCode = 409;
+                throw error;
+            }
+            refundedAt = new Date().toISOString();
+        }
+
+        const { rows: updated } = await client.query(
+            `UPDATE public.press_orders
+             SET status = $1,
+                 admin_note = $2,
+                 refunded_at = COALESCE($3, refunded_at),
+                 updated_at = NOW()
+             WHERE id = $4
+             RETURNING id, order_code, customer_username, publication_id, publication_key, publication_name,
+                       publication_url, title, contact, customer_note, docx_object_key, docx_filename,
+                       price_vnd, status, admin_note, refunded_at, created_at, updated_at`,
+            [nextStatus, adminNote, refundedAt, orderId]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.json({ success: true, data: serializePressOrder(updated[0]) });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) {
+                console.error('Rollback cập nhật đơn báo chí thất bại:', rollbackError.message);
+            }
+        }
+        if (error.statusCode) {
+            return res.status(error.statusCode).json({ success: false, error: error.message });
+        }
+        console.error('Không thể cập nhật đơn báo chí:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật đơn báo chí.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/admin/press/orders/:orderId/document', requireAdminToken, async (req, res) => {
+    const orderId = Number(req.params.orderId);
+    if (!Number.isSafeInteger(orderId) || orderId < 1) {
+        return res.status(400).json({ success: false, error: 'Mã đơn không hợp lệ.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT docx_object_key, docx_filename
+             FROM public.press_orders WHERE id = $1`,
+            [orderId]
+        );
+        if (!rows.length || !rows[0].docx_object_key) {
+            return res.status(404).json({ success: false, error: 'Đơn này không có tệp DOCX.' });
+        }
+        if (!process.env.R2_BUCKET_NAME) {
+            return res.status(503).json({ success: false, error: 'Chưa cấu hình lưu trữ DOCX.' });
+        }
+        const object = await s3Client.send(new GetObjectCommand({
+            Bucket: process.env.R2_BUCKET_NAME,
+            Key: rows[0].docx_object_key
+        }));
+        if (!object.Body) return res.status(404).json({ success: false, error: 'Không tìm thấy tệp DOCX.' });
+        const buffer = await streamToBuffer(object.Body);
+        const filename = String(rows[0].docx_filename || 'press-release.docx').replace(/[\r\n"\\]/g, '_');
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+        return res.send(buffer);
+    } catch (error) {
+        console.error('Không thể tải DOCX đơn báo chí:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải DOCX đơn báo chí.' });
     }
 });
 
@@ -3935,8 +5031,12 @@ app.post('/api/user/tu-tien/frame', requireUserSession, requireActiveUser, async
 });
 
 function buildUserStatistics(dbUser, sessionCreatedAt) {
-    const depositHistory = safeParseJSON(dbUser.deposit_history);
-    const purchaseHistory = safeParseJSON(dbUser.purchase_history);
+    const parseHistory = value => {
+        const parsed = safeParseJSON(value, []);
+        return Array.isArray(parsed) ? parsed : [];
+    };
+    const depositHistory = parseHistory(dbUser.deposit_history);
+    const purchaseHistory = parseHistory(dbUser.purchase_history);
     const deposits = depositHistory.filter(item => item && !/refund/i.test(String(item.method || '')));
     const refunds = depositHistory.filter(item => item && /refund/i.test(String(item.method || '')));
     const sum = (items, field) => items.reduce(
@@ -3944,23 +5044,24 @@ function buildUserStatistics(dbUser, sessionCreatedAt) {
         0
     );
     const totalDeposits = sum(deposits, 'amount');
-    const now = new Date();
-    const vietnamMonthParts = new Intl.DateTimeFormat('en-CA', {
+    const vietnamMonthFormatter = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Ho_Chi_Minh',
         year: 'numeric',
         month: '2-digit'
-    }).formatToParts(now);
-    const currentVietnamMonth = `${vietnamMonthParts.find(part => part.type === 'year').value}-${vietnamMonthParts.find(part => part.type === 'month').value}`;
+    });
+    const getVietnamMonthKey = date => {
+        const parts = vietnamMonthFormatter.formatToParts(date);
+        const year = parts.find(part => part.type === 'year')?.value;
+        const month = parts.find(part => part.type === 'month')?.value;
+        return year && month ? `${year}-${month}` : '';
+    };
+    const now = new Date();
+    const currentVietnamMonth = getVietnamMonthKey(now);
     const monthlyDeposits = sum(
         deposits.filter(item => {
             const transactionDate = new Date(item.at || item.date || item.createdAt || item.created_at || '');
             if (Number.isNaN(transactionDate.getTime())) return false;
-            const parts = new Intl.DateTimeFormat('en-CA', {
-                timeZone: 'Asia/Ho_Chi_Minh',
-                year: 'numeric',
-                month: '2-digit'
-            }).formatToParts(transactionDate);
-            return `${parts.find(part => part.type === 'year').value}-${parts.find(part => part.type === 'month').value}` === currentVietnamMonth;
+            return getVietnamMonthKey(transactionDate) === currentVietnamMonth;
         }),
         'amount'
     );
@@ -4051,6 +5152,36 @@ function parseSocialImageAttachment(attachment) {
     return { buffer, mimeType, name: safeName, extension };
 }
 
+function parsePressDocxAttachment(file) {
+    if (!file || typeof file !== 'object') return null;
+
+    const originalName = typeof file.name === 'string' ? file.name.trim() : '';
+    const base64 = typeof file.base64 === 'string' ? file.base64 : '';
+    const maxBytes = 10 * 1024 * 1024;
+    const maxBase64Length = Math.ceil(maxBytes / 3) * 4 + 4;
+    if (!/\.docx$/i.test(originalName) || !base64 || base64.length > maxBase64Length ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+        throw new Error('Chỉ nhận tệp DOCX hợp lệ, dung lượng tối đa 10 MB.');
+    }
+
+    const buffer = Buffer.from(base64, 'base64');
+    if (buffer.length < 4 || buffer.length > maxBytes ||
+        !buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
+        throw new Error('Nội dung tệp không phải DOCX hợp lệ hoặc vượt quá 10 MB.');
+    }
+
+    const safeName = originalName
+        .replace(/[\\/]/g, '_')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(-180) || 'press-release.docx';
+
+    return {
+        buffer,
+        name: safeName,
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    };
+}
+
 function handleSocialApiError(res, error, action) {
     if (error.code === '42P01' || error.code === '42703') {
         return res.status(503).json({
@@ -4126,7 +5257,13 @@ app.get('/api/user/messages/conversations', requireUserSession, async (req, res)
                      FROM public.direct_messages unread
                      WHERE unread.conversation_id = c.id
                        AND LOWER(unread.sender_username) = LOWER(u.username)
-                       AND unread.read_at IS NULL) AS unread_count
+                       AND unread.read_at IS NULL
+                       AND (
+                           CASE WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END IS NULL
+                           OR unread.created_at > CASE
+                               WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at
+                           END
+                       )) AS unread_count
              FROM public.direct_conversations c
              JOIN public.users u
                ON LOWER(u.username) = CASE
@@ -4151,6 +5288,12 @@ app.get('/api/user/messages/conversations', requireUserSession, async (req, res)
                  SELECT m.body, m.created_at, m.attachment_key
                  FROM public.direct_messages m
                  WHERE m.conversation_id = c.id
+                   AND (
+                       CASE WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END IS NULL
+                       OR m.created_at > CASE
+                           WHEN c.participant_one = $1 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at
+                       END
+                   )
                  ORDER BY m.id DESC
                  LIMIT 1
              ) latest ON TRUE
@@ -4247,14 +5390,6 @@ app.post('/api/user/messages/conversations', requireUserSession, requireActiveUs
                 [participantOne, participantTwo]
             ));
         }
-        await pool.query(
-            `UPDATE public.direct_conversations
-             SET deleted_by_one_at = CASE WHEN participant_one = $2 THEN NULL ELSE deleted_by_one_at END,
-                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NULL ELSE deleted_by_two_at END
-             WHERE id = $1`,
-            [rows[0].id, ownUsername]
-        );
-
         const target = users[0];
         return res.json({
             success: true,
@@ -4282,19 +5417,50 @@ app.delete('/api/user/messages/conversations/:conversationId', requireUserSessio
     const conversationId = getSocialRecordId(req.params.conversationId);
     if (!conversationId) return res.status(400).json({ success: false, error: 'Hội thoại không hợp lệ.' });
 
+    let client;
+    let transactionOpen = false;
     try {
         const username = getSocialUsername(req.username);
-        const { rowCount } = await pool.query(
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const access = await client.query(
+            `SELECT id
+             FROM public.direct_conversations
+             WHERE id = $1 AND (participant_one = $2 OR participant_two = $2)
+             FOR UPDATE`,
+            [conversationId, username]
+        );
+        if (!access.rowCount) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(404).json({ success: false, error: 'Không tìm thấy hội thoại.' });
+        }
+
+        await client.query(
             `UPDATE public.direct_conversations
-             SET deleted_by_one_at = CASE WHEN participant_one = $2 THEN NOW() ELSE deleted_by_one_at END,
-                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NOW() ELSE deleted_by_two_at END
+             SET deleted_by_one_at = CASE WHEN participant_one = $2 THEN clock_timestamp() ELSE deleted_by_one_at END,
+                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN clock_timestamp() ELSE deleted_by_two_at END
              WHERE id = $1 AND (participant_one = $2 OR participant_two = $2)`,
             [conversationId, username]
         );
-        if (!rowCount) return res.status(404).json({ success: false, error: 'Không tìm thấy hội thoại.' });
-        return res.json({ success: true, message: 'Đã ẩn hội thoại khỏi hộp thư của bạn.' });
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.json({
+            success: true,
+            message: 'Đã xóa toàn bộ lịch sử chat khỏi tài khoản của bạn. Người kia vẫn giữ nguyên lịch sử trò chuyện.'
+        });
     } catch (error) {
-        return handleSocialApiError(res, error, 'Ẩn hội thoại');
+        if (client && transactionOpen) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('Rollback xóa đoạn chat thất bại:', rollbackError.message);
+            }
+        }
+        return handleSocialApiError(res, error, 'Xóa đoạn chat khỏi hộp thư');
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -4334,14 +5500,21 @@ app.get('/api/user/messages/conversations/:conversationId/messages', requireUser
         }
 
         const { rows } = await client.query(
-            `SELECT id, sender_username, body, created_at, read_at,
-                    attachment_key, attachment_mime_type, attachment_name
-             FROM public.direct_messages
-             WHERE conversation_id = $1
-               AND ($2::BIGINT IS NULL OR id < $2)
-             ORDER BY id DESC
+            `SELECT m.id, m.sender_username, m.body, m.created_at, m.read_at,
+                    m.attachment_key, m.attachment_mime_type, m.attachment_name
+             FROM public.direct_messages m
+             JOIN public.direct_conversations c ON c.id = m.conversation_id
+             WHERE m.conversation_id = $1
+               AND ($2::BIGINT IS NULL OR m.id < $2)
+               AND (
+                   CASE WHEN c.participant_one = $4 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END IS NULL
+                   OR m.created_at > CASE
+                       WHEN c.participant_one = $4 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at
+                   END
+               )
+             ORDER BY m.id DESC
              LIMIT $3`,
-            [conversationId, beforeId, limit]
+            [conversationId, beforeId, limit, username]
         );
         const messageIds = rows
             .filter(message => getSocialUsername(message.sender_username) !== username && !message.read_at)
@@ -4444,9 +5617,10 @@ app.post('/api/user/messages/conversations/:conversationId/messages', requireUse
         }
         const { rows } = await client.query(
             `INSERT INTO public.direct_messages (
-                 conversation_id, sender_username, body, attachment_key, attachment_mime_type, attachment_name
+                 conversation_id, sender_username, body, created_at,
+                 attachment_key, attachment_mime_type, attachment_name
              )
-             VALUES ($1, $2, $3, $4, $5, $6)
+             VALUES ($1, $2, $3, clock_timestamp(), $4, $5, $6)
              RETURNING id, sender_username, body, created_at, read_at,
                        attachment_key, attachment_mime_type, attachment_name`,
             [
@@ -4460,11 +5634,9 @@ app.post('/api/user/messages/conversations/:conversationId/messages', requireUse
         );
         await client.query(
             `UPDATE public.direct_conversations
-             SET updated_at = NOW(),
-                 deleted_by_one_at = CASE WHEN participant_one = $2 THEN NULL ELSE deleted_by_one_at END,
-                 deleted_by_two_at = CASE WHEN participant_two = $2 THEN NULL ELSE deleted_by_two_at END
+             SET updated_at = clock_timestamp()
              WHERE id = $1`,
-            [conversationId, username]
+            [conversationId]
         );
         await client.query('COMMIT');
         transactionOpen = false;
@@ -4543,6 +5715,12 @@ app.get('/api/user/messages/attachments/:messageId', requireUserSession, async (
              WHERE m.id = $1
                AND (c.participant_one = $2 OR c.participant_two = $2)
                AND m.attachment_key IS NOT NULL
+               AND (
+                   CASE WHEN c.participant_one = $2 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at END IS NULL
+                   OR m.created_at > CASE
+                       WHEN c.participant_one = $2 THEN c.deleted_by_one_at ELSE c.deleted_by_two_at
+                   END
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM public.user_blocks b
                    WHERE (b.blocker_username = $2 AND b.blocked_username =
@@ -9077,6 +10255,455 @@ async function createForumNotification(client, { recipient, actor, threadId, rep
     );
 }
 
+const FIND_JOB_CATEGORIES = Object.freeze([
+    'Chạy Ads', 'Content & Video', 'Seeding & Tương tác', 'Tool & Dev',
+    'Thiết kế', 'Tài khoản & Data', 'CSKH & Trợ lý', 'Khác'
+]);
+const findJobWriteLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Bạn đã thao tác quá nhanh. Vui lòng thử lại sau.' }
+});
+
+async function initFindJobTables() {
+    if (!pool) return;
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.find_jobs (
+            id BIGSERIAL PRIMARY KEY,
+            title VARCHAR(120) NOT NULL,
+            category VARCHAR(60) NOT NULL,
+            description TEXT NOT NULL,
+            budget_type VARCHAR(16) NOT NULL DEFAULT 'range' CHECK (budget_type IN ('range', 'negotiable')),
+            budget_min BIGINT CHECK (budget_min IS NULL OR budget_min >= 0),
+            budget_max BIGINT CHECK (budget_max IS NULL OR budget_max >= 0),
+            contact_zalo VARCHAR(160), contact_telegram VARCHAR(160), contact_email VARCHAR(254),
+            author_username VARCHAR(100) NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'open', 'hired', 'rejected', 'closed')),
+            moderation_note TEXT, reviewed_by VARCHAR(100), reviewed_at TIMESTAMPTZ,
+            applied_count INTEGER NOT NULL DEFAULT 0 CHECK (applied_count >= 0),
+            reward_points_awarded INTEGER NOT NULL DEFAULT 0 CHECK (reward_points_awarded >= 0),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CHECK (budget_max IS NULL OR budget_min IS NULL OR budget_max >= budget_min)
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.find_job_applications (
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL REFERENCES public.find_jobs(id) ON DELETE CASCADE,
+            applicant_username VARCHAR(100) NOT NULL,
+            introduction VARCHAR(500) NOT NULL, contact VARCHAR(160) NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'selected', 'rejected')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reviewed_at TIMESTAMPTZ
+        )
+    `);
+    await pool.query(`ALTER TABLE public.find_job_applications
+        ADD COLUMN IF NOT EXISTS reward_points_awarded INTEGER NOT NULL DEFAULT 0`);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.find_job_reports (
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL REFERENCES public.find_jobs(id) ON DELETE CASCADE,
+            reporter_username VARCHAR(100) NOT NULL, reason VARCHAR(120) NOT NULL, details VARCHAR(1000),
+            status VARCHAR(16) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'reviewed', 'dismissed')),
+            admin_note TEXT, reviewed_by VARCHAR(100), reviewed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.find_job_moderation_log (
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL REFERENCES public.find_jobs(id) ON DELETE CASCADE,
+            action VARCHAR(20) NOT NULL, note TEXT, admin_username VARCHAR(100) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS find_job_applications_one_per_user_idx ON public.find_job_applications (job_id, LOWER(applicant_username))`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_jobs_public_feed_idx ON public.find_jobs (status, created_at DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_jobs_owner_idx ON public.find_jobs (LOWER(author_username), created_at DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_jobs_moderation_idx ON public.find_jobs (status, created_at ASC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_job_applications_job_idx ON public.find_job_applications (job_id, created_at DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_job_applications_user_idx ON public.find_job_applications (LOWER(applicant_username), created_at DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS find_job_reports_queue_idx ON public.find_job_reports (status, created_at DESC)`);
+}
+
+function findJobRecordId(value) {
+    const id = String(value || '').trim();
+    return /^\d{1,18}$/.test(id) ? id : null;
+}
+
+function findJobRowToJson(row) {
+    return {
+        id: String(row.id), title: row.title, category: row.category, description: row.description,
+        budgetType: row.budget_type,
+        budgetMin: row.budget_min == null ? null : Number(row.budget_min),
+        budgetMax: row.budget_max == null ? null : Number(row.budget_max),
+        contact: { zalo: row.contact_zalo || '', telegram: row.contact_telegram || '', email: row.contact_email || '' },
+        author: {
+            username: row.author_username, name: row.author_name || row.author_username,
+            avatar: row.author_avatar || '',
+            memberSince: row.author_created_at ? new Date(row.author_created_at).getTime() : null,
+            tuViPoints: Number(row.tu_vi_points) || 0
+        },
+        status: row.status, moderationNote: row.moderation_note || '',
+        appliedCount: Number(row.applied_count) || 0,
+        createdAt: new Date(row.created_at).getTime(),
+        reviewedAt: row.reviewed_at ? new Date(row.reviewed_at).getTime() : null
+    };
+}
+
+const FIND_JOB_SELECT = `
+    SELECT j.*, COALESCE(u.full_name, '') AS author_name,
+           COALESCE(u.avatar_url, '') AS author_avatar, u.created_at AS author_created_at,
+           COALESCE(c.points, 0) AS tu_vi_points
+    FROM public.find_jobs j
+    LEFT JOIN public.users u ON LOWER(u.username) = LOWER(j.author_username)
+    LEFT JOIN public.user_cultivation c ON LOWER(c.username) = LOWER(j.author_username)
+`;
+
+app.get('/api/find-jobs', optionalForumSession, async (req, res) => {
+    const category = String(req.query.category || '').trim();
+    const q = String(req.query.q || '').trim().slice(0, 100);
+    const budget = String(req.query.budget || 'all');
+    const sort = ['new', 'high', 'few'].includes(String(req.query.sort)) ? String(req.query.sort) : 'new';
+    const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+    const limit = Math.max(1, Math.min(20, Number.parseInt(req.query.limit, 10) || 20));
+    if (category && !FIND_JOB_CATEGORIES.includes(category)) return res.status(400).json({ success: false, error: 'Danh mục việc làm không hợp lệ.' });
+    const values = [];
+    const filters = ["j.status IN ('open', 'hired')"];
+    const bind = value => { values.push(value); return `$${values.length}`; };
+    if (category) filters.push(`j.category = ${bind(category)}`);
+    if (q) {
+        const needle = bind(`%${q.replace(/[\\%_]/g, '\\$&')}%`);
+        filters.push(`(j.title ILIKE ${needle} ESCAPE '\\' OR j.description ILIKE ${needle} ESCAPE '\\')`);
+    }
+    if (budget === 'under2') filters.push("j.budget_type = 'range' AND COALESCE(j.budget_min, 0) < 2000000");
+    if (budget === '2to5') filters.push("j.budget_type = 'range' AND COALESCE(j.budget_max, j.budget_min, 0) >= 2000000 AND COALESCE(j.budget_min, 0) <= 5000000");
+    if (budget === '5to10') filters.push("j.budget_type = 'range' AND COALESCE(j.budget_max, j.budget_min, 0) >= 5000000 AND COALESCE(j.budget_min, 0) <= 10000000");
+    if (budget === 'over10') filters.push("j.budget_type = 'range' AND COALESCE(j.budget_max, j.budget_min, 0) > 10000000");
+    if (budget === 'negotiable') filters.push("j.budget_type = 'negotiable'");
+    const where = filters.join(' AND ');
+    const orderBy = sort === 'high' ? 'COALESCE(j.budget_max, j.budget_min, 0) DESC, j.created_at DESC'
+        : sort === 'few' ? 'j.applied_count ASC, j.created_at DESC' : 'j.created_at DESC';
+    try {
+        const pageValues = [...values, limit, (page - 1) * limit];
+        const [countResult, listResult, statsResult, popularResult, categoryResult] = await Promise.all([
+            pool.query(`SELECT COUNT(*)::int AS total FROM public.find_jobs j WHERE ${where}`, values),
+            pool.query(`${FIND_JOB_SELECT} WHERE ${where} ORDER BY ${orderBy} LIMIT $${pageValues.length - 1} OFFSET $${pageValues.length}`, pageValues),
+            pool.query(`SELECT COUNT(*) FILTER (WHERE status = 'open')::int AS open_jobs,
+                               COUNT(*) FILTER (WHERE status IN ('open','hired') AND created_at >= NOW() - INTERVAL '24 hours')::int AS new_jobs,
+                               COALESCE((SELECT SUM(applied_count) FROM public.find_jobs WHERE status IN ('open','hired')),0)::int AS applications,
+                               COALESCE(MAX(CASE WHEN budget_type = 'range' THEN COALESCE(budget_max,budget_min) END),0)::bigint AS highest_budget
+                        FROM public.find_jobs WHERE status IN ('open','hired')`),
+            pool.query(`SELECT j.author_username, COALESCE(u.full_name,j.author_username) AS author_name,
+                               COALESCE(u.avatar_url,'') AS author_avatar, u.created_at AS author_created_at,
+                               COUNT(*)::int AS jobs_count
+                        FROM public.find_jobs j LEFT JOIN public.users u ON LOWER(u.username)=LOWER(j.author_username)
+                        WHERE j.status IN ('open','hired') GROUP BY j.author_username,u.full_name,u.avatar_url,u.created_at
+                        ORDER BY COUNT(*) DESC, MAX(j.created_at) DESC LIMIT 5`),
+            pool.query(`SELECT category, COUNT(*)::int AS total FROM public.find_jobs
+                        WHERE status IN ('open','hired') GROUP BY category`)
+        ]);
+        const total = Number(countResult.rows[0].total) || 0;
+        const stats = statsResult.rows[0];
+        return res.json({ success: true, data: {
+            jobs: listResult.rows.map(findJobRowToJson),
+            pagination: { page, limit, total, pageCount: Math.max(1, Math.ceil(total / limit)) },
+            stats: { openJobs: Number(stats.open_jobs) || 0, newJobs: Number(stats.new_jobs) || 0,
+                applications: Number(stats.applications) || 0, highestBudget: Number(stats.highest_budget) || 0 },
+            topRecruiters: popularResult.rows.map(row => ({ username: row.author_username, name: row.author_name,
+                avatar: row.author_avatar || '', memberSince: row.author_created_at ? new Date(row.author_created_at).getTime() : null,
+                jobsCount: Number(row.jobs_count) || 0 })),
+            categoryCounts: Object.fromEntries(categoryResult.rows.map(row => [row.category, Number(row.total) || 0]))
+        } });
+    } catch (error) {
+        console.error('Find jobs list error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách việc làm.' });
+    }
+});
+
+app.get('/api/find-jobs/me/applications', requireUserSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(`SELECT a.id AS application_id,a.introduction,a.contact,a.status AS application_status,
+                  a.created_at AS application_created_at,j.id AS job_id,j.title AS job_title,j.category,j.status AS job_status
+            FROM public.find_job_applications a JOIN public.find_jobs j ON j.id=a.job_id
+            WHERE LOWER(a.applicant_username)=LOWER($1) ORDER BY a.created_at DESC LIMIT 100`, [req.username]);
+        return res.json({ success: true, data: rows.map(row => ({ id: String(row.application_id), jobId: String(row.job_id),
+            title: row.job_title, category: row.category, status: row.application_status, jobStatus: row.job_status,
+            introduction: row.introduction, contact: row.contact, createdAt: new Date(row.application_created_at).getTime() })) });
+    } catch (error) {
+        console.error('My find job applications error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải việc bạn đã ứng tuyển.' });
+    }
+});
+
+app.get('/api/find-jobs/:jobId', optionalForumSession, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    if (!jobId) return res.status(400).json({ success: false, error: 'Tin tuyển dụng không hợp lệ.' });
+    try {
+        const { rows } = await pool.query(`${FIND_JOB_SELECT} WHERE j.id=$1 AND (j.status IN ('open','hired') OR LOWER(j.author_username)=LOWER($2))`, [jobId, req.username || '']);
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy tin tuyển dụng.' });
+        return res.json({ success: true, data: findJobRowToJson(rows[0]) });
+    } catch (error) {
+        console.error('Find job detail error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải chi tiết tin tuyển dụng.' });
+    }
+});
+
+app.post('/api/find-jobs', requireUserSession, requireActiveUser, findJobWriteLimiter, async (req, res) => {
+    const body = req.body || {};
+    const title = String(body.title || '').trim().normalize('NFC');
+    const category = String(body.category || '').trim();
+    const description = String(body.description || '').trim().normalize('NFC');
+    const budgetType = body.budgetType === 'negotiable' ? 'negotiable' : 'range';
+    const budgetMin = body.budgetMin === '' || body.budgetMin == null ? null : Number(body.budgetMin);
+    const budgetMax = body.budgetMax === '' || body.budgetMax == null ? null : Number(body.budgetMax);
+    const contact = body.contact || {};
+    const zalo = String(contact.zalo || '').trim().slice(0,160);
+    const telegram = String(contact.telegram || '').trim().replace(/^@/,'').slice(0,160);
+    const email = String(contact.email || '').trim().slice(0,254);
+    if (title.length < 5 || title.length > 120) return res.status(400).json({ success:false,error:'Tiêu đề cần dài từ 5 đến 120 ký tự.' });
+    if (!FIND_JOB_CATEGORIES.includes(category)) return res.status(400).json({ success:false,error:'Hãy chọn một danh mục việc làm.' });
+    if (description.length < 10 || description.length > 12000) return res.status(400).json({ success:false,error:'Mô tả cần dài từ 10 đến 12.000 ký tự.' });
+    if (budgetType === 'range' && ((budgetMin != null && (!Number.isSafeInteger(budgetMin) || budgetMin < 0)) || (budgetMax != null && (!Number.isSafeInteger(budgetMax) || budgetMax < 0)))) return res.status(400).json({ success:false,error:'Ngân sách cần là số nguyên VND hợp lệ.' });
+    if (budgetType === 'range' && budgetMin != null && budgetMax != null && budgetMax < budgetMin) return res.status(400).json({ success:false,error:'Ngân sách tối đa phải lớn hơn hoặc bằng ngân sách tối thiểu.' });
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success:false,error:'Email liên hệ chưa hợp lệ.' });
+    try {
+        const { rows } = await pool.query(`INSERT INTO public.find_jobs
+            (title,category,description,budget_type,budget_min,budget_max,contact_zalo,contact_telegram,contact_email,author_username)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,status,created_at`,
+        [title,category,description,budgetType,budgetType === 'range' ? budgetMin : null,budgetType === 'range' ? budgetMax : null,zalo || null,telegram || null,email || null,req.username]);
+        return res.status(201).json({ success:true,data:{id:String(rows[0].id),status:rows[0].status,createdAt:new Date(rows[0].created_at).getTime()},message:'Tin mới đang chờ admin duyệt. Tin sẽ hiển thị công khai sau khi được duyệt.' });
+    } catch (error) {
+        console.error('Create find job error:', error.message);
+        return res.status(500).json({ success:false,error:'Không thể gửi tin tuyển dụng.' });
+    }
+});
+
+app.get('/api/find-jobs/me/jobs', requireUserSession, async (req, res) => {
+    const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+    const limit = Math.max(1, Math.min(20, Number.parseInt(req.query.limit, 10) || 20));
+    try {
+        const [listResult, statsResult] = await Promise.all([
+            pool.query(`${FIND_JOB_SELECT} WHERE LOWER(j.author_username)=LOWER($1) ORDER BY j.created_at DESC LIMIT $2 OFFSET $3`,
+                [req.username, limit, (page - 1) * limit]),
+            pool.query(`SELECT COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE status IN ('open','hired','closed'))::int AS approved,
+                    COUNT(*) FILTER (WHERE status='pending')::int AS pending,
+                    COALESCE(SUM(applied_count),0)::int AS applications
+                FROM public.find_jobs WHERE LOWER(author_username)=LOWER($1)`, [req.username])
+        ]);
+        const stats = statsResult.rows[0];
+        const total = Number(stats.total) || 0;
+        return res.json({ success:true,data:{jobs:listResult.rows.map(findJobRowToJson),
+            pagination:{page,limit,total,pageCount:Math.max(1,Math.ceil(total/limit))},
+            stats:{total,approved:Number(stats.approved)||0,pending:Number(stats.pending)||0,applications:Number(stats.applications)||0}} });
+    } catch (error) {
+        console.error('My find jobs error:', error.message);
+        return res.status(500).json({ success:false,error:'Không thể tải tin tuyển dụng của bạn.' });
+    }
+});
+
+app.post('/api/find-jobs/:jobId/applications', requireUserSession, requireActiveUser, findJobWriteLimiter, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    if (!jobId) return res.status(400).json({ success:false,error:'Tin tuyển dụng không hợp lệ.' });
+    const introduction = String(req.body && req.body.introduction || '').trim().normalize('NFC');
+    const contact = String(req.body && req.body.contact || '').trim().slice(0,160);
+    if (introduction.length < 3 || introduction.length > 500) return res.status(400).json({ success:false,error:'Giới thiệu cần dài từ 3 đến 500 ký tự.' });
+    if (!contact) return res.status(400).json({ success:false,error:'Hãy nhập Zalo hoặc Telegram để chủ tin liên hệ.' });
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: jobs } = await client.query('SELECT id,author_username,status FROM public.find_jobs WHERE id=$1 FOR UPDATE',[jobId]);
+        if (!jobs.length || jobs[0].status !== 'open') { await client.query('ROLLBACK'); return res.status(404).json({success:false,error:'Tin tuyển dụng đã đóng hoặc không còn nhận ứng viên.'}); }
+        if (jobs[0].author_username.toLowerCase() === req.username.toLowerCase()) { await client.query('ROLLBACK'); return res.status(400).json({success:false,error:'Bạn không thể ứng tuyển vào tin của chính mình.'}); }
+        await client.query('INSERT INTO public.user_cultivation (username) VALUES ($1) ON CONFLICT (username) DO NOTHING',[req.username]);
+        await client.query('SELECT username FROM public.user_cultivation WHERE LOWER(username)=LOWER($1) FOR UPDATE',[req.username]);
+        const { rows } = await client.query(`INSERT INTO public.find_job_applications (job_id,applicant_username,introduction,contact)
+            VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id,created_at`,[jobId,req.username,introduction,contact]);
+        if (!rows.length) { await client.query('ROLLBACK'); return res.status(409).json({success:false,error:'Bạn đã ứng tuyển vào tin này rồi.'}); }
+        const { rows: rewardRows } = await client.query(`SELECT COUNT(*)::int AS rewarded_today FROM public.find_job_applications
+            WHERE LOWER(applicant_username)=LOWER($1) AND reward_points_awarded > 0
+              AND (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date`,[req.username]);
+        let tuViAwarded = 0;
+        if (Number(rewardRows[0].rewarded_today) < 3) {
+            tuViAwarded = 2;
+            await client.query('UPDATE public.user_cultivation SET points=points+$1,updated_at=NOW() WHERE LOWER(username)=LOWER($2)',[tuViAwarded,req.username]);
+            await client.query('UPDATE public.find_job_applications SET reward_points_awarded=$1 WHERE id=$2',[tuViAwarded,rows[0].id]);
+        }
+        await client.query('UPDATE public.find_jobs SET applied_count=applied_count+1,updated_at=NOW() WHERE id=$1',[jobId]);
+        await client.query('COMMIT');
+        return res.status(201).json({success:true,data:{id:String(rows[0].id),createdAt:new Date(rows[0].created_at).getTime(),tuViAwarded}});
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Apply to find job error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể gửi ứng tuyển.'});
+    } finally { if (client) client.release(); }
+});
+
+app.get('/api/find-jobs/:jobId/applications', requireUserSession, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    if (!jobId) return res.status(400).json({success:false,error:'Tin tuyển dụng không hợp lệ.'});
+    try {
+        const {rows: jobRows} = await pool.query('SELECT author_username FROM public.find_jobs WHERE id=$1',[jobId]);
+        if (!jobRows.length) return res.status(404).json({success:false,error:'Không tìm thấy tin tuyển dụng.'});
+        if (jobRows[0].author_username.toLowerCase() !== req.username.toLowerCase()) return res.status(403).json({success:false,error:'Chỉ chủ tin mới xem được danh sách ứng tuyển.'});
+        const {rows} = await pool.query(`SELECT a.id,a.applicant_username,a.introduction,a.contact,a.status,a.created_at,
+            COALESCE(u.full_name,'') AS applicant_name,COALESCE(u.avatar_url,'') AS applicant_avatar
+            FROM public.find_job_applications a LEFT JOIN public.users u ON LOWER(u.username)=LOWER(a.applicant_username)
+            WHERE a.job_id=$1 ORDER BY a.created_at DESC`,[jobId]);
+        return res.json({success:true,data:rows.map(row=>({id:String(row.id),username:row.applicant_username,
+            name:row.applicant_name || row.applicant_username,avatar:row.applicant_avatar || '',introduction:row.introduction,
+            contact:row.contact,status:row.status,createdAt:new Date(row.created_at).getTime()}))});
+    } catch (error) {
+        console.error('Find job applications list error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể tải danh sách ứng viên.'});
+    }
+});
+
+app.patch('/api/find-jobs/:jobId/close', requireUserSession, requireActiveUser, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    if (!jobId) return res.status(400).json({success:false,error:'Tin tuyển dụng không hợp lệ.'});
+    try {
+        const {rows} = await pool.query(`UPDATE public.find_jobs SET status='closed',updated_at=NOW()
+            WHERE id=$1 AND LOWER(author_username)=LOWER($2) AND status IN ('open','hired') RETURNING id`,[jobId,req.username]);
+        if (!rows.length) return res.status(404).json({success:false,error:'Tin không tồn tại hoặc đã đóng.'});
+        return res.json({success:true,data:{id:String(jobId),status:'closed'}});
+    } catch (error) {
+        console.error('Close find job error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể đóng tin tuyển dụng.'});
+    }
+});
+
+app.patch('/api/find-jobs/applications/:applicationId/select', requireUserSession, requireActiveUser, async (req, res) => {
+    const applicationId = findJobRecordId(req.params.applicationId);
+    if (!applicationId) return res.status(400).json({success:false,error:'Ứng viên không hợp lệ.'});
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const {rows} = await client.query(`SELECT a.id,a.job_id,a.status,j.author_username,j.status AS job_status
+            FROM public.find_job_applications a JOIN public.find_jobs j ON j.id=a.job_id WHERE a.id=$1 FOR UPDATE OF a,j`,[applicationId]);
+        if (!rows.length || rows[0].author_username.toLowerCase() !== req.username.toLowerCase()) { await client.query('ROLLBACK'); return res.status(404).json({success:false,error:'Không tìm thấy ứng viên của tin này.'}); }
+        const application = rows[0];
+        if (application.job_status !== 'open' || application.status !== 'pending') { await client.query('ROLLBACK'); return res.status(409).json({success:false,error:'Tin đã đóng hoặc ứng viên đã được xử lý.'}); }
+        await client.query(`UPDATE public.find_job_applications SET status='selected',reviewed_at=NOW() WHERE id=$1`,[applicationId]);
+        await client.query(`UPDATE public.find_job_applications SET status='rejected',reviewed_at=NOW() WHERE job_id=$1 AND id<>$2 AND status='pending'`,[application.job_id,applicationId]);
+        await client.query(`UPDATE public.find_jobs SET status='hired',updated_at=NOW() WHERE id=$1`,[application.job_id]);
+        await client.query('COMMIT');
+        return res.json({success:true,data:{id:String(applicationId),jobId:String(application.job_id),status:'selected'}});
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Select find job applicant error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể chọn ứng viên.'});
+    } finally { if (client) client.release(); }
+});
+
+app.post('/api/find-jobs/:jobId/reports', requireUserSession, requireActiveUser, findJobWriteLimiter, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    const reason = String(req.body && req.body.reason || '').trim().slice(0,120);
+    const details = String(req.body && req.body.details || '').trim().slice(0,1000);
+    if (!jobId || !reason) return res.status(400).json({success:false,error:'Hãy chọn lý do báo cáo hợp lệ.'});
+    try {
+        const {rows: jobs} = await pool.query(`SELECT author_username FROM public.find_jobs WHERE id=$1 AND status IN ('open','hired')`,[jobId]);
+        if (!jobs.length) return res.status(404).json({success:false,error:'Không tìm thấy tin cần báo cáo.'});
+        if (jobs[0].author_username.toLowerCase() === req.username.toLowerCase()) return res.status(400).json({success:false,error:'Bạn không thể báo cáo tin của mình.'});
+        await pool.query('INSERT INTO public.find_job_reports (job_id,reporter_username,reason,details) VALUES ($1,$2,$3,$4)',[jobId,req.username,reason,details || null]);
+        return res.status(201).json({success:true,message:'Đã gửi báo cáo. Admin sẽ kiểm tra tin này.'});
+    } catch (error) {
+        console.error('Report find job error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể gửi báo cáo.'});
+    }
+});
+
+app.get('/api/admin/find-jobs', requireAdminToken, async (req, res) => {
+    const status = ['pending','open','hired','rejected','closed'].includes(String(req.query.status || 'pending')) ? String(req.query.status || 'pending') : 'pending';
+    const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+    const limit = Math.max(1, Math.min(20, Number.parseInt(req.query.limit, 10) || 20));
+    try {
+        const [listResult,countResult] = await Promise.all([
+            pool.query(`${FIND_JOB_SELECT} WHERE j.status=$1 ORDER BY j.created_at ASC LIMIT $2 OFFSET $3`,[status,limit,(page-1)*limit]),
+            pool.query('SELECT COUNT(*)::int AS total FROM public.find_jobs WHERE status=$1',[status])
+        ]);
+        const total=Number(countResult.rows[0].total)||0;
+        return res.json({success:true,data:{jobs:listResult.rows.map(findJobRowToJson),pagination:{page,limit,total,pageCount:Math.max(1,Math.ceil(total/limit))}}});
+    } catch (error) {
+        console.error('Admin find jobs queue error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể tải hàng đợi duyệt việc làm.'});
+    }
+});
+
+app.patch('/api/admin/find-jobs/:jobId/review', requireAdminToken, async (req, res) => {
+    const jobId = findJobRecordId(req.params.jobId);
+    const requestedStatus = String(req.body && req.body.status || '');
+    const status = requestedStatus === 'approved' ? 'open' : requestedStatus;
+    const note = String(req.body && req.body.note || '').trim().slice(0,1000);
+    if (!jobId || !['open','rejected'].includes(status)) return res.status(400).json({success:false,error:'Trạng thái duyệt tin không hợp lệ.'});
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const {rows} = await client.query('SELECT id,author_username,status FROM public.find_jobs WHERE id=$1 FOR UPDATE',[jobId]);
+        if (!rows.length || rows[0].status !== 'pending') { await client.query('ROLLBACK'); return res.status(404).json({success:false,error:'Tin không còn trong hàng đợi duyệt.'}); }
+        const job = rows[0];
+        let tuViAwarded = 0;
+        if (status === 'open') {
+            await client.query('INSERT INTO public.user_cultivation (username) VALUES ($1) ON CONFLICT (username) DO NOTHING',[job.author_username]);
+            await client.query('SELECT username FROM public.user_cultivation WHERE LOWER(username)=LOWER($1) FOR UPDATE',[job.author_username]);
+            const {rows: rewardRows} = await client.query(`SELECT COUNT(*)::int AS approved_today FROM public.find_jobs
+                WHERE LOWER(author_username)=LOWER($1) AND status IN ('open','hired','closed') AND id<>$2
+                  AND reviewed_at IS NOT NULL
+                  AND (reviewed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date`,[job.author_username,jobId]);
+            if (Number(rewardRows[0].approved_today) < 1) {
+                await client.query('UPDATE public.user_cultivation SET points=points+$1,updated_at=NOW() WHERE LOWER(username)=LOWER($2)',[TUVI_DAILY_REWARD,job.author_username]);
+                tuViAwarded = TUVI_DAILY_REWARD;
+            }
+        }
+        await client.query(`UPDATE public.find_jobs SET status=$1,moderation_note=$2,reviewed_by=$3,reviewed_at=NOW(),
+            reward_points_awarded=$4,updated_at=NOW() WHERE id=$5`,[status,note || null,req.admin.username,tuViAwarded,jobId]);
+        await client.query('INSERT INTO public.find_job_moderation_log (job_id,action,note,admin_username) VALUES ($1,$2,$3,$4)',[jobId,status,note || null,req.admin.username]);
+        await client.query('COMMIT');
+        return res.json({success:true,data:{id:String(jobId),status,tuViAwarded,note}});
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Review find job error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể duyệt tin tuyển dụng.'});
+    } finally { if (client) client.release(); }
+});
+
+app.get('/api/admin/find-jobs/reports', requireAdminToken, async (req, res) => {
+    const status = ['open','reviewed','dismissed'].includes(String(req.query.status || 'open')) ? String(req.query.status || 'open') : 'open';
+    try {
+        const { rows } = await pool.query(`SELECT r.id,r.job_id,r.reporter_username,r.reason,r.details,r.status,r.admin_note,r.created_at,
+                j.title AS job_title,j.author_username
+            FROM public.find_job_reports r JOIN public.find_jobs j ON j.id=r.job_id
+            WHERE r.status=$1 ORDER BY r.created_at DESC LIMIT 100`, [status]);
+        return res.json({ success:true,data:rows.map(row=>({id:String(row.id),jobId:String(row.job_id),title:row.job_title,
+            authorUsername:row.author_username,reporterUsername:row.reporter_username,reason:row.reason,details:row.details || '',
+            status:row.status,note:row.admin_note || '',createdAt:new Date(row.created_at).getTime()})) });
+    } catch (error) {
+        console.error('Admin find job reports error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể tải báo cáo tin tuyển dụng.'});
+    }
+});
+
+app.patch('/api/admin/find-jobs/reports/:reportId/review', requireAdminToken, async (req, res) => {
+    const reportId = findJobRecordId(req.params.reportId);
+    const status = String(req.body && req.body.status || 'reviewed');
+    const note = String(req.body && req.body.note || '').trim().slice(0,1000);
+    if (!reportId || !['reviewed','dismissed'].includes(status)) return res.status(400).json({success:false,error:'Trạng thái báo cáo không hợp lệ.'});
+    try {
+        const {rows} = await pool.query(`UPDATE public.find_job_reports SET status=$1,admin_note=$2,reviewed_by=$3,reviewed_at=NOW()
+            WHERE id=$4 RETURNING id,job_id,status`,[status,note || null,req.admin.username,reportId]);
+        if (!rows.length) return res.status(404).json({success:false,error:'Không tìm thấy báo cáo.'});
+        return res.json({success:true,data:{id:String(rows[0].id),jobId:String(rows[0].job_id),status,note}});
+    } catch (error) {
+        console.error('Review find job report error:',error.message);
+        return res.status(500).json({success:false,error:'Không thể cập nhật báo cáo.'});
+    }
+});
+
 app.get('/api/forum/categories', optionalForumSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
@@ -9261,6 +10888,56 @@ app.get('/api/forum/members', optionalForumSession, async (req, res) => {
         })) });
     } catch (error) {
         return handleForumRouteError(res, error, 'tải thành viên forum');
+    }
+});
+
+app.get('/api/forum/members/:username', optionalForumSession, async (req, res) => {
+    const username = String(req.params.username || '').trim();
+    if (!username || username.length > 100) return res.status(400).json({ success:false,error:'Tên thành viên không hợp lệ.' });
+    try {
+        const { rows } = await pool.query(`SELECT u.username,COALESCE(u.full_name,'') AS full_name,
+                COALESCE(u.avatar_url,'') AS avatar_url,u.created_at,
+                COALESCE(member_settings.cover_image_url,'') AS cover_image_url,
+                COALESCE(c.points,0) AS tu_vi_points,c.equipped_frame_mode,c.equipped_frame_realm,c.equipped_frame_index,
+                (SELECT COUNT(*)::int FROM public.forum_threads t WHERE LOWER(t.author_username)=LOWER(u.username) AND t.status='approved' AND t.deleted_at IS NULL) AS thread_count,
+                (SELECT COUNT(*)::int FROM public.forum_replies r JOIN public.forum_threads t ON t.id=r.thread_id
+                 WHERE LOWER(r.author_username)=LOWER(u.username) AND r.status='approved' AND r.deleted_at IS NULL AND t.status='approved' AND t.deleted_at IS NULL) AS reply_count,
+                GREATEST((SELECT MAX(t.last_activity_at) FROM public.forum_threads t WHERE LOWER(t.author_username)=LOWER(u.username) AND t.status='approved' AND t.deleted_at IS NULL),
+                         (SELECT MAX(r.created_at) FROM public.forum_replies r JOIN public.forum_threads t ON t.id=r.thread_id
+                          WHERE LOWER(r.author_username)=LOWER(u.username) AND r.status='approved' AND r.deleted_at IS NULL AND t.status='approved' AND t.deleted_at IS NULL)) AS last_activity
+            FROM public.users u
+            LEFT JOIN public.user_cultivation c ON LOWER(c.username)=LOWER(u.username)
+            LEFT JOIN public.forum_member_settings member_settings ON LOWER(member_settings.username)=LOWER(u.username)
+            WHERE LOWER(u.username)=LOWER($1) AND COALESCE(LOWER(u.status),'active') <> 'banned' LIMIT 1`,[username]);
+        if (!rows.length) return res.status(404).json({success:false,error:'Không tìm thấy thành viên.'});
+        const member=rows[0];
+        const [threadResult,replyResult]=await Promise.all([
+            pool.query(`SELECT id,title,category,created_at,views_count FROM public.forum_threads
+                WHERE LOWER(author_username)=LOWER($1) AND status='approved' AND deleted_at IS NULL
+                ORDER BY created_at DESC LIMIT 10`,[member.username]),
+            pool.query(`SELECT r.id,t.id AS thread_id,t.title AS thread_title,
+                    LEFT(REGEXP_REPLACE(r.body_html,'<[^>]*>','','g'),220) AS excerpt,r.created_at
+                FROM public.forum_replies r JOIN public.forum_threads t ON t.id=r.thread_id
+                WHERE LOWER(r.author_username)=LOWER($1) AND r.status='approved' AND r.deleted_at IS NULL
+                  AND t.status='approved' AND t.deleted_at IS NULL
+                ORDER BY r.created_at DESC LIMIT 10`,[member.username])
+        ]);
+        const posts=Number(member.thread_count)+Number(member.reply_count);
+        return res.json({success:true,data:{
+            username:member.username,name:member.full_name || member.username,avatar:member.avatar_url || '',
+            coverImage:member.cover_image_url || '',
+            createdAt:member.created_at ? new Date(member.created_at).getTime() : null,
+            lastActivity:member.last_activity ? new Date(member.last_activity).getTime() : null,
+            posts,threads:Number(member.thread_count)||0,replies:Number(member.reply_count)||0,
+            tuViPoints:Number(member.tu_vi_points)||0,tuViRealm:getTuViRealm(Number(member.tu_vi_points)||0),
+            tuViFrame:getSocialTuViFrame(member),
+            topics:threadResult.rows.map(row=>({id:String(row.id),title:row.title,category:row.category,
+                views:Number(row.views_count)||0,createdAt:new Date(row.created_at).getTime()})),
+            recentReplies:replyResult.rows.map(row=>({id:String(row.id),threadId:String(row.thread_id),title:row.thread_title,
+                excerpt:row.excerpt || '',createdAt:new Date(row.created_at).getTime()}))
+        }});
+    } catch (error) {
+        return handleForumRouteError(res,error,'tải hồ sơ thành viên forum');
     }
 });
 
@@ -9725,6 +11402,72 @@ app.post('/api/forum/ads', requireUserSession, requireActiveUser, forumWriteLimi
     }
 });
 
+app.get('/api/admin/forum/members/:username/cover', requireAdminToken, async (req, res) => {
+    const username = String(req.params.username || '').trim();
+    if (!username || username.length > 100) {
+        return res.status(400).json({ success: false, error: 'Tên thành viên không hợp lệ.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT u.username, COALESCE(settings.cover_image_url, '') AS cover_image_url
+             FROM public.users u
+             LEFT JOIN public.forum_member_settings settings ON LOWER(settings.username) = LOWER(u.username)
+             WHERE LOWER(u.username) = LOWER($1) LIMIT 1`,
+            [username]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy thành viên.' });
+        return res.json({ success: true, data: { username: rows[0].username, coverImage: rows[0].cover_image_url } });
+    } catch (error) {
+        console.error('Admin forum member cover read error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải ảnh bìa hồ sơ.' });
+    }
+});
+
+app.put('/api/admin/forum/members/:username/cover', requireAdminToken, async (req, res) => {
+    const username = String(req.params.username || '').trim();
+    const coverImage = String(req.body && req.body.coverImage || '').trim();
+    if (!username || username.length > 100) {
+        return res.status(400).json({ success: false, error: 'Tên thành viên không hợp lệ.' });
+    }
+    if (coverImage.length > 2048 || (coverImage && !/^(https?:\/\/|\/(?!\/))/i.test(coverImage))) {
+        return res.status(400).json({ success: false, error: 'Ảnh bìa cần là URL HTTP(S) hoặc đường dẫn nội bộ hợp lệ.' });
+    }
+    if (/^https?:\/\//i.test(coverImage)) {
+        try {
+            const parsedCover = new URL(coverImage);
+            if (!['http:', 'https:'].includes(parsedCover.protocol) || !parsedCover.hostname) {
+                return res.status(400).json({ success: false, error: 'URL ảnh bìa không hợp lệ.' });
+            }
+        } catch (_) {
+            return res.status(400).json({ success: false, error: 'URL ảnh bìa không hợp lệ.' });
+        }
+    }
+    try {
+        const { rows: users } = await pool.query(
+            'SELECT username FROM public.users WHERE LOWER(username) = LOWER($1) LIMIT 1',
+            [username]
+        );
+        if (!users.length) return res.status(404).json({ success: false, error: 'Không tìm thấy thành viên.' });
+        const targetUsername = users[0].username;
+        if (!coverImage) {
+            await pool.query('DELETE FROM public.forum_member_settings WHERE LOWER(username) = LOWER($1)', [targetUsername]);
+            return res.json({ success: true, data: { username: targetUsername, coverImage: '' } });
+        }
+        const { rows } = await pool.query(
+            `INSERT INTO public.forum_member_settings (username, cover_image_url, updated_by)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (username) DO UPDATE
+             SET cover_image_url = EXCLUDED.cover_image_url, updated_by = EXCLUDED.updated_by, updated_at = NOW()
+             RETURNING username, cover_image_url`,
+            [targetUsername, coverImage, req.admin.username]
+        );
+        return res.json({ success: true, data: { username: rows[0].username, coverImage: rows[0].cover_image_url } });
+    } catch (error) {
+        console.error('Admin forum member cover update error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật ảnh bìa hồ sơ.' });
+    }
+});
+
 app.get('/api/admin/forum/threads', requireAdminToken, async (req, res) => {
     const status = FORUM_THREAD_STATUSES.has(String(req.query.status || 'pending')) ? String(req.query.status || 'pending') : 'pending';
     try {
@@ -9960,7 +11703,10 @@ async function startServer() {
     await initDB();
     await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
+    await initPressTables();
+    await initTikTokChannelTables();
     await initForumTables();
+    await initFindJobTables();
     await initNotificationTables();
 
     const server = app.listen(PORT, async () => {
@@ -10009,11 +11755,3 @@ async function startServer() {
 }
 
 startServer();
-
-
-
-
-
-
-
-
