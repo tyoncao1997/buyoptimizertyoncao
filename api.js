@@ -7,8 +7,10 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
 const PRESS_PUBLICATIONS = require('./data/press-publications.json');
 const TIKTOK_CHANNELS = require('./data/tiktok-channels.json');
+const AI_AGENT_CATEGORIES = require('./data/ai-agent-categories.json');
 const https = require('https');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -69,22 +71,30 @@ if (BOT_TOKEN) {
 const fmtMoney = n => new Intl.NumberFormat('vi-VN').format(n || 0) + 'đ';
 const isAdmin  = id => String(id) === String(ADMIN_ID);
 
-async function callApi(endpoint, body = {}) {
+async function callApi(endpoint, body = {}, method = 'POST') {
   const token = jwt.sign(
-    { username: 'telegram-bot', role: 'admin' },
+    { username: 'telegram-bot', role: 'admin', method: 'telegram-internal' },
     JWT_SECRET,
     { expiresIn: '2m' }
   );
-  const res = await fetch(`${API_BASE}${endpoint}`, {
-    method: 'POST',
+  const options = {
+    method,
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${token}`
-    },
-    body: JSON.stringify(body)
-  });
+    }
+  };
+  if (method !== 'GET') options.body = JSON.stringify(body);
+  const res = await fetch(`${API_BASE}${endpoint}`, options);
   return res.json();
 }
+function escapeTelegramHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 async function notifyAdminNewPaidOrder(order) {
   if (!BOT_TOKEN || !ADMIN_ID) return;
 
@@ -117,13 +127,75 @@ async function notifyAdminNewPaidOrder(order) {
     console.error('[TG] Lỗi gửi:', err.message);
   }
 }
+
+async function notifyAdminNewAutoMxhOrder(order) {
+  if (!BOT_TOKEN || !ADMIN_ID) return;
+  const text = [
+    '🔔 <b>ĐƠN API AUTOMXH MỚI</b>',
+    '',
+    `🆔 Mã đơn: <code>${escapeTelegramHtml(order.orderId)}</code>`,
+    `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
+    `📦 Gói: ${escapeTelegramHtml(order.productName)} — ${escapeTelegramHtml(order.variantName)}`,
+    `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
+    `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
+    '📌 Trạng thái: Chờ xử lý · đã trừ ví',
+    `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
+  ].join('\n');
+  const keyboard = Markup.inlineKeyboard([
+    [Markup.button.callback('🚀 Nhận xử lý', `ax:processing:${order.orderId}`)],
+    [
+      Markup.button.callback('✅ Done kèo', `ax:completed:${order.orderId}`),
+      Markup.button.callback('❌ Hủy + hoàn tiền', `ax:rejected:${order.orderId}`)
+    ]
+  ]);
+  try {
+    await bot.telegram.sendMessage(ADMIN_ID, text, {
+      parse_mode: 'HTML',
+      reply_markup: keyboard.reply_markup
+    });
+    console.log(`[TG] Đã báo admin đơn API AutoMXH #${order.orderId}`);
+  } catch (error) {
+    console.error('[TG] Lỗi gửi thông báo đơn API AutoMXH:', error.message);
+  }
+}
+
+async function notifyAdminNewTikTokOrder(order) {
+  if (!BOT_TOKEN || !ADMIN_ID) return;
+  const text = [
+    '🔔 <b>ĐƠN MUA KÊNH TIKTOK MỚI</b>',
+    '',
+    `🆔 Mã đơn: <code>${escapeTelegramHtml(order.orderCode)}</code>`,
+    `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
+    `📦 Kênh: ${escapeTelegramHtml(order.channelTitle)}`,
+    `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
+    '📌 Trạng thái: Chờ xử lý · đã trừ ví',
+    `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
+  ].join('\n');
+  const keyboard = Markup.inlineKeyboard([
+    [Markup.button.callback('🚀 Nhận xử lý', `tk:processing:${order.id}`)],
+    [
+      Markup.button.callback('✅ Done kèo', `tk:completed:${order.id}`),
+      Markup.button.callback('❌ Hủy + hoàn tiền', `tk:rejected:${order.id}`)
+    ]
+  ]);
+  try {
+    await bot.telegram.sendMessage(ADMIN_ID, text, {
+      parse_mode: 'HTML',
+      reply_markup: keyboard.reply_markup
+    });
+    console.log(`[TG] Đã báo admin đơn TikTok ${order.orderCode}`);
+  } catch (error) {
+    console.error('[TG] Lỗi gửi thông báo đơn TikTok:', error.message);
+  }
+}
+
 bot.start(async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
     return ctx.reply('⛔ Bot này chỉ dành cho admin.');
   }
   await ctx.reply(
     '👑 <b>TYON Admin Bot</b>\n\n' +
-    'Bot sẽ tự động thông báo khi có đơn đã thanh toán chờ xử lý.\n\n' +
+    'Bot sẽ tự động thông báo khi có đơn dịch vụ mới chờ xử lý.\n\n' +
     'Lệnh:\n' +
     '/pending — Xem đơn đang chờ\n' +
     '/help — Trợ giúp',
@@ -136,7 +208,7 @@ bot.help(async (ctx) => {
   await ctx.reply(
     '📖 <b>Hướng dẫn:</b>\n\n' +
     '• Khi có đơn mới → bot tự gửi tin nhắn\n' +
-    '• Bấm ✅ Hoàn thành hoặc ❌ Từ chối\n' +
+    '• Bấm 🚀 Nhận xử lý, ✅ Hoàn thành hoặc ❌ Hủy/hoàn tiền\n' +
     '• Nhập mã PIN admin để xác nhận\n\n' +
     '/pending — Xem đơn chờ xử lý',
     { parse_mode: 'HTML' }
@@ -196,6 +268,29 @@ bot.action(/^(complete|reject):(.+)$/, async (ctx) => {
     { parse_mode: 'HTML' }
   );
 });
+
+bot.action(/^ax:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+  const [, action, orderId] = ctx.match;
+  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'automxh' });
+  await ctx.answerCbQuery();
+  await ctx.reply(
+    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn AutoMXH <code>#${orderId}</code>:`,
+    { parse_mode: 'HTML' }
+  );
+});
+
+bot.action(/^tk:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+  const [, action, orderId] = ctx.match;
+  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'tiktok' });
+  await ctx.answerCbQuery();
+  await ctx.reply(
+    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn TikTok #${orderId}:`,
+    { parse_mode: 'HTML' }
+  );
+});
+
 // Admin bot text handler for order confirmation PINs.
 bot.on('text', async (ctx, next) => {
     const userId = ctx.from.id;
@@ -209,13 +304,29 @@ bot.on('text', async (ctx, next) => {
         return ctx.reply('PIN không đúng. Đã hủy thao tác.');
     }
 
-    const endpoint = pending.action === 'complete'
-        ? '/api/admin/complete-order'
-        : '/api/admin/reject-order';
     try {
-        const data = await callApi(endpoint, { orderCode: pending.orderCode, pin: String(ADMIN_PIN) });
+        let data;
+        if (pending.orderType === 'automxh') {
+            data = await callApi(
+                `/api/admin/automxh/orders/${encodeURIComponent(pending.orderId)}`,
+                { status: pending.action, pin: String(ADMIN_PIN) },
+                'PATCH'
+            );
+        } else if (pending.orderType === 'tiktok') {
+            data = await callApi(
+                `/api/admin/tiktok/orders/${encodeURIComponent(pending.orderId)}`,
+                { status: pending.action },
+                'PATCH'
+            );
+        } else {
+            const endpoint = pending.action === 'complete'
+                ? '/api/admin/complete-order'
+                : '/api/admin/reject-order';
+            data = await callApi(endpoint, { orderCode: pending.orderCode, pin: String(ADMIN_PIN) });
+        }
         if (data.success) {
-            await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${pending.orderCode}</code>`, { parse_mode: 'HTML' });
+            const orderId = pending.orderId || pending.orderCode;
+            await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${escapeTelegramHtml(orderId)}</code>`, { parse_mode: 'HTML' });
         } else {
             await ctx.reply(data.error || 'Lỗi xử lý');
         }
@@ -256,8 +367,7 @@ const BAND_DURATION_MS = BAND_DURATION_DAYS * 24 * 60 * 60 * 1000;
 const BCRYPT_ROUNDS = 10;
 const PORT = process.env.PORT || 3000;
 const KHOAHOC_URL = process.env.KHOAHOC_URL || 'https://caoquangtuan.net';
-const FRONTEND_URL = process.env.FRONTEND_URL || 'https://buyoptimizertc.infinityfreeapp.com';
-const FRONTEND_URL_1 = (process.env.FRONTEND_URL_1 || '').trim().replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://buyoptimizertc.infinityfreeapp.com').trim().replace(/\/+$/, '');
 
 const KEY_EXPIRE_HOURS = 24;
 const KEY_EXPIRE_MS = KEY_EXPIRE_HOURS * 60 * 60 * 1000;
@@ -368,20 +478,16 @@ const emailLogPool = new Pool({
 });
 emailLogPool.on('error', (err) => console.error('❌ Email Log Pool error:', err.message));
 
-const GOOGLE_CLIENT_ID_1 = (process.env.GOOGLE_CLIENT_ID_1 || '').trim();
 const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
-const GOOGLE_CLIENT_SECRET_1 = (process.env.GOOGLE_CLIENT_SECRET_1 || '').trim();
 const GOOGLE_CLIENT_SECRET = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
 if (!GOOGLE_CLIENT_ID) {
     console.warn('⚠️ Thiếu GOOGLE_CLIENT_ID - Google login admin/legacy sẽ không hoạt động');
 }
 
-const SHOP_GOOGLE_CLIENT_ID = GOOGLE_CLIENT_ID_1 || GOOGLE_CLIENT_ID;
-const SHOP_GOOGLE_CLIENT_SECRET = GOOGLE_CLIENT_ID_1
-    ? (GOOGLE_CLIENT_SECRET_1 || (GOOGLE_CLIENT_ID_1 === GOOGLE_CLIENT_ID ? GOOGLE_CLIENT_SECRET : ''))
-    : GOOGLE_CLIENT_SECRET;
+const SHOP_GOOGLE_CLIENT_ID = GOOGLE_CLIENT_ID;
+const SHOP_GOOGLE_CLIENT_SECRET = GOOGLE_CLIENT_SECRET;
 if (!SHOP_GOOGLE_CLIENT_ID) {
-    console.warn('⚠️ Thiếu GOOGLE_CLIENT_ID hoặc GOOGLE_CLIENT_ID_1 - Google login shop sẽ không hoạt động');
+    console.warn('⚠️ Thiếu GOOGLE_CLIENT_ID - Google login shop sẽ không hoạt động');
 }
 const shopGoogleClient = SHOP_GOOGLE_CLIENT_ID
     ? new OAuth2Client(SHOP_GOOGLE_CLIENT_ID)
@@ -426,11 +532,11 @@ async function streamToBuffer(stream) {
    SECTION 6: ADMIN CREDENTIALS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+const ADMIN_USERNAME = process.env.ADMIN_TK_TYONCAOMMO || process.env.ADMIN_USERNAME;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD_TYONCAOMMO || process.env.ADMIN_PASSWORD;
 
 if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN || !JWT_SECRET) {
-    console.error('❌ LỖI BẢO MẬT: Thiếu biến môi trường ADMIN_USERNAME / ADMIN_PASSWORD / ADMIN_PIN / JWT_SECRET');
+    console.error('❌ LỖI BẢO MẬT: Thiếu ADMIN_TK_TYONCAOMMO / ADMIN_PASSWORD_TYONCAOMMO (hoặc ADMIN_USERNAME / ADMIN_PASSWORD cũ) / ADMIN_PIN / JWT_SECRET');
     process.exit(1);
 }
 
@@ -927,6 +1033,106 @@ async function initDB() {
     }
 }
 
+function normalizeAdminIp(value) {
+    const candidate = String(value || '').trim().toLowerCase();
+    if (net.isIP(candidate) === 0) return null;
+    const mappedIpv4 = candidate.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    return mappedIpv4 && net.isIP(mappedIpv4[1]) === 4 ? mappedIpv4[1] : candidate;
+}
+
+async function refreshAdminIpBlockSet() {
+    const { rows } = await pool.query(
+        'SELECT ip_address FROM public.admin_ip_blocks WHERE active = TRUE'
+    );
+    activeAdminIpBlocks.clear();
+    rows.forEach(row => {
+        const address = normalizeAdminIp(row.ip_address);
+        if (address) activeAdminIpBlocks.add(address);
+    });
+}
+
+async function recordAdminActivity(db, adminUsername, ipAddress, action, entityType, entityId, details) {
+    await db.query(
+        `INSERT INTO public.admin_activity_logs
+            (admin_username, ip_address, action, entity_type, entity_id, details)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [
+            adminUsername,
+            normalizeAdminIp(ipAddress),
+            action,
+            entityType,
+            entityId == null ? null : String(entityId),
+            JSON.stringify(details || {})
+        ]
+    );
+}
+
+async function recordAdminActivityAfterChange(adminUsername, ipAddress, action, entityType, entityId, details) {
+    try {
+        await recordAdminActivity(pool, adminUsername, ipAddress, action, entityType, entityId, details);
+        return null;
+    } catch (error) {
+        console.error(`Không thể ghi nhật ký admin (${action}):`, error.message);
+        return 'Thao tác đã thực hiện nhưng không thể ghi nhật ký kiểm toán.';
+    }
+}
+
+async function initAdminDashboardTables() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.admin_order_archives (
+                order_code VARCHAR(100) PRIMARY KEY,
+                archived_by VARCHAR(100) NOT NULL,
+                archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                reason TEXT NOT NULL DEFAULT ''
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
+                id BIGSERIAL PRIMARY KEY,
+                admin_username VARCHAR(100) NOT NULL,
+                ip_address VARCHAR(64),
+                action VARCHAR(80) NOT NULL,
+                entity_type VARCHAR(80) NOT NULL,
+                entity_id VARCHAR(160),
+                details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS admin_activity_logs_created_idx
+            ON public.admin_activity_logs (created_at DESC, id DESC)
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.admin_ip_blocks (
+                ip_address VARCHAR(64) PRIMARY KEY,
+                reason TEXT NOT NULL DEFAULT '',
+                blocked_by VARCHAR(100) NOT NULL,
+                blocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                active BOOLEAN NOT NULL DEFAULT TRUE
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.admin_sessions (
+                jti VARCHAR(64) PRIMARY KEY,
+                admin_username VARCHAR(255) NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                revoked_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS admin_sessions_expiry_idx
+            ON public.admin_sessions (expires_at)
+        `);
+        await refreshAdminIpBlockSet();
+    } catch (error) {
+        console.error('Không thể khởi tạo các bảng admin dashboard:', error.message);
+        throw error;
+    }
+}
+
 async function initRegistrationIpLimits() {
     if (!pool) return;
     try {
@@ -1048,6 +1254,104 @@ async function initTikTokChannelTables() {
         `);
     } catch (error) {
         console.error('❌ Không thể khởi tạo đơn Kênh TikTok:', error.message);
+        throw error;
+    }
+}
+
+async function initAdminResourceTables() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.tiktok_channel_catalog (
+                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                title VARCHAR(180) NOT NULL,
+                username VARCHAR(100) NOT NULL,
+                tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+                market VARCHAR(12) NOT NULL DEFAULT 'VN',
+                followers BIGINT NOT NULL DEFAULT 0 CHECK (followers >= 0),
+                likes BIGINT NOT NULL DEFAULT 0 CHECK (likes >= 0),
+                price_vnd BIGINT NOT NULL DEFAULT 0 CHECK (price_vnd >= 0),
+                shop_status VARCHAR(20) NOT NULL DEFAULT 'none',
+                live_status VARCHAR(20) NOT NULL DEFAULT 'normal',
+                views JSONB NOT NULL DEFAULT '[]'::jsonb,
+                videos INTEGER NOT NULL DEFAULT 0 CHECK (videos >= 0),
+                preview_key VARCHAR(40) NOT NULL DEFAULT 'content',
+                description TEXT NOT NULL DEFAULT '',
+                purchasable BOOLEAN NOT NULL DEFAULT FALSE,
+                status VARCHAR(20) NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'inactive')),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.ai_agent_categories (
+                id VARCHAR(64) PRIMARY KEY,
+                name VARCHAR(120) NOT NULL,
+                icon_image TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+
+        for (const channel of TIKTOK_CHANNELS) {
+            await pool.query(
+                `INSERT INTO public.tiktok_channel_catalog (
+                    id, title, username, tags, market, followers, likes, price_vnd,
+                    shop_status, live_status, views, videos, preview_key,
+                    description, purchasable, status
+                ) VALUES (
+                    $1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16
+                ) ON CONFLICT (id) DO NOTHING`,
+                [
+                    Number(channel.id),
+                    String(channel.title || ''),
+                    String(channel.username || ''),
+                    JSON.stringify(Array.isArray(channel.tags) ? channel.tags : []),
+                    String(channel.market || 'VN'),
+                    Number(channel.followers) || 0,
+                    Number(channel.likes) || 0,
+                    Number(channel.price_vnd) || 0,
+                    String(channel.shop_status || 'none'),
+                    String(channel.live_status || 'normal'),
+                    JSON.stringify(Array.isArray(channel.views) ? channel.views : []),
+                    Number(channel.videos) || 0,
+                    String(channel.preview_key || 'content'),
+                    String(channel.description || ''),
+                    channel.purchasable === true,
+                    channel.status === 'inactive' ? 'inactive' : 'active'
+                ]
+            );
+        }
+        await pool.query(`
+            SELECT setval(
+                pg_get_serial_sequence('public.tiktok_channel_catalog', 'id'),
+                COALESCE(MAX(id), 1),
+                MAX(id) IS NOT NULL
+            )
+            FROM public.tiktok_channel_catalog
+        `);
+
+        for (const category of AI_AGENT_CATEGORIES) {
+            await pool.query(
+                `INSERT INTO public.ai_agent_categories
+                    (id, name, icon_image, description, sort_order)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (id) DO NOTHING`,
+                [
+                    category.id,
+                    category.name,
+                    category.icon_image,
+                    category.description,
+                    category.sort_order
+                ]
+            );
+        }
+    } catch (error) {
+        console.error('Không thể khởi tạo kho tài nguyên admin:', error.message);
         throw error;
     }
 }
@@ -1735,6 +2039,7 @@ const emailTemplates = {
 
 const app = express();
 app.set('trust proxy', 1);
+const activeAdminIpBlocks = new Set();
 
 app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
 
@@ -1832,9 +2137,8 @@ app.use('/api/', globalLimiter);
 
 const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
-    ...(FRONTEND_URL_1 ? [FRONTEND_URL_1] : []),
     'https://buyoptimizertc.infinityfreeapp.com',
-    'http://testtcmmo.infinityfreeapp.com',
+    'https://tcmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'http://localhost:3000',
@@ -1850,6 +2154,14 @@ app.use(cors({
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key']
 }));
+
+app.use((req, res, next) => {
+    const requestIp = normalizeAdminIp(req.ip);
+    if (requestIp && activeAdminIpBlocks.has(requestIp)) {
+        return res.status(403).json({ success: false, error: 'Địa chỉ IP này đã bị chặn bởi quản trị viên.' });
+    }
+    return next();
+});
 
 app.post('/api/sepay-webhook', express.raw({ type: 'application/json' }), handleSePayWebhook);
 
@@ -1959,19 +2271,61 @@ async function requireActiveUser(req, res, next) {
     }
 }
 
-function requireAdminToken(req, res, next) {
+async function issueAdminToken(payload, expiresIn) {
+    const jti = crypto.randomBytes(24).toString('hex');
+    const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { expiresIn });
+    const claims = jwt.decode(token);
+    if (!claims || !Number.isFinite(claims.exp)) throw new Error('Admin token has no expiration.');
+    await pool.query(
+        `INSERT INTO public.admin_sessions (jti, admin_username, expires_at)
+         VALUES ($1, $2, TO_TIMESTAMP($3))`,
+        [jti, String(payload.username), claims.exp]
+    );
+    return token;
+}
+
+async function requireAdminToken(req, res, next) {
+    let decoded;
     try {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
             return res.status(401).json({ error: 'Từ chối truy cập: Thiếu token' });
         }
         const token = authHeader.substring(7);
-        const decoded = jwt.verify(token, JWT_SECRET);
+        decoded = jwt.verify(token, JWT_SECRET);
         if (decoded.role !== 'admin') return res.status(403).json({ error: 'Không có quyền admin' });
-        req.admin = decoded;
-        next();
     } catch {
         return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+    }
+
+    if (decoded.method === 'telegram-internal' &&
+        decoded.username === 'telegram-bot' &&
+        Number.isFinite(decoded.iat) &&
+        Number.isFinite(decoded.exp) &&
+        decoded.exp > decoded.iat &&
+        decoded.exp - decoded.iat <= 120) {
+        req.admin = decoded;
+        return next();
+    }
+
+    if (typeof decoded.jti !== 'string' || !decoded.jti) {
+        return res.status(401).json({ error: 'Phiên quản trị không hợp lệ hoặc đã bị thu hồi.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT 1 FROM public.admin_sessions
+             WHERE jti = $1 AND admin_username = $2
+               AND revoked_at IS NULL AND expires_at > NOW()`,
+            [decoded.jti, String(decoded.username || '')]
+        );
+        if (!rows.length) {
+            return res.status(401).json({ error: 'Phiên quản trị không hợp lệ hoặc đã bị thu hồi.' });
+        }
+        req.admin = decoded;
+        return next();
+    } catch (error) {
+        console.error('Không thể xác thực phiên quản trị:', error.message);
+        return res.status(503).json({ error: 'Không thể xác thực phiên quản trị lúc này.' });
     }
 }
 
@@ -2039,9 +2393,9 @@ app.post('/api/admin/google-login', loginLimiter, async (req, res) => {
             return res.status(403).json({ success: false, error: `Email ${email} không có quyền admin` });
         }
 
-        const token = jwt.sign(
+        const token = await issueAdminToken(
             { username: email, email, name: payload.name, picture: payload.picture, role: 'admin', method: 'google' },
-            JWT_SECRET, { expiresIn: '8h' }
+            '8h'
         );
         console.log(`✅ [Admin Login] ${email}`);
         res.json({ success: true, token, email });
@@ -2051,7 +2405,7 @@ app.post('/api/admin/google-login', loginLimiter, async (req, res) => {
     }
 });
 
-app.post('/api/admin/login', loginLimiter, (req, res) => {
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
     try {
         const { username, password } = req.body;
         if (!username || !password) return res.status(400).json({ error: 'Thiếu thông tin đăng nhập' });
@@ -2059,7 +2413,10 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
             console.log(`🚫 [Login Failed] IP=${req.ip}`);
             return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
         }
-        const token = jwt.sign({ username: ADMIN_USERNAME, role: 'admin' }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+        const token = await issueAdminToken(
+            { username: ADMIN_USERNAME, role: 'admin', method: 'password' },
+            JWT_EXPIRES_IN
+        );
         console.log(`✅ [Login Success] admin="${username}"`);
         res.json({ success: true, token, expiresIn: JWT_EXPIRES_IN });
     } catch {
@@ -2069,6 +2426,32 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
 
 app.post('/api/admin/verify-token', requireAdminToken, (req, res) => {
     res.json({ success: true, admin: { username: req.admin.username }, valid: true });
+});
+
+app.post('/api/admin/logout', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.admin_sessions SET revoked_at = NOW()
+             WHERE jti = $1 AND admin_username = $2 AND revoked_at IS NULL
+             RETURNING jti`,
+            [req.admin.jti, String(req.admin.username || '')]
+        );
+        if (!rows.length) {
+            return res.status(401).json({ success: false, error: 'Phiên đã hết hạn hoặc đã được đăng xuất.' });
+        }
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'session_revoked',
+            'admin_session',
+            req.admin.jti,
+            {}
+        );
+        return res.json({ success: true, message: 'Đã thu hồi phiên quản trị trên máy chủ.', auditWarning });
+    } catch (error) {
+        console.error('Không thể thu hồi phiên quản trị:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể thu hồi phiên trên máy chủ.' });
+    }
 });
 
 app.post('/api/admin/google-token', async (req, res) => {
@@ -2107,10 +2490,9 @@ app.post('/api/admin/google-token', async (req, res) => {
             return res.status(403).json({ success: false, error: `Email ${email} không có quyền admin` });
         }
 
-        const token = jwt.sign(
+        const token = await issueAdminToken(
             { username: email, email, name: userData.name, picture: userData.picture, role: 'admin', method: 'google' },
-            JWT_SECRET,
-            { expiresIn: '8h' }
+            '8h'
         );
 
         console.log(`✅ [Admin Login Redirect] ${email}`);
@@ -2129,33 +2511,78 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
     try {
         const { rows: kycRows } = await pool.query("SELECT COUNT(*) FROM users WHERE kyc_status = 'pending'");
         const kycPending = Number(kycRows[0].count);
-        const { rows: allUsers } = await pool.query('SELECT * FROM users');
+        const { rows: allUsers } = await pool.query(`
+            SELECT username, full_name, status, balance, deposit_history, purchase_history
+            FROM users
+        `);
         const totalUsers = allUsers.length;
-        const bannedUsers = allUsers.filter(u => u.status === 'banned').length;
-        const faUsers = 0; 
+        const bannedUsers = allUsers.filter(u => String(u.status || 'active').toLowerCase() === 'banned').length;
+        const activeUsers = Math.max(totalUsers - bannedUsers, 0);
+        const totalBalance = allUsers.reduce((sum, user) => sum + (Number(user.balance) || 0), 0);
 
         let cashIn = 0, actualRevenue = 0, totalIncurred = 0;
+        let monthlyRevenue = 0, monthlyIncurred = 0;
+        const monthStart = new Date();
+        monthStart.setUTCDate(1);
+        monthStart.setUTCHours(0, 0, 0, 0);
         const spenderMap = new Map();
 
         allUsers.forEach(u => {
             const deposits = safeParseJSON(u.deposit_history);
             deposits.forEach(d => {
-                const amt = Number(d.amount || 0);
+                const amt = Number(d.amount);
+                const at = d.at || d.createdAt;
+                const timestamp = at ? new Date(at).getTime() : NaN;
                 if (d.method === 'refund_rejected_order' || d.method === 'admin_refund') {
-                    totalIncurred += amt; 
-                } else if (d.status === 'success' || !d.status) {
+                    if (Number.isFinite(amt) && amt > 0) {
+                        totalIncurred += amt;
+                        if (Number.isFinite(timestamp) && timestamp >= monthStart.getTime()) monthlyIncurred += amt;
+                    }
+                } else if ((d.status === 'success' || !d.status) && Number.isFinite(amt) && amt > 0) {
                     cashIn += amt;
                 }
             });
             const purchases = safeParseJSON(u.purchase_history);
             const spent = purchases.reduce((s, p) => {
-                const price = Number(p.price) || 0;
+                const price = Number(p.price);
+                if (!Number.isFinite(price) || price <= 0) return s;
                 actualRevenue += price; 
+                const at = p.purchasedAt || p.createdAt;
+                const timestamp = at ? new Date(at).getTime() : NaN;
+                if (Number.isFinite(timestamp) && timestamp >= monthStart.getTime()) {
+                    monthlyRevenue += price;
+                }
                 return s + price;
             }, 0);
             spenderMap.set(u.username, { username: u.username, fullName: u.full_name, totalSpent: spent });
         });
-        const { rows: orderRows } = await pool.query('SELECT * FROM orders');
+        const { rows: orderRows } = await pool.query(`
+            SELECT order_code, customer_name, customer_username, plan_name, amount, paid_amount,
+                   status, created_at, paid_at
+            FROM orders
+        `);
+        const { rows: walletServiceOrders } = await pool.query(`
+            SELECT price_vnd, created_at, refunded_at
+            FROM public.tiktok_channel_orders
+            UNION ALL
+            SELECT price_vnd, created_at, refunded_at
+            FROM public.press_orders
+        `);
+        let walletServiceRevenue = 0;
+        walletServiceOrders.forEach(order => {
+            const amount = Number(order.price_vnd);
+            if (!Number.isFinite(amount) || amount <= 0) return;
+            const createdTimestamp = order.created_at ? new Date(order.created_at).getTime() : NaN;
+            if (Number.isFinite(createdTimestamp)) {
+                walletServiceRevenue += amount;
+                if (createdTimestamp >= monthStart.getTime()) monthlyRevenue += amount;
+            }
+            const refundedTimestamp = order.refunded_at ? new Date(order.refunded_at).getTime() : NaN;
+            if (Number.isFinite(refundedTimestamp)) {
+                totalIncurred += amount;
+                if (refundedTimestamp >= monthStart.getTime()) monthlyIncurred += amount;
+            }
+        });
         const totalOrders = orderRows.length;
         const paidOrdersList = orderRows.filter(o => o.status === 'paid' || o.status === 'completed');
         const pendingOrdersList = orderRows.filter(o => o.status === 'pending');
@@ -2164,15 +2591,30 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
         const pendingAmount = pendingOrdersList.reduce((sum, o) => sum + Number(o.amount), 0);
         const totalProcessedOrders = paidOrdersList.length + rejectedOrdersList.length;
         const successOrders = paidOrdersList.length;
-        let actualPerformance = 100;
-        
-        if (totalProcessedOrders > 0) {
-            actualPerformance = ((successOrders / totalProcessedOrders) * 100).toFixed(1);
-        }
+        const actualPerformance = totalProcessedOrders > 0
+            ? Number(((successOrders / totalProcessedOrders) * 100).toFixed(1))
+            : null;
 
         let orderRevenue = 0;
         paidOrdersList.forEach(o => {
-            orderRevenue += Number(o.amount || 0);
+            const amount = Number(o.paid_amount) > 0 ? Number(o.paid_amount) : Number(o.amount);
+            if (!Number.isFinite(amount) || amount <= 0) return;
+            orderRevenue += amount;
+            const paidAt = o.paid_at || o.created_at;
+            const timestamp = paidAt ? new Date(paidAt).getTime() : NaN;
+            if (Number.isFinite(timestamp) && timestamp >= monthStart.getTime()) {
+                monthlyRevenue += amount;
+            }
+        });
+        walletServiceOrders.forEach(order => {
+            const at = order.created_at;
+            if (!at) return;
+            const date = new Date(at);
+            const diffDays = (Date.now() - date.getTime()) / (1000 * 60 * 60 * 24);
+            if (diffDays <= 7) {
+                const key = date.toISOString().slice(0, 10);
+                dailyRevenue.set(key, (dailyRevenue.get(key) || 0) + Number(order.price_vnd || 0));
+            }
         });
 
         const dailyRevenue = new Map();
@@ -2197,7 +2639,8 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
             const diffDays = (Date.now() - date.getTime()) / (1000 * 60 * 60 * 24);
             if (diffDays <= 7) {
                 const key = date.toISOString().slice(0, 10);
-                dailyRevenue.set(key, (dailyRevenue.get(key) || 0) + Number(o.amount || 0));
+                const amount = Number(o.paid_amount) > 0 ? Number(o.paid_amount) : Number(o.amount);
+                dailyRevenue.set(key, (dailyRevenue.get(key) || 0) + (Number(amount) || 0));
             }
         });
         const revenue7d = [];
@@ -2218,30 +2661,50 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
                 planName: o.plan_name, amount: Number(o.amount), status: o.status
             }));
         const topSpenders = [...spenderMap.values()].sort((a, b) => b.totalSpent - a.totalSpent).slice(0, 5);
-        let totalFeedbacks = 0;
-        try { const db = await readStorage(); totalFeedbacks = (db.feedbacks || []).length; } catch (_) {}
-        const inputCost = Number(process.env.MONTHLY_FIXED_COST) || 0;
-        const totalRealRevenue = actualRevenue + orderRevenue;
-        const netProfit = totalRealRevenue - inputCost - totalIncurred;
+        let totalFeedbacks = null;
+        try {
+            const db = await readStorage();
+            totalFeedbacks = Array.isArray(db.feedbacks) ? db.feedbacks.length : 0;
+        } catch (feedbackError) {
+            console.error('Không thể tải tổng phản hồi admin:', feedbackError.message);
+        }
+        const configuredCost = process.env.MONTHLY_FIXED_COST;
+        const parsedInputCost = Number(configuredCost);
+        const inputCostConfigured = configuredCost != null &&
+            String(configuredCost).trim() !== '' &&
+            Number.isFinite(parsedInputCost) &&
+            parsedInputCost >= 0;
+        const inputCost = inputCostConfigured ? parsedInputCost : null;
+        const totalRealRevenue = actualRevenue + orderRevenue + walletServiceRevenue;
+        const netProfit = inputCostConfigured ? monthlyRevenue - parsedInputCost - monthlyIncurred : null;
+        const { rows: blockedIpCount } = await pool.query(
+            'SELECT COUNT(*) FROM public.admin_ip_blocks WHERE active = TRUE'
+        );
         res.json({
             success: true, 
             totalUsers, 
+            activeUsers,
+            bannedUsers,
+            totalBalance,
             kycPending, 
             totalFeedbacks,
+            totalFeedbacksAvailable: totalFeedbacks !== null,
             totalRevenue: totalRealRevenue,
+            monthlyRevenue,
             cashIn, 
             incurred: totalIncurred,
+            monthlyIncurred,
             netProfit, 
             inputCost, 
+            inputCostConfigured,
             pendingAmount, 
             totalOrders,
+            blockedIps: Number(blockedIpCount[0].count) || 0,
             pendingOrders: pendingOrdersList.length,
             paidOrders: paidOrdersList.length,
             underpaidOrdersList: underpaidOrdersList.length,
             revenue7d,
-            bannedUsers: bannedUsers, 
-            faUsers: faUsers,
-            performance: Number(actualPerformance),
+            performance: actualPerformance,
             orderStatus: {
                 paid: orderRows.filter(o => o.status === 'paid').length, 
                 completed: orderRows.filter(o => o.status === 'completed').length,
@@ -2260,49 +2723,75 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
     try {
-        const { period = '7d' } = req.body;
+        const period = req.body && req.body.period ? String(req.body.period) : '7d';
+        const periodDays = { '7d': 7, '30d': 30, '90d': 90, all: 99999 };
+        if (!Object.prototype.hasOwnProperty.call(periodDays, period)) {
+            return res.status(400).json({ success: false, error: 'Khoảng thời gian không hợp lệ.' });
+        }
 
-        let daysLimit = 7;
-        if (period === '30d') daysLimit = 30;
-        else if (period === '90d') daysLimit = 90;
-        else if (period === 'all') daysLimit = 99999;
+        const cutoff = Date.now() - periodDays[period] * 24 * 60 * 60 * 1000;
 
-        const cutoff = Date.now() - daysLimit * 24 * 60 * 60 * 1000;
-
-        let purchaseTotal = 0;
-        let depositTotal = 0; 
-        const chartMap = new Map();
+        let purchaseRevenue = 0;
+        let orderRevenue = 0;
+        let tiktokRevenue = 0;
+        let pressRevenue = 0;
+        let depositTotal = 0;
+        let refundTotal = 0;
+        const revenueByDay = new Map();
+        const depositsByDay = new Map();
         const transactions = [];
+        const cutoffIso = new Date(cutoff).toISOString();
+        const addDailyAmount = (map, timestamp, amount) => {
+            const key = new Date(timestamp).toISOString().slice(0, 10);
+            map.set(key, (map.get(key) || 0) + amount);
+        };
 
-        const { rows: allUsers } = await pool.query('SELECT * FROM users');
+        const { rows: allUsers } = await pool.query(
+            'SELECT username, deposit_history, purchase_history FROM users'
+        );
         
         allUsers.forEach(u => {
             const deposits = safeParseJSON(u.deposit_history);
             deposits.forEach(d => {
                 const at = d.at || d.createdAt;
-                if (!at || new Date(at).getTime() < cutoff) return;
-                
+                const timestamp = at ? new Date(at).getTime() : NaN;
+                const method = String(d.method || '').toLowerCase();
+                if (!Number.isFinite(timestamp) || timestamp < cutoff) return;
+
                 const amt = Number(d.amount) || 0;
+                if (!Number.isFinite(amt) || amt <= 0) return;
+
+                if (method === 'refund_rejected_order' || method === 'admin_refund') {
+                    refundTotal += amt;
+                    transactions.push({
+                        time: at,
+                        username: u.username,
+                        type: 'refund',
+                        amount: amt,
+                        desc: d.method === 'admin_refund' ? 'Hoàn đơn bởi quản trị' : 'Hoàn đơn bị từ chối'
+                    });
+                    return;
+                }
+                if (d.status && d.status !== 'success') return;
                 depositTotal += amt;
-                
-                transactions.push({ 
-                    time: at, 
-                    username: u.username, 
-                    type: 'deposit', 
-                    amount: amt, 
-                    desc: d.method || 'nạp tiền' 
+                transactions.push({
+                    time: at,
+                    username: u.username,
+                    type: 'deposit',
+                    amount: amt,
+                    desc: d.method || 'Nạp tiền vào ví'
                 });
-                
-                const key = new Date(at).toISOString().slice(0, 10);
-                chartMap.set(key, (chartMap.get(key) || 0) + amt);
+                addDailyAmount(depositsByDay, at, amt);
             });
             const purchases = safeParseJSON(u.purchase_history);
             purchases.forEach(p => {
                 const at = p.purchasedAt || p.createdAt;
-                if (!at || new Date(at).getTime() < cutoff) return;
+                const timestamp = at ? new Date(at).getTime() : NaN;
+                if (!Number.isFinite(timestamp) || timestamp < cutoff) return;
                 
                 const amt = Number(p.price) || 0;
-                purchaseTotal += amt;
+                if (!Number.isFinite(amt) || amt <= 0) return;
+                purchaseRevenue += amt;
                 
                 transactions.push({ 
                     time: at, 
@@ -2311,52 +2800,144 @@ app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
                     amount: amt, 
                     desc: p.productName || 'mua file' 
                 });
-                
-                const key = new Date(at).toISOString().slice(0, 10);
-                chartMap.set(key, (chartMap.get(key) || 0) + amt);
+                addDailyAmount(revenueByDay, at, amt);
             });
         });
         const { rows: orderRows } = await pool.query(
-            `SELECT * FROM orders WHERE status IN ('paid', 'completed') AND paid_at >= $1`, 
-            [new Date(cutoff).toISOString()]
+            `SELECT order_code, customer_username, customer_name, plan_name, amount, paid_amount,
+                    COALESCE(paid_at, created_at) AS paid_at
+             FROM public.orders
+             WHERE status IN ('paid', 'completed')
+               AND COALESCE(paid_at, created_at) >= $1`,
+            [cutoffIso]
         );
 
         orderRows.forEach(o => {
-            const amt = Number(o.amount) || 0;
+            const amt = Number(o.paid_amount) > 0 ? Number(o.paid_amount) : Number(o.amount);
+            if (!Number.isFinite(amt) || amt <= 0 || !o.paid_at) return;
             const at = o.paid_at; 
             
-            purchaseTotal += amt;
+            orderRevenue += amt;
             
             transactions.push({ 
                 time: at, 
                 username: o.customer_username || o.customer_name || 'Khách', 
                 type: 'order', 
                 amount: amt, 
-                desc: `Thanh toán đơn: ${o.plan_name}` 
+                desc: `Thanh toán ${o.order_code}: ${o.plan_name || 'Đơn dịch vụ'}` 
             });
-
-            const key = new Date(at).toISOString().slice(0, 10);
-            chartMap.set(key, (chartMap.get(key) || 0) + amt);
+            addDailyAmount(revenueByDay, at, amt);
         });
-        const chartData = [];
-        const totalDaysToRender = Math.min(daysLimit, 30);
-        
-        for (let i = totalDaysToRender - 1; i >= 0; i--) {
-            const d = new Date();
-            d.setDate(d.getDate() - i);
-            const key = d.toISOString().slice(0, 10);
-            chartData.push({
-                label: d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
-                value: chartMap.get(key) || 0
+
+        const { rows: walletServiceOrders } = await pool.query(
+            `SELECT 'tiktok'::text AS source, order_code, channel_title AS title,
+                    customer_username, price_vnd, status, created_at, refunded_at
+             FROM public.tiktok_channel_orders
+             WHERE created_at >= $1 OR refunded_at >= $1
+             UNION ALL
+             SELECT 'press'::text AS source, order_code, publication_name AS title,
+                    customer_username, price_vnd, status, created_at, refunded_at
+             FROM public.press_orders
+             WHERE created_at >= $1 OR refunded_at >= $1`,
+            [cutoffIso]
+        );
+        walletServiceOrders.forEach(order => {
+            const amount = Number(order.price_vnd);
+            if (!Number.isFinite(amount) || amount <= 0) return;
+            const createdAt = new Date(order.created_at).getTime();
+            if (Number.isFinite(createdAt) && createdAt >= cutoff) {
+                if (order.source === 'tiktok') tiktokRevenue += amount;
+                else pressRevenue += amount;
+                transactions.push({
+                    time: order.created_at,
+                    username: order.customer_username,
+                    type: order.source,
+                    amount,
+                    desc: `${order.order_code}: ${order.title || 'Đơn dịch vụ'} (${order.status})`
+                });
+                addDailyAmount(revenueByDay, order.created_at, amount);
+            }
+            const refundedAt = order.refunded_at ? new Date(order.refunded_at).getTime() : NaN;
+            if (Number.isFinite(refundedAt) && refundedAt >= cutoff) {
+                refundTotal += amount;
+                transactions.push({
+                    time: order.refunded_at,
+                    username: order.customer_username,
+                    type: 'refund',
+                    amount,
+                    desc: `Hoàn đơn ${order.order_code}`
+                });
+            }
+        });
+
+        const buildChart = map => {
+            if (period === '7d' || period === '30d') {
+                const count = periodDays[period];
+                const result = [];
+                for (let index = count - 1; index >= 0; index--) {
+                    const date = new Date();
+                    date.setUTCHours(0, 0, 0, 0);
+                    date.setUTCDate(date.getUTCDate() - index);
+                    const key = date.toISOString().slice(0, 10);
+                    result.push({
+                        label: date.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', timeZone: 'UTC' }),
+                        value: map.get(key) || 0
+                    });
+                }
+                return result;
+            }
+            if (period === '90d') {
+                const today = new Date();
+                today.setUTCHours(0, 0, 0, 0);
+                today.setUTCDate(today.getUTCDate() - ((today.getUTCDay() + 6) % 7));
+                const weeks = new Map();
+                map.forEach((value, key) => {
+                    const date = new Date(`${key}T00:00:00Z`);
+                    date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
+                    const weekKey = date.toISOString().slice(0, 10);
+                    weeks.set(weekKey, (weeks.get(weekKey) || 0) + value);
+                });
+                const result = [];
+                for (let index = 12; index >= 0; index--) {
+                    const date = new Date(today);
+                    date.setUTCDate(date.getUTCDate() - index * 7);
+                    const key = date.toISOString().slice(0, 10);
+                    result.push({
+                        label: date.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', timeZone: 'UTC' }),
+                        value: weeks.get(key) || 0
+                    });
+                }
+                return result;
+            }
+            const months = new Map();
+            map.forEach((value, key) => {
+                const month = key.slice(0, 7);
+                months.set(month, (months.get(month) || 0) + value);
             });
-        }
+            return [...months.entries()].sort((left, right) => left[0].localeCompare(right[0])).slice(-24).map(([month, value]) => {
+                const date = new Date(`${month}-01T00:00:00Z`);
+                return {
+                    label: date.toLocaleDateString('vi-VN', { month: '2-digit', year: '2-digit', timeZone: 'UTC' }),
+                    value
+                };
+            });
+        };
+        const totalRevenue = purchaseRevenue + orderRevenue + tiktokRevenue + pressRevenue;
         transactions.sort((a, b) => new Date(b.time) - new Date(a.time));
 
         res.json({
             success: true,
-            totalRevenue: purchaseTotal, 
-            depositTotal, 
-            chartData,
+            totalRevenue,
+            netRevenue: totalRevenue - refundTotal,
+            purchaseRevenue,
+            orderRevenue,
+            tiktokRevenue,
+            pressRevenue,
+            depositTotal,
+            refundTotal,
+            chartData: buildChart(revenueByDay),
+            depositChartData: buildChart(depositsByDay),
+            chartScope: period === '7d' ? '7 ngày' : period === '30d' ? '30 ngày' : period === '90d' ? '13 tuần' : '24 tháng gần nhất',
             transactions: transactions.slice(0, 500)
         });
     } catch (err) {
@@ -2920,27 +3501,50 @@ function serializeTikTokChannelOrder(order) {
 
 app.get('/api/tiktok/channels', async (req, res) => {
     try {
-        const reservedIds = new Set();
-        if (pool) {
-            const { rows } = await pool.query(
-                `SELECT channel_id FROM public.tiktok_channel_orders
-                 WHERE status IN ('pending', 'processing', 'completed')`
-            );
-            rows.forEach(row => reservedIds.add(Number(row.channel_id)));
-        }
-        const data = TIKTOK_CHANNELS
-            .filter(channel => !reservedIds.has(Number(channel.id)) && channel.status !== 'inactive')
-            .map(channel => ({
-                ...channel,
-                tags: Array.isArray(channel.tags) ? channel.tags : [],
-                purchasable: channel.purchasable === true,
-                status: 'active'
-            }));
+        const { rows } = await pool.query(
+            `SELECT c.id, c.title, c.username, c.tags, c.market, c.followers, c.likes,
+                    c.price_vnd, c.shop_status, c.live_status, c.views, c.videos,
+                    c.preview_key, c.description, c.purchasable, c.status
+             FROM public.tiktok_channel_catalog c
+             WHERE c.status = 'active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM public.tiktok_channel_orders o
+                   WHERE o.channel_id = c.id
+                     AND o.status IN ('pending', 'processing', 'completed')
+               )
+             ORDER BY c.id`
+        );
+        const data = rows.map(channel => ({
+            ...channel,
+            id: Number(channel.id),
+            followers: Number(channel.followers) || 0,
+            likes: Number(channel.likes) || 0,
+            price_vnd: Number(channel.price_vnd) || 0,
+            videos: Number(channel.videos) || 0,
+            tags: Array.isArray(channel.tags) ? channel.tags : [],
+            views: Array.isArray(channel.views) ? channel.views : []
+        }));
         res.set('Cache-Control', 'no-store');
         return res.json({ success: true, data });
     } catch (error) {
         console.error('Không thể tải danh sách Kênh TikTok:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tải danh sách kênh.' });
+    }
+});
+
+app.get('/api/ai-agent/categories', async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, name, icon_image AS "iconImage", description
+             FROM public.ai_agent_categories
+             WHERE active = TRUE
+             ORDER BY sort_order, name`
+        );
+        res.set('Cache-Control', 'no-store');
+        return res.json({ success: true, data: rows });
+    } catch (error) {
+        console.error('Không thể tải danh mục AI Agent:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh mục AI Agent.' });
     }
 });
 
@@ -2969,16 +3573,8 @@ app.get('/api/tiktok/orders', requireUserSession, async (req, res) => {
 
 app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req, res) => {
     const channelId = Number(req.body && req.body.channel_id);
-    const channel = TIKTOK_CHANNELS.find(item => Number(item.id) === channelId && item.status !== 'inactive');
-    if (!Number.isSafeInteger(channelId) || !channel) {
+    if (!Number.isSafeInteger(channelId) || channelId <= 0) {
         return res.status(400).json({ success: false, error: 'Kênh TikTok không hợp lệ.' });
-    }
-    if (channel.purchasable !== true) {
-        return res.status(409).json({ success: false, error: 'Kênh tham khảo chưa được mở bán.' });
-    }
-    const price = Number(channel.price_vnd);
-    if (!Number.isSafeInteger(price) || price <= 0) {
-        return res.status(503).json({ success: false, error: 'Giá kênh chưa sẵn sàng.' });
     }
 
     let client;
@@ -2988,6 +3584,31 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         await client.query('BEGIN');
         transactionOpen = true;
         await client.query('SELECT pg_advisory_xact_lock($1)', [channelId]);
+        const { rows: channelRows } = await client.query(
+            `SELECT id, title, username, tags, market, followers, likes, price_vnd,
+                    purchasable, status
+             FROM public.tiktok_channel_catalog
+             WHERE id = $1 AND status = 'active'
+             FOR SHARE`,
+            [channelId]
+        );
+        const channel = channelRows[0];
+        if (!channel) {
+            const error = new Error('Kênh TikTok không tồn tại hoặc đã được ẩn.');
+            error.statusCode = 404;
+            throw error;
+        }
+        if (!channel.purchasable) {
+            const error = new Error('Kênh tham khảo chưa được mở bán.');
+            error.statusCode = 409;
+            throw error;
+        }
+        const price = Number(channel.price_vnd);
+        if (!Number.isSafeInteger(price) || price <= 0) {
+            const error = new Error('Giá kênh chưa sẵn sàng.');
+            error.statusCode = 503;
+            throw error;
+        }
         const { rows: existingOrders } = await client.query(
             `SELECT id FROM public.tiktok_channel_orders
              WHERE channel_id = $1 AND status IN ('pending', 'processing', 'completed')
@@ -3050,6 +3671,14 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         transactionOpen = false;
 
         const order = serializeTikTokChannelOrder(inserted[0]);
+        notifyAdminNewTikTokOrder({
+            id: order.id,
+            orderCode: order.order_code,
+            username: user.username,
+            channelTitle: order.channel_title,
+            amount: price,
+            createdAt: order.created_at
+        }).catch(error => console.error('[TG] TikTok order notification failed:', error.message));
         return res.status(201).json({
             success: true,
             message: 'Đã thanh toán và tạo đơn mua kênh.',
@@ -3068,6 +3697,242 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         return res.status(500).json({ success: false, error: 'Không thể tạo đơn mua kênh. Vui lòng thử lại.' });
     } finally {
         if (client) client.release();
+    }
+});
+
+function serializeTikTokChannelResource(channel) {
+    return {
+        id: Number(channel.id),
+        title: String(channel.title || ''),
+        username: String(channel.username || ''),
+        tags: Array.isArray(channel.tags) ? channel.tags : [],
+        market: String(channel.market || 'VN'),
+        followers: Number(channel.followers) || 0,
+        likes: Number(channel.likes) || 0,
+        price_vnd: Number(channel.price_vnd) || 0,
+        shop_status: String(channel.shop_status || 'none'),
+        live_status: String(channel.live_status || 'normal'),
+        views: Array.isArray(channel.views) ? channel.views : [],
+        videos: Number(channel.videos) || 0,
+        preview_key: String(channel.preview_key || 'content'),
+        description: String(channel.description || ''),
+        purchasable: channel.purchasable === true,
+        status: String(channel.status || 'active'),
+        updated_at: channel.updated_at
+    };
+}
+
+app.get('/api/admin/resources/tiktok', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, title, username, tags, market, followers, likes, price_vnd,
+                    shop_status, live_status, views, videos, preview_key,
+                    description, purchasable, status, updated_at
+             FROM public.tiktok_channel_catalog
+             ORDER BY id`
+        );
+        res.set('Cache-Control', 'no-store');
+        return res.json({ success: true, data: rows.map(serializeTikTokChannelResource) });
+    } catch (error) {
+        console.error('Không thể tải kho kênh TikTok admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải tài nguyên TikTok.' });
+    }
+});
+
+app.post('/api/admin/resources/tiktok', requireAdminToken, async (req, res) => {
+    const body = req.body || {};
+    if (!verifyPin(String(body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN quản trị không chính xác.' });
+    }
+
+    const id = body.id == null || body.id === '' ? null : Number(body.id);
+    const title = String(body.title || '').trim();
+    const username = String(body.username || '').trim();
+    const market = String(body.market || '').trim().toUpperCase();
+    const tags = Array.isArray(body.tags)
+        ? body.tags
+        : String(body.tags || '').split(',');
+    const rawViews = Array.isArray(body.views)
+        ? body.views
+        : String(body.views || '').trim()
+            ? String(body.views).split(',')
+            : [];
+    const followers = Number(body.followers);
+    const likes = Number(body.likes);
+    const price = Number(body.price_vnd);
+    const videos = Number(body.videos);
+    const shopStatus = String(body.shop_status || '');
+    const liveStatus = String(body.live_status || '');
+    const previewKey = String(body.preview_key || '').trim();
+    const description = String(body.description || '').trim();
+    const status = String(body.status || '');
+    const purchasable = body.purchasable === true || body.purchasable === 'true';
+    const cleanTags = tags.map(tag => String(tag).trim()).filter(Boolean);
+    const cleanViews = rawViews.map(value => Number(String(value).trim()));
+
+    if ((id !== null && (!Number.isSafeInteger(id) || id <= 0)) ||
+        !title || title.length > 180 ||
+        !username || username.length > 100 ||
+        !market || market.length > 12 ||
+        !cleanTags.length || cleanTags.length > 12 || cleanTags.some(tag => tag.length > 40) ||
+        !Number.isSafeInteger(followers) || followers < 0 ||
+        !Number.isSafeInteger(likes) || likes < 0 ||
+        !Number.isSafeInteger(price) || price < 0 ||
+        !Number.isSafeInteger(videos) || videos < 0 ||
+        cleanViews.length > 12 || cleanViews.some(value => !Number.isSafeInteger(value) || value < 0) ||
+        !['open', 'none', 'error'].includes(shopStatus) ||
+        !['normal', 'unavailable'].includes(liveStatus) ||
+        !/^[a-z0-9-]{1,40}$/i.test(previewKey) ||
+        description.length > 2000 ||
+        !['active', 'inactive'].includes(status) ||
+        (purchasable && price <= 0)) {
+        return res.status(400).json({ success: false, error: 'Thông tin kênh TikTok không hợp lệ.' });
+    }
+
+    const values = [
+        title,
+        username,
+        JSON.stringify(cleanTags),
+        market,
+        followers,
+        likes,
+        price,
+        shopStatus,
+        liveStatus,
+        JSON.stringify(cleanViews),
+        videos,
+        previewKey,
+        description,
+        purchasable,
+        status
+    ];
+    try {
+        let rows;
+        if (id === null) {
+            ({ rows } = await pool.query(
+                `INSERT INTO public.tiktok_channel_catalog (
+                    title, username, tags, market, followers, likes, price_vnd,
+                    shop_status, live_status, views, videos, preview_key,
+                    description, purchasable, status
+                 ) VALUES ($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15)
+                 RETURNING id, title, username, tags, market, followers, likes,
+                           price_vnd, shop_status, live_status, views, videos,
+                           preview_key, description, purchasable, status, updated_at`,
+                values
+            ));
+        } else {
+            ({ rows } = await pool.query(
+                `UPDATE public.tiktok_channel_catalog SET
+                    title = $1, username = $2, tags = $3::jsonb, market = $4,
+                    followers = $5, likes = $6, price_vnd = $7, shop_status = $8,
+                    live_status = $9, views = $10::jsonb, videos = $11,
+                    preview_key = $12, description = $13, purchasable = $14,
+                    status = $15, updated_at = NOW()
+                 WHERE id = $16
+                 RETURNING id, title, username, tags, market, followers, likes,
+                           price_vnd, shop_status, live_status, views, videos,
+                           preview_key, description, purchasable, status, updated_at`,
+                [...values, id]
+            ));
+            if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy tài nguyên TikTok.' });
+        }
+
+        const resource = serializeTikTokChannelResource(rows[0]);
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            id === null ? 'resource_created' : 'resource_updated',
+            'tiktok_channel',
+            resource.id,
+            { title: resource.title, status: resource.status, purchasable: resource.purchasable }
+        );
+        return res.json({
+            success: true,
+            message: id === null ? 'Đã thêm kênh TikTok vào kho tài nguyên.' : 'Đã cập nhật tài nguyên TikTok.',
+            data: resource,
+            auditWarning
+        });
+    } catch (error) {
+        console.error('Không thể lưu tài nguyên TikTok:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể lưu tài nguyên TikTok.' });
+    }
+});
+
+app.get('/api/admin/resources/ai-agent', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, name, icon_image AS "iconImage", description,
+                    sort_order AS "sortOrder", active, updated_at AS "updatedAt"
+             FROM public.ai_agent_categories
+             ORDER BY sort_order, name`
+        );
+        res.set('Cache-Control', 'no-store');
+        return res.json({ success: true, data: rows });
+    } catch (error) {
+        console.error('Không thể tải kho AI Agent admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải tài nguyên AI Agent.' });
+    }
+});
+
+app.post('/api/admin/resources/ai-agent', requireAdminToken, async (req, res) => {
+    const body = req.body || {};
+    if (!verifyPin(String(body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN quản trị không chính xác.' });
+    }
+
+    const id = String(body.id || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const iconImage = String(body.iconImage || '').trim();
+    const description = String(body.description || '').trim();
+    const sortOrder = Number(body.sortOrder);
+    const active = body.active === true || body.active === 'true';
+    const isSafeImagePath = iconImage === '' ||
+        (iconImage.startsWith('/') && !iconImage.startsWith('//') && !iconImage.includes('..') && !iconImage.includes('\\')) ||
+        /^https:\/\/[^/]+(?:\/.*)?$/i.test(iconImage);
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) || id.length > 64 ||
+        !name || name.length > 120 || !isSafeImagePath ||
+        description.length > 2000 || !Number.isSafeInteger(sortOrder) || sortOrder < 0) {
+        return res.status(400).json({ success: false, error: 'Thông tin danh mục AI Agent không hợp lệ.' });
+    }
+
+    try {
+        const { rows: existing } = await pool.query(
+            'SELECT id FROM public.ai_agent_categories WHERE id = $1',
+            [id]
+        );
+        const { rows } = await pool.query(
+            `INSERT INTO public.ai_agent_categories
+                (id, name, icon_image, description, sort_order, active, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,NOW())
+             ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                icon_image = EXCLUDED.icon_image,
+                description = EXCLUDED.description,
+                sort_order = EXCLUDED.sort_order,
+                active = EXCLUDED.active,
+                updated_at = NOW()
+             RETURNING id, name, icon_image AS "iconImage", description,
+                       sort_order AS "sortOrder", active, updated_at AS "updatedAt"`,
+            [id, name, iconImage, description, sortOrder, active]
+        );
+        const resource = rows[0];
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            existing.length ? 'resource_updated' : 'resource_created',
+            'ai_agent_category',
+            id,
+            { name: resource.name, active: resource.active }
+        );
+        return res.json({
+            success: true,
+            message: existing.length ? 'Đã cập nhật danh mục AI Agent.' : 'Đã thêm danh mục AI Agent.',
+            data: resource,
+            auditWarning
+        });
+    } catch (error) {
+        console.error('Không thể lưu tài nguyên AI Agent:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể lưu tài nguyên AI Agent.' });
     }
 });
 
@@ -3520,6 +4385,350 @@ app.post('/api/admin/orders', requireAdminToken, async (req, res) => {
     }
 });
 
+app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
+    try {
+        const archived = req.query.archived === 'true';
+        const status = String(req.query.status || 'all').trim().toLowerCase();
+        const allowedStatuses = new Set(['all', 'pending', 'underpaid', 'paid', 'completed', 'cancelled', 'rejected', 'expired']);
+        if (!allowedStatuses.has(status)) {
+            return res.status(400).json({ success: false, error: 'Trạng thái đơn hàng không hợp lệ.' });
+        }
+        const search = String(req.query.search || '').trim().slice(0, 100);
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const requestedOffset = Number.parseInt(req.query.offset, 10);
+        const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50;
+        const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+        const values = [archived];
+        const filters = ['(archive.order_code IS NOT NULL) = $1'];
+        if (status !== 'all') {
+            values.push(status);
+            filters.push(`order_row.status = $${values.length}`);
+        }
+        if (search) {
+            values.push(`%${search}%`);
+            filters.push(`(
+                order_row.order_code ILIKE $${values.length}
+                OR COALESCE(order_row.customer_name, '') ILIKE $${values.length}
+                OR COALESCE(order_row.customer_username, '') ILIKE $${values.length}
+                OR COALESCE(order_row.plan_name, '') ILIKE $${values.length}
+            )`);
+        }
+        const whereClause = filters.join(' AND ');
+        const countResult = await pool.query(
+            `SELECT COUNT(*)
+             FROM orders AS order_row
+             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
+             WHERE ${whereClause}`,
+            values
+        );
+        const listValues = [...values, limit, offset];
+        const { rows } = await pool.query(
+            `SELECT order_row.order_code, order_row.customer_name, order_row.customer_username,
+                    order_row.customer_phone, order_row.plan_name, order_row.amount,
+                    order_row.paid_amount, order_row.status, order_row.created_at,
+                    order_row.paid_at, order_row.confirmed_by, order_row.note,
+                    archive.archived_by, archive.archived_at, archive.reason AS archive_reason
+             FROM orders AS order_row
+             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
+             WHERE ${whereClause}
+             ORDER BY order_row.created_at DESC
+             LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
+            listValues
+        );
+        return res.json({
+            success: true,
+            orders: rows.map(order => ({
+                orderCode: order.order_code,
+                customerName: order.customer_name || '',
+                customerUsername: order.customer_username || '',
+                customerPhone: order.customer_phone || '',
+                planName: order.plan_name || '',
+                amount: Number(order.amount) || 0,
+                paidAmount: Number(order.paid_amount) || 0,
+                status: order.status,
+                createdAt: order.created_at,
+                paidAt: order.paid_at,
+                confirmedBy: order.confirmed_by || '',
+                note: order.note || '',
+                archived: !!order.archived_at,
+                archivedBy: order.archived_by || '',
+                archivedAt: order.archived_at,
+                archiveReason: order.archive_reason || ''
+            })),
+            total: Number(countResult.rows[0].count) || 0,
+            limit,
+            offset,
+            archived
+        });
+    } catch (error) {
+        console.error('Lỗi lấy đơn hàng admin dashboard:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách đơn hàng.' });
+    }
+});
+
+app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 30) : 15;
+    try {
+        const [orderResult, noticeResult] = await Promise.all([
+            pool.query(
+            `SELECT source, order_code, title, customer, amount, status, created_at
+             FROM (
+                 SELECT 'order'::text AS source, order_code, COALESCE(plan_name, 'Đơn hàng') AS title,
+                        COALESCE(customer_name, customer_username, 'Khách hàng') AS customer,
+                        amount::numeric AS amount, status, created_at
+                 FROM public.orders
+                 UNION ALL
+                 SELECT 'tiktok'::text AS source, order_code, channel_title AS title,
+                        customer_username AS customer, price_vnd::numeric AS amount,
+                        status, created_at
+                 FROM public.tiktok_channel_orders
+                 UNION ALL
+                 SELECT 'press'::text AS source, order_code, publication_name AS title,
+                        customer_username AS customer, price_vnd::numeric AS amount,
+                        status, created_at
+                 FROM public.press_orders
+             ) AS new_orders
+             ORDER BY created_at DESC
+             LIMIT $1`,
+                [limit]
+            ),
+            pool.query(
+                `SELECT id, title, sent_by, status, created_at
+                 FROM public.notifications
+                 ORDER BY created_at DESC
+                 LIMIT $1`,
+                [limit]
+            )
+        ]);
+        const rows = [
+            ...orderResult.rows,
+            ...noticeResult.rows.map(row => ({
+                source: 'notice',
+                order_code: `#${row.id}`,
+                title: row.title,
+                customer: row.sent_by || 'Quản trị viên',
+                amount: 0,
+                status: row.status,
+                created_at: row.created_at
+            }))
+        ].sort((left, right) => new Date(right.created_at) - new Date(left.created_at)).slice(0, limit);
+        return res.json({
+            success: true,
+            data: rows.map(row => ({
+                id: `${row.source}:${row.order_code}`,
+                type: row.source,
+                source: row.source === 'tiktok' ? 'Kênh TikTok' :
+                    row.source === 'press' ? 'Dịch vụ lên báo' :
+                        row.source === 'notice' ? 'Thông báo quản trị' : 'Đơn hàng',
+                orderCode: String(row.order_code || ''),
+                title: String(row.title || 'Đơn hàng'),
+                customer: String(row.customer || 'Khách hàng'),
+                amount: Number(row.amount) || 0,
+                status: String(row.status || ''),
+                createdAt: row.created_at
+            }))
+        });
+    } catch (error) {
+        console.error('Không thể tải thông báo admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải thông báo đơn hàng.' });
+    }
+});
+
+app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
+    const {
+        pin,
+        customerUsername: rawUsername,
+        customerName: rawCustomerName,
+        customerPhone: rawPhone,
+        planName: rawPlanName,
+        amount: rawAmount,
+        note: rawNote
+    } = req.body;
+    if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    const customerUsername = typeof rawUsername === 'string' ? rawUsername.trim().slice(0, 100) : '';
+    const customerName = typeof rawCustomerName === 'string' ? rawCustomerName.trim().slice(0, 150) : '';
+    const customerPhone = typeof rawPhone === 'string' ? rawPhone.trim().slice(0, 40) : '';
+    const planName = typeof rawPlanName === 'string' ? rawPlanName.trim().slice(0, 150) : '';
+    const note = typeof rawNote === 'string' ? rawNote.trim().slice(0, 1000) : '';
+    const amount = Number(rawAmount);
+    if (!planName || (!customerUsername && !customerName)) {
+        return res.status(400).json({ success: false, error: 'Cần nhập tên gói và username hoặc tên khách hàng.' });
+    }
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+        return res.status(400).json({ success: false, error: 'Số tiền phải là số nguyên dương hợp lệ.' });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        let account = null;
+        if (customerUsername) {
+            const userResult = await client.query(
+                'SELECT username, full_name FROM users WHERE LOWER(username) = LOWER($1) FOR SHARE',
+                [customerUsername]
+            );
+            if (userResult.rows.length === 0) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ success: false, error: 'Không tìm thấy thành viên theo username.' });
+            }
+            account = userResult.rows[0];
+        }
+        const orderCode = generateOrderCode();
+        const createdAt = new Date().toISOString();
+        const safeCustomerName = customerName || account.full_name || account.username;
+        const orderNote = [
+            `Đơn thủ công tạo bởi admin ${req.admin.username}. Chờ xác nhận; chưa trừ tiền.`,
+            note
+        ].filter(Boolean).join(' | ');
+        const { rows } = await client.query(
+            `INSERT INTO orders (
+                order_code, key, plan, plan_name, customer_name, amount, status,
+                created_at, paid_at, paid_amount, confirmed_by, note,
+                customer_username, customer_phone, remote_tool, remote_id, remote_pass
+             ) VALUES ($1, NULL, 'manual_admin', $2, $3, $4, 'pending',
+                       $5, NULL, 0, NULL, $6, $7, $8, NULL, NULL, NULL)
+             RETURNING order_code, customer_name, customer_username, customer_phone,
+                       plan_name, amount, status, created_at, note`,
+            [orderCode, planName, safeCustomerName, amount, createdAt, orderNote, account ? account.username : null, customerPhone || null]
+        );
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'order_created_pending',
+            'order',
+            orderCode,
+            { amount, customerUsername: account ? account.username : null, planName }
+        );
+        await client.query('COMMIT');
+        const order = rows[0];
+        return res.status(201).json({
+            success: true,
+            message: 'Đã tạo đơn ở trạng thái chờ xác nhận; chưa trừ tiền.',
+            order: {
+                orderCode: order.order_code,
+                customerName: order.customer_name,
+                customerUsername: order.customer_username || '',
+                customerPhone: order.customer_phone || '',
+                planName: order.plan_name,
+                amount: Number(order.amount),
+                status: order.status,
+                createdAt: order.created_at,
+                note: order.note
+            }
+        });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback tạo đơn admin:', rollbackError.message);
+        }
+        console.error('Lỗi tạo đơn thủ công admin:', error.message);
+        if (error.code === '23505') {
+            return res.status(409).json({ success: false, error: 'Mã đơn bị trùng, vui lòng thử tạo lại.' });
+        }
+        return res.status(500).json({ success: false, error: 'Không thể tạo đơn hàng.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, async (req, res) => {
+    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+    if (!verifyPin(req.body.pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    if (!orderCode) return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows: orderRows } = await client.query(
+            'SELECT order_code, status FROM orders WHERE order_code = $1 FOR UPDATE',
+            [orderCode]
+        );
+        if (orderRows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        }
+        if (!['completed', 'cancelled', 'rejected', 'expired'].includes(orderRows[0].status)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                error: 'Chỉ có thể lưu trữ đơn đã hoàn tất, đã hủy, đã từ chối hoặc hết hạn.'
+            });
+        }
+        const { rows } = await client.query(
+            `INSERT INTO public.admin_order_archives (order_code, archived_by, reason)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (order_code) DO NOTHING
+             RETURNING order_code, archived_by, archived_at, reason`,
+            [orderCode, req.admin.username, reason]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn này đã được lưu trữ.' });
+        }
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'order_archived',
+            'order',
+            orderCode,
+            { reason, status: orderRows[0].status }
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Đã lưu trữ đơn ${orderCode}; dữ liệu gốc vẫn được giữ.` });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback lưu trữ đơn:', rollbackError.message);
+        }
+        console.error('Lỗi lưu trữ đơn admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể lưu trữ đơn hàng.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, async (req, res) => {
+    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    if (!verifyPin(req.body.pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    if (!orderCode) return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `DELETE FROM public.admin_order_archives
+             WHERE order_code = $1
+             RETURNING order_code`,
+            [orderCode]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn đã lưu trữ.' });
+        }
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'order_restored',
+            'order',
+            orderCode,
+            {}
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Đã khôi phục đơn ${orderCode}.` });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback khôi phục đơn:', rollbackError.message);
+        }
+        console.error('Lỗi khôi phục đơn admin:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể khôi phục đơn hàng.' });
+    } finally {
+        client.release();
+    }
+});
+
 app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     let client;
     try {
@@ -3595,6 +4804,15 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
                 grossAmount: requiredAmount
             });
         }
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'order_payment_confirmed',
+            'order',
+            orderCode,
+            { amount: requiredAmount, paidAmount: finalPaidAmount, previousStatus: order.status }
+        );
 
         await client.query('COMMIT');
 
@@ -3670,9 +4888,17 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             `UPDATE orders SET status='completed', note=$1 WHERE order_code=$2`,
             [note, orderCode]
         );
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'order_completed',
+            'order',
+            orderCode,
+            {}
+        );
 
         console.log(`✅ [ADMIN] ${req.admin.username} hoàn tất đơn ${orderCode}`);
-        res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.` });
+        res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.`, auditWarning });
     } catch (err) {
         console.error('Admin complete order error:', err);
         res.status(500).json({ success: false, error: 'Lỗi server' });
@@ -3737,6 +4963,15 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 }
             }
 
+            await recordAdminActivity(
+                client,
+                req.admin.username,
+                req.ip,
+                'order_rejected',
+                'order',
+                orderCode,
+                { refundedAmount: paidAmount }
+            );
             await client.query('COMMIT');
             return res.json({
                 success: true,
@@ -3825,6 +5060,15 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
             }
 
+            await recordAdminActivity(
+                client,
+                req.admin.username,
+                req.ip,
+                'order_refunded',
+                'order',
+                orderCode,
+                { refundedAmount: paidAmount }
+            );
             await client.query('COMMIT');
             return res.json({
                 success: true,
@@ -3873,9 +5117,18 @@ app.post('/api/admin/toggle-user-status', requireAdminToken, async (req, res) =>
             console.log(`🔓 [ADMIN] ${req.admin.username} MỞ KHÓA tài khoản ${username}`);
         }
 
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'user_status_changed',
+            'user',
+            username,
+            { status }
+        );
         res.json({
             success: true,
-            message: `Đã ${status === 'banned' ? 'KHÓA' : 'MỞ KHÓA'} tài khoản ${username}`
+            message: `Đã ${status === 'banned' ? 'KHÓA' : 'MỞ KHÓA'} tài khoản ${username}`,
+            auditWarning
         });
     } catch (err) {
         console.error('Toggle user status error:', err);
@@ -4053,6 +5306,190 @@ async function handleSePayWebhook(req, res) {
 }
 
 /* SECTION 26: KYC */
+app.get('/api/admin/dashboard/activity-logs', requireAdminToken, async (req, res) => {
+    try {
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const requestedOffset = Number.parseInt(req.query.offset, 10);
+        const limit = Number.isFinite(requestedLimit)
+            ? Math.min(Math.max(requestedLimit, 1), 100)
+            : 50;
+        const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+        const [logsResult, countResult] = await Promise.all([
+            pool.query(
+                `SELECT id, admin_username, ip_address, action, entity_type, entity_id, details, created_at
+                 FROM public.admin_activity_logs
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $1 OFFSET $2`,
+                [limit, offset]
+            ),
+            pool.query('SELECT COUNT(*) FROM public.admin_activity_logs')
+        ]);
+        return res.json({
+            success: true,
+            logs: logsResult.rows.map(row => ({
+                id: row.id,
+                adminUsername: row.admin_username,
+                ipAddress: row.ip_address,
+                action: row.action,
+                entityType: row.entity_type,
+                entityId: row.entity_id,
+                details: row.details,
+                createdAt: row.created_at
+            })),
+            total: Number(countResult.rows[0].count) || 0,
+            limit,
+            offset
+        });
+    } catch (error) {
+        console.error('Lỗi tải nhật ký admin dashboard:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải nhật ký hoạt động.' });
+    }
+});
+
+app.get('/api/admin/security/ips', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(`
+            SELECT ip_address, reason, blocked_by, blocked_at
+            FROM public.admin_ip_blocks
+            WHERE active = TRUE
+            ORDER BY blocked_at DESC, ip_address ASC
+        `);
+        return res.json({
+            success: true,
+            firewallActive: true,
+            blockedCount: rows.length,
+            blockedIps: rows.map(row => ({
+                ipAddress: row.ip_address,
+                reason: row.reason,
+                blockedBy: row.blocked_by,
+                blockedAt: row.blocked_at
+            }))
+        });
+    } catch (error) {
+        console.error('Lỗi tải danh sách IP chặn:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải trạng thái bảo mật IP.' });
+    }
+});
+
+app.post('/api/admin/security/ips', requireAdminToken, async (req, res) => {
+    const ipAddress = normalizeAdminIp(req.body.ipAddress);
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+    const pin = req.body.pin;
+    if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    if (!ipAddress) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
+    if (ipAddress === normalizeAdminIp(req.ip)) {
+        return res.status(400).json({ success: false, error: 'Không thể chặn IP đang dùng cho phiên quản trị này.' });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `INSERT INTO public.admin_ip_blocks (ip_address, reason, blocked_by, active)
+             VALUES ($1, $2, $3, TRUE)
+             ON CONFLICT (ip_address) DO UPDATE
+                SET reason = EXCLUDED.reason, blocked_by = EXCLUDED.blocked_by,
+                    blocked_at = NOW(), active = TRUE
+             RETURNING ip_address, reason, blocked_by, blocked_at`,
+            [ipAddress, reason, req.admin.username]
+        );
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'ip_blocked',
+            'ip',
+            ipAddress,
+            { reason }
+        );
+        await client.query('COMMIT');
+        activeAdminIpBlocks.add(ipAddress);
+        return res.status(201).json({
+            success: true,
+            message: `Đã chặn IP ${ipAddress}.`,
+            blockedIp: {
+                ipAddress: rows[0].ip_address,
+                reason: rows[0].reason,
+                blockedBy: rows[0].blocked_by,
+                blockedAt: rows[0].blocked_at
+            }
+        });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback thao tác chặn IP:', rollbackError.message);
+        }
+        console.error('Lỗi chặn IP quản trị:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể chặn IP.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/admin/security/ips/unblock', requireAdminToken, async (req, res) => {
+    const ipAddress = normalizeAdminIp(req.body.ipAddress);
+    if (!verifyPin(req.body.pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    if (!ipAddress) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.admin_ip_blocks
+             SET active = FALSE
+             WHERE ip_address = $1 AND active = TRUE
+             RETURNING ip_address`,
+            [ipAddress]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'IP này không có trong danh sách chặn.' });
+        }
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            req.ip,
+            'ip_unblocked',
+            'ip',
+            ipAddress,
+            {}
+        );
+        await client.query('COMMIT');
+        activeAdminIpBlocks.delete(ipAddress);
+        return res.json({ success: true, message: `Đã bỏ chặn IP ${ipAddress}.` });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback thao tác bỏ chặn IP:', rollbackError.message);
+        }
+        console.error('Lỗi bỏ chặn IP quản trị:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể bỏ chặn IP.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.get('/api/admin/dashboard/kyc', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(`
+            SELECT username, full_name, kyc_status, kyc_submitted_at
+            FROM users
+            WHERE kyc_status IN ('pending', 'verified', 'rejected')
+            ORDER BY kyc_submitted_at DESC NULLS LAST, username ASC
+        `);
+        return res.json({
+            success: true,
+            kycs: rows.map(row => ({
+                username: row.username,
+                fullName: row.full_name || '',
+                status: row.kyc_status,
+                submittedAt: row.kyc_submitted_at
+            }))
+        });
+    } catch (err) {
+        console.error('Lỗi lấy danh sách KYC cho admin dashboard:', err.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách xác minh.' });
+    }
+});
+
 app.post('/api/admin/kyc-list', requireAdminToken, async (req, res) => {
     try {
         const { rows } = await pool.query(`
@@ -4086,13 +5523,21 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
             );
             if (rowCount === 0) return res.status(404).json({ success: false, error: `Không tìm thấy user "${username}"` });
 
+            const auditWarning = await recordAdminActivityAfterChange(
+                req.admin.username,
+                req.ip,
+                'kyc_approved',
+                'user',
+                username,
+                {}
+            );
             const user = await getUserByUsername(username);
             if (user && user.email) {
                 queueEmail(user.email, 'Xác thực danh tính thành công - TyonCao Global Optimizer',
                     emailTemplates.kycSuccess(user.full_name || username))
                     .catch(err => console.error('Lỗi gửi mail KYC:', err));
             }
-            return res.json({ success: true, message: `Đã duyệt KYC cho ${username}` });
+            return res.json({ success: true, message: `Đã duyệt KYC cho ${username}`, auditWarning });
         } else {
             const { rowCount } = await pool.query(`
                 UPDATE users
@@ -4103,7 +5548,15 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
                 WHERE username = $1
             `, [username]);
             if (rowCount === 0) return res.status(404).json({ success: false, error: `Không tìm thấy user "${username}"` });
-            return res.json({ success: true, message: `Đã từ chối và xóa dữ liệu KYC của ${username}` });
+            const auditWarning = await recordAdminActivityAfterChange(
+                req.admin.username,
+                req.ip,
+                'kyc_rejected',
+                'user',
+                username,
+                {}
+            );
+            return res.json({ success: true, message: `Đã từ chối và xóa dữ liệu KYC của ${username}`, auditWarning });
         }
     } catch (err) {
         console.error('Approve KYC error:', err);
@@ -6233,6 +7686,767 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
     }
 });
 
+async function requirePartnerApiKey(req, res, next) {
+    res.set('Cache-Control', 'no-store');
+    const key = String(req.get('X-API-Key') || '').trim();
+    if (!key || key.length > 200) {
+        return res.status(401).json({ success: false, error: 'Thiếu hoặc sai X-API-Key.' });
+    }
+
+    try {
+        const keyHash = crypto.createHash('sha256').update(key).digest('hex');
+        const { rows } = await pool.query(
+            `SELECT api_key.username, account.status
+             FROM public.user_api_keys AS api_key
+             JOIN public.users AS account
+               ON LOWER(account.username) = LOWER(api_key.username)
+             WHERE api_key.key_hash = $1
+             LIMIT 1`,
+            [keyHash]
+        );
+        if (!rows.length) return res.status(401).json({ success: false, error: 'API key không hợp lệ.' });
+        if (String(rows[0].status || 'active').toLowerCase() === 'banned') {
+            return res.status(403).json({ success: false, error: 'Tài khoản đang bị khóa.' });
+        }
+        req.partnerUsername = rows[0].username;
+        return next();
+    } catch (error) {
+        if (error.code === '42P01') {
+            return res.status(503).json({ success: false, error: 'API key chưa được khởi tạo. Vui lòng chạy migration Supabase mới nhất.' });
+        }
+        console.error('Partner API authentication error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể xác thực API key.' });
+    }
+}
+
+function parseAutoMxhId(value) {
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 ? id : 0;
+}
+
+function serializeAutoMxhProducts(rows) {
+    const products = new Map();
+    rows.forEach(row => {
+        const productId = Number(row.product_id);
+        if (!products.has(productId)) {
+            products.set(productId, {
+                product_id: productId,
+                slug: String(row.slug || ''),
+                name: String(row.name || ''),
+                category: {
+                    slug: String(row.category_slug || ''),
+                    name: String(row.category_name || '')
+                },
+                description: String(row.description || ''),
+                is_active: row.is_active === true,
+                sort_order: Number(row.sort_order) || 0,
+                variants: []
+            });
+        }
+        if (row.variant_id != null) {
+            products.get(productId).variants.push({
+                variant_id: Number(row.variant_id),
+                name: String(row.variant_name || ''),
+                price_vnd: Number(row.price_vnd) || 0,
+                is_active: row.variant_is_active === true,
+                sort_order: Number(row.variant_sort_order) || 0
+            });
+        }
+    });
+    return Array.from(products.values());
+}
+
+async function queryAutoMxhCatalog({ includeInactive = false, search = '', categorySlug = '' } = {}) {
+    const filters = [];
+    const values = [];
+    if (!includeInactive) filters.push('product.is_active = TRUE AND variant.is_active = TRUE');
+    if (search) {
+        values.push(`%${search}%`);
+        filters.push(`(product.name ILIKE $${values.length} OR product.description ILIKE $${values.length} OR variant.name ILIKE $${values.length} OR product.category_name ILIKE $${values.length})`);
+    }
+    if (categorySlug) {
+        values.push(categorySlug);
+        filters.push(`product.category_slug = $${values.length}`);
+    }
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const { rows } = await pool.query(
+        `SELECT product.id AS product_id, product.slug, product.name,
+                product.category_slug, product.category_name, product.description,
+                product.is_active, product.sort_order,
+                variant.id AS variant_id, variant.name AS variant_name,
+                variant.price_vnd, variant.is_active AS variant_is_active,
+                variant.sort_order AS variant_sort_order
+         FROM public.automxh_api_products AS product
+         LEFT JOIN public.automxh_api_variants AS variant
+           ON variant.product_id = product.id
+           ${includeInactive ? '' : 'AND variant.is_active = TRUE'}
+         ${where}
+         ${includeInactive ? '' : 'AND product.is_active = TRUE'}
+         ORDER BY product.sort_order, product.id, variant.sort_order, variant.id`,
+        values
+    );
+    return serializeAutoMxhProducts(rows);
+}
+
+function autoMxhError(res, error, defaultMessage) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, error: error.message });
+    if (error.code === '42P01') {
+        return res.status(503).json({ success: false, error: 'API AutoMXH chưa được khởi tạo. Vui lòng chạy migration Supabase mới nhất.' });
+    }
+    console.error(defaultMessage, error.message);
+    return res.status(500).json({ success: false, error: defaultMessage });
+}
+
+app.get('/api/external/automxh/services', requirePartnerApiKey, async (req, res) => {
+    try {
+        const products = await queryAutoMxhCatalog();
+        const services = products.flatMap(product => product.variants.map(variant => ({
+            service_id: variant.variant_id,
+            product_id: product.product_id,
+            variant_id: variant.variant_id,
+            name: product.name,
+            variant: variant.name,
+            category: product.category.name,
+            price_vnd: variant.price_vnd
+        })));
+        return res.json({ success: true, data: services });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải dịch vụ AutoMXH.');
+    }
+});
+
+app.get('/api/external/automxh/catalog', requirePartnerApiKey, async (req, res) => {
+    const search = String(req.query.search || '').trim().slice(0, 100);
+    try {
+        const products = await queryAutoMxhCatalog({ search });
+        const categories = new Map();
+        products.forEach(product => {
+            const category = categories.get(product.category.slug) || {
+                slug: product.category.slug,
+                name: product.category.name,
+                products: []
+            };
+            category.products.push(product);
+            categories.set(product.category.slug, category);
+        });
+        return res.json({
+            success: true,
+            data: {
+                categories: Array.from(categories.values()),
+                products
+            }
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải catalog AutoMXH.');
+    }
+});
+
+app.get('/api/external/automxh/category/:slug', requirePartnerApiKey, async (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+        return res.status(400).json({ success: false, error: 'Mã danh mục không hợp lệ.' });
+    }
+    try {
+        const products = await queryAutoMxhCatalog({ categorySlug: slug });
+        return res.json({ success: true, data: products });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải danh mục AutoMXH.');
+    }
+});
+
+app.post('/api/external/automxh/quote', requirePartnerApiKey, async (req, res) => {
+    const productId = parseAutoMxhId(req.body && req.body.product_id);
+    const variantId = parseAutoMxhId(req.body && req.body.variant_id);
+    if (!productId || !variantId) {
+        return res.status(400).json({ success: false, error: 'product_id và variant_id phải là số nguyên dương.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT product.id AS product_id, product.name AS product_name,
+                    variant.id AS variant_id, variant.name AS variant_name,
+                    variant.price_vnd, account.balance
+             FROM public.automxh_api_products AS product
+             JOIN public.automxh_api_variants AS variant ON variant.product_id = product.id
+             JOIN public.users AS account ON LOWER(account.username) = LOWER($3)
+             WHERE product.id = $1 AND variant.id = $2
+               AND product.is_active = TRUE AND variant.is_active = TRUE`,
+            [productId, variantId, req.partnerUsername]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy gói đang hoạt động.' });
+        const row = rows[0];
+        return res.json({
+            success: true,
+            data: {
+                product_id: Number(row.product_id),
+                product_name: row.product_name,
+                variant_id: Number(row.variant_id),
+                variant_name: row.variant_name,
+                price_vnd: Number(row.price_vnd),
+                balance_vnd: Number(row.balance)
+            }
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tính giá AutoMXH.');
+    }
+});
+
+app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) => {
+    const productId = parseAutoMxhId(req.body && req.body.product_id);
+    const variantId = parseAutoMxhId(req.body && req.body.variant_id);
+    const link = typeof (req.body && req.body.link) === 'string' ? req.body.link.trim() : '';
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim();
+    if (!productId || !variantId || link.length < 1 || link.length > 2048) {
+        return res.status(400).json({ success: false, error: 'product_id, variant_id và link hợp lệ là bắt buộc.' });
+    }
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
+        return res.status(400).json({ success: false, error: 'Gửi Idempotency-Key dài 8–128 ký tự để chống tạo đơn trùng.' });
+    }
+    try {
+        const parsedLink = new URL(link);
+        if (!['http:', 'https:'].includes(parsedLink.protocol)) {
+            return res.status(400).json({ success: false, error: 'Link phải bắt đầu bằng http:// hoặc https://.' });
+        }
+    } catch (error) {
+        return res.status(400).json({ success: false, error: 'Link không hợp lệ.' });
+    }
+
+    const requestHash = crypto.createHash('sha256')
+        .update(JSON.stringify({ productId, variantId, link }))
+        .digest('hex');
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows: users } = await client.query(
+            `SELECT username, balance, purchase_history, status
+             FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+            [req.partnerUsername]
+        );
+        const user = users[0];
+        if (!user) {
+            const error = new Error('Không tìm thấy tài khoản.');
+            error.statusCode = 404;
+            throw error;
+        }
+        if (String(user.status || 'active').toLowerCase() === 'banned') {
+            const error = new Error('Tài khoản đang bị khóa.');
+            error.statusCode = 403;
+            throw error;
+        }
+
+        const { rows: existingOrders } = await client.query(
+            `SELECT id, product_id, variant_id, product_name, variant_name,
+                    amount, status, created_at
+             FROM public.automxh_api_orders
+             WHERE LOWER(username) = LOWER($1) AND idempotency_key = $2
+             FOR UPDATE`,
+            [user.username, idempotencyKey]
+        );
+        if (existingOrders.length) {
+            const { rows: hashes } = await client.query(
+                `SELECT request_hash FROM public.automxh_api_orders WHERE id = $1`,
+                [existingOrders[0].id]
+            );
+            if (hashes[0].request_hash !== requestHash) {
+                const error = new Error('Idempotency-Key đã được dùng cho nội dung đơn khác.');
+                error.statusCode = 409;
+                throw error;
+            }
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return res.json({
+                success: true,
+                idempotent: true,
+                data: {
+                    order_id: String(existingOrders[0].id),
+                    product_id: Number(existingOrders[0].product_id),
+                    variant_id: Number(existingOrders[0].variant_id),
+                    product_name: existingOrders[0].product_name,
+                    variant_name: existingOrders[0].variant_name,
+                    charge_vnd: Number(existingOrders[0].amount),
+                    status: existingOrders[0].status,
+                    created_at: existingOrders[0].created_at,
+                    balance_vnd: Number(user.balance)
+                }
+            });
+        }
+
+        const { rows: variants } = await client.query(
+            `SELECT product.id AS product_id, product.name AS product_name,
+                    variant.id AS variant_id, variant.name AS variant_name,
+                    variant.price_vnd
+             FROM public.automxh_api_products AS product
+             JOIN public.automxh_api_variants AS variant ON variant.product_id = product.id
+             WHERE product.id = $1 AND variant.id = $2
+               AND product.is_active = TRUE AND variant.is_active = TRUE
+             FOR SHARE OF product, variant`,
+            [productId, variantId]
+        );
+        const variant = variants[0];
+        if (!variant) {
+            const error = new Error('Không tìm thấy gói đang hoạt động.');
+            error.statusCode = 404;
+            throw error;
+        }
+        const amount = Number(variant.price_vnd);
+        if (!Number.isSafeInteger(amount) || amount <= 0) {
+            const error = new Error('Giá gói chưa hợp lệ.');
+            error.statusCode = 503;
+            throw error;
+        }
+        const { rows: updatedUsers } = await client.query(
+            `UPDATE public.users SET balance = balance - $1
+             WHERE LOWER(username) = LOWER($2) AND balance >= $1
+             RETURNING balance`,
+            [amount, user.username]
+        );
+        if (!updatedUsers.length) {
+            const error = new Error('Số dư ví không đủ.');
+            error.statusCode = 400;
+            throw error;
+        }
+        const { rows: inserted } = await client.query(
+            `INSERT INTO public.automxh_api_orders
+                (username, product_id, variant_id, product_name, variant_name,
+                 link, amount, idempotency_key, request_hash)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING id, status, created_at`,
+            [
+                user.username, productId, variantId, variant.product_name,
+                variant.variant_name, link, amount, idempotencyKey, requestHash
+            ]
+        );
+        const purchaseHistory = user.purchase_history == null
+            ? []
+            : safeParseJSON(user.purchase_history, null);
+        if (!Array.isArray(purchaseHistory)) throw new Error('Lịch sử mua hàng không hợp lệ.');
+        purchaseHistory.push({
+            purchaseId: crypto.randomBytes(16).toString('hex'),
+            productId: `automxh-${productId}`,
+            productName: `${variant.product_name} — ${variant.variant_name}`,
+            price: amount,
+            purchasedAt: inserted[0].created_at,
+            orderId: String(inserted[0].id)
+        });
+        await client.query(
+            'UPDATE public.users SET purchase_history = $1 WHERE LOWER(username) = LOWER($2)',
+            [JSON.stringify(purchaseHistory), user.username]
+        );
+        await recordAffiliateCommission(client, {
+            buyerUsername: user.username,
+            sourceOrderId: `automxh-api:${inserted[0].id}`,
+            category: 'automxh',
+            grossAmount: amount
+        });
+        await client.query('COMMIT');
+        transactionOpen = false;
+        notifyAdminNewAutoMxhOrder({
+            orderId: inserted[0].id,
+            username: user.username,
+            productName: variant.product_name,
+            variantName: variant.variant_name,
+            link,
+            amount,
+            createdAt: inserted[0].created_at
+        }).catch(error => console.error('[TG] AutoMXH order notification failed:', error.message));
+        return res.status(201).json({
+            success: true,
+            data: {
+                order_id: String(inserted[0].id),
+                product_id: productId,
+                variant_id: variantId,
+                product_name: variant.product_name,
+                variant_name: variant.variant_name,
+                charge_vnd: amount,
+                status: inserted[0].status,
+                created_at: inserted[0].created_at,
+                balance_vnd: Number(updatedUsers[0].balance)
+            }
+        });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); }
+            catch (rollbackError) { console.error('Rollback AutoMXH API order failed:', rollbackError.message); }
+        }
+        if (error.code === '23505') {
+            return res.status(409).json({ success: false, error: 'Đơn đã được tạo với Idempotency-Key này.' });
+        }
+        return autoMxhError(res, error, 'Không thể tạo đơn AutoMXH.');
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/external/automxh/status', requirePartnerApiKey, async (req, res) => {
+    const orderId = String(req.query.order || '').trim();
+    if (!/^\d{1,18}$/.test(orderId)) {
+        return res.status(400).json({ success: false, error: 'order phải là mã đơn hợp lệ.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, product_id, variant_id, product_name, variant_name,
+                    amount, status, admin_note, refunded_at, created_at, updated_at, completed_at
+             FROM public.automxh_api_orders
+             WHERE id = $1 AND LOWER(username) = LOWER($2)`,
+            [orderId, req.partnerUsername]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        const order = rows[0];
+        return res.json({
+            success: true,
+            data: {
+                order_id: String(order.id),
+                product_id: Number(order.product_id),
+                variant_id: Number(order.variant_id),
+                product_name: order.product_name,
+                variant_name: order.variant_name,
+                charge_vnd: Number(order.amount),
+                status: order.status,
+                note: order.admin_note,
+                refunded: Boolean(order.refunded_at),
+                created_at: order.created_at,
+                updated_at: order.updated_at,
+                completed_at: order.completed_at
+            }
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải trạng thái đơn AutoMXH.');
+    }
+});
+
+app.get('/api/external/automxh/orders', requirePartnerApiKey, async (req, res) => {
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 20;
+    const requestedOffset = Number.parseInt(req.query.offset, 10);
+    const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, product_id, variant_id, product_name, variant_name,
+                    amount, status, refunded_at, created_at, updated_at, completed_at
+             FROM public.automxh_api_orders
+             WHERE LOWER(username) = LOWER($1)
+             ORDER BY created_at DESC
+             LIMIT $2 OFFSET $3`,
+            [req.partnerUsername, limit, offset]
+        );
+        return res.json({
+            success: true,
+            data: rows.map(order => ({
+                order_id: String(order.id),
+                product_id: Number(order.product_id),
+                variant_id: Number(order.variant_id),
+                product_name: order.product_name,
+                variant_name: order.variant_name,
+                charge_vnd: Number(order.amount),
+                status: order.status,
+                refunded: Boolean(order.refunded_at),
+                created_at: order.created_at,
+                updated_at: order.updated_at,
+                completed_at: order.completed_at
+            })),
+            limit,
+            offset
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải lịch sử đơn AutoMXH.');
+    }
+});
+
+app.get('/api/external/automxh/balance', requirePartnerApiKey, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            'SELECT balance FROM public.users WHERE LOWER(username) = LOWER($1)',
+            [req.partnerUsername]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy tài khoản.' });
+        return res.json({ success: true, data: { balance_vnd: Number(rows[0].balance) } });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải số dư ví.');
+    }
+});
+
+app.get('/api/admin/automxh/catalog', requireAdminToken, async (req, res) => {
+    try {
+        const products = await queryAutoMxhCatalog({ includeInactive: true });
+        res.set('Cache-Control', 'no-store');
+        return res.json({ success: true, data: products });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải catalog AutoMXH admin.');
+    }
+});
+
+app.post('/api/admin/automxh/products', requireAdminToken, async (req, res) => {
+    const body = req.body || {};
+    if (!verifyPin(String(body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN quản trị không chính xác.' });
+    }
+    const id = body.id == null || body.id === '' ? 0 : parseAutoMxhId(body.id);
+    const slug = String(body.slug || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const categorySlug = String(body.categorySlug || '').trim().toLowerCase();
+    const categoryName = String(body.categoryName || '').trim();
+    const description = String(body.description || '').trim();
+    const sortOrder = Number(body.sortOrder);
+    const isActive = body.isActive === true || body.isActive === 'true';
+    if ((body.id != null && body.id !== '' && !id) ||
+        !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 80 ||
+        !name || name.length > 180 ||
+        !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(categorySlug) || categorySlug.length > 80 ||
+        !categoryName || categoryName.length > 120 || description.length > 4000 ||
+        !Number.isSafeInteger(sortOrder) || sortOrder < 0) {
+        return res.status(400).json({ success: false, error: 'Thông tin sản phẩm AutoMXH không hợp lệ.' });
+    }
+    try {
+        const { rows: existing } = id
+            ? await pool.query('SELECT id FROM public.automxh_api_products WHERE id = $1', [id])
+            : { rows: [] };
+        if (id && !existing.length) return res.status(404).json({ success: false, error: 'Không tìm thấy sản phẩm AutoMXH.' });
+        const { rows } = id
+            ? await pool.query(
+                `UPDATE public.automxh_api_products
+                 SET slug=$1, name=$2, category_slug=$3, category_name=$4,
+                     description=$5, is_active=$6, sort_order=$7, updated_at=NOW()
+                 WHERE id=$8
+                 RETURNING id, slug, name, category_slug, category_name,
+                           description, is_active, sort_order, updated_at`,
+                [slug, name, categorySlug, categoryName, description, isActive, sortOrder, id]
+            )
+            : await pool.query(
+                `INSERT INTO public.automxh_api_products
+                    (slug, name, category_slug, category_name, description, is_active, sort_order)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7)
+                 RETURNING id, slug, name, category_slug, category_name,
+                           description, is_active, sort_order, updated_at`,
+                [slug, name, categorySlug, categoryName, description, isActive, sortOrder]
+            );
+        const product = rows[0];
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username, req.ip, id ? 'resource_updated' : 'resource_created',
+            'automxh_api_product', String(product.id),
+            { slug: product.slug, name: product.name, isActive: product.is_active }
+        );
+        return res.json({
+            success: true,
+            message: id ? 'Đã cập nhật sản phẩm AutoMXH.' : 'Đã thêm sản phẩm AutoMXH.',
+            data: product,
+            auditWarning
+        });
+    } catch (error) {
+        if (error.code === '23505') return res.status(409).json({ success: false, error: 'Mã sản phẩm AutoMXH đã tồn tại.' });
+        return autoMxhError(res, error, 'Không thể lưu sản phẩm AutoMXH.');
+    }
+});
+
+app.post('/api/admin/automxh/variants', requireAdminToken, async (req, res) => {
+    const body = req.body || {};
+    if (!verifyPin(String(body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN quản trị không chính xác.' });
+    }
+    const id = body.id == null || body.id === '' ? 0 : parseAutoMxhId(body.id);
+    const productId = parseAutoMxhId(body.productId);
+    const name = String(body.name || '').trim();
+    const priceVnd = Number(body.priceVnd);
+    const sortOrder = Number(body.sortOrder);
+    const isActive = body.isActive === true || body.isActive === 'true';
+    if ((body.id != null && body.id !== '' && !id) || !productId ||
+        !name || name.length > 160 || !Number.isSafeInteger(priceVnd) || priceVnd <= 0 ||
+        !Number.isSafeInteger(sortOrder) || sortOrder < 0) {
+        return res.status(400).json({ success: false, error: 'Thông tin biến thể AutoMXH không hợp lệ.' });
+    }
+    try {
+        const { rows: productRows } = await pool.query(
+            'SELECT id FROM public.automxh_api_products WHERE id = $1',
+            [productId]
+        );
+        if (!productRows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy sản phẩm AutoMXH.' });
+        let rows;
+        if (id) {
+            const { rows: existing } = await pool.query(
+                'SELECT id FROM public.automxh_api_variants WHERE id = $1 AND product_id = $2',
+                [id, productId]
+            );
+            if (!existing.length) return res.status(404).json({ success: false, error: 'Không tìm thấy biến thể của sản phẩm này.' });
+            ({ rows } = await pool.query(
+                `UPDATE public.automxh_api_variants
+                 SET name=$1, price_vnd=$2, is_active=$3, sort_order=$4, updated_at=NOW()
+                 WHERE id=$5 AND product_id=$6
+                 RETURNING id, product_id, name, price_vnd, is_active, sort_order, updated_at`,
+                [name, priceVnd, isActive, sortOrder, id, productId]
+            ));
+        } else {
+            ({ rows } = await pool.query(
+                `INSERT INTO public.automxh_api_variants
+                    (product_id, name, price_vnd, is_active, sort_order)
+                 VALUES ($1,$2,$3,$4,$5)
+                 RETURNING id, product_id, name, price_vnd, is_active, sort_order, updated_at`,
+                [productId, name, priceVnd, isActive, sortOrder]
+            ));
+        }
+        const variant = rows[0];
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username, req.ip, id ? 'resource_updated' : 'resource_created',
+            'automxh_api_variant', String(variant.id),
+            { productId, name: variant.name, priceVnd, isActive: variant.is_active }
+        );
+        return res.json({
+            success: true,
+            message: id ? 'Đã cập nhật biến thể AutoMXH.' : 'Đã thêm biến thể AutoMXH.',
+            data: variant,
+            auditWarning
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể lưu biến thể AutoMXH.');
+    }
+});
+
+app.get('/api/admin/automxh/orders', requireAdminToken, async (req, res) => {
+    const requestedStatus = String(req.query.status || 'pending');
+    const statuses = ['pending', 'processing', 'completed', 'rejected'];
+    const status = statuses.includes(requestedStatus) || requestedStatus === 'all' ? requestedStatus : 'pending';
+    try {
+        const values = status === 'all' ? [] : [status];
+        const { rows } = await pool.query(
+            `SELECT id, username, product_id, variant_id, product_name, variant_name,
+                    link, amount, status, admin_note, refunded_at, reviewed_by,
+                    created_at, updated_at, completed_at
+             FROM public.automxh_api_orders
+             ${status === 'all' ? '' : 'WHERE status = $1'}
+             ORDER BY created_at ASC
+             LIMIT 200`,
+            values
+        );
+        return res.json({
+            success: true,
+            data: rows.map(order => ({
+                id: String(order.id),
+                username: order.username,
+                productId: Number(order.product_id),
+                variantId: Number(order.variant_id),
+                productName: order.product_name,
+                variantName: order.variant_name,
+                link: order.link,
+                amount: Number(order.amount),
+                status: order.status,
+                note: order.admin_note,
+                refundedAt: order.refunded_at,
+                reviewedBy: order.reviewed_by,
+                createdAt: order.created_at,
+                updatedAt: order.updated_at,
+                completedAt: order.completed_at
+            }))
+        });
+    } catch (error) {
+        return autoMxhError(res, error, 'Không thể tải hàng đợi đơn AutoMXH.');
+    }
+});
+
+app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const nextStatus = String(req.body && req.body.status || '').trim();
+    const note = typeof (req.body && req.body.note) === 'string' ? req.body.note.trim().slice(0, 2000) : '';
+    if (!/^\d{1,18}$/.test(orderId) || !['processing', 'completed', 'rejected'].includes(nextStatus)) {
+        return res.status(400).json({ success: false, error: 'Trạng thái đơn AutoMXH không hợp lệ.' });
+    }
+    if (!verifyPin(String(req.body && req.body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN quản trị không chính xác.' });
+    }
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows } = await client.query(
+            `SELECT id, username, amount, status, refunded_at
+             FROM public.automxh_api_orders WHERE id = $1 FOR UPDATE`,
+            [orderId]
+        );
+        const order = rows[0];
+        if (!order) {
+            const error = new Error('Không tìm thấy đơn AutoMXH.');
+            error.statusCode = 404;
+            throw error;
+        }
+        const currentStatus = order.status;
+        if (!['pending', 'processing'].includes(currentStatus) ||
+            (nextStatus === 'processing' && currentStatus !== 'pending')) {
+            const error = new Error('Đơn đã kết thúc hoặc không thể chuyển sang trạng thái này.');
+            error.statusCode = 409;
+            throw error;
+        }
+        if (nextStatus === 'rejected') {
+            if (order.refunded_at) {
+                const error = new Error('Đơn này đã được hoàn tiền.');
+                error.statusCode = 409;
+                throw error;
+            }
+            const { rows: users } = await client.query(
+                `SELECT username, balance, deposit_history
+                 FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+                [order.username]
+            );
+            const user = users[0];
+            if (!user) {
+                const error = new Error('Không tìm thấy tài khoản để hoàn tiền.');
+                error.statusCode = 404;
+                throw error;
+            }
+            const depositHistory = user.deposit_history == null
+                ? []
+                : safeParseJSON(user.deposit_history, null);
+            if (!Array.isArray(depositHistory)) throw new Error('Lịch sử ví không hợp lệ.');
+            depositHistory.push({
+                amount: Number(order.amount),
+                method: 'refund_automxh_api',
+                content: `Hoàn đơn AutoMXH #${order.id}`,
+                transactionId: `AUTOMXH_REFUND_${order.id}`,
+                at: new Date().toISOString(),
+                addedBy: req.admin.username
+            });
+            await client.query(
+                `UPDATE public.users
+                 SET balance = balance + $1, deposit_history = $2
+                 WHERE LOWER(username) = LOWER($3)`,
+                [Number(order.amount), JSON.stringify(depositHistory), user.username]
+            );
+            await client.query(
+                `UPDATE public.affiliate_commissions SET status = 'void'
+                 WHERE source_order_id = $1 AND category = 'automxh' AND status <> 'void'`,
+                [`automxh-api:${order.id}`]
+            );
+        }
+        const { rows: updated } = await client.query(
+            `UPDATE public.automxh_api_orders
+             SET status = $1, admin_note = $2, reviewed_by = $3,
+                 refunded_at = CASE WHEN $1 = 'rejected' THEN NOW() ELSE refunded_at END,
+                 completed_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE completed_at END,
+                 updated_at = NOW()
+             WHERE id = $4
+             RETURNING id, username, amount, status, admin_note, refunded_at,
+                       reviewed_by, created_at, updated_at, completed_at`,
+            [nextStatus, note, req.admin.username, orderId]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username, req.ip, `automxh_order_${nextStatus}`,
+            'automxh_api_order', orderId,
+            { username: order.username, amount: Number(order.amount), refunded: nextStatus === 'rejected' }
+        );
+        return res.json({ success: true, data: updated[0], auditWarning });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); }
+            catch (rollbackError) { console.error('Rollback AutoMXH admin review failed:', rollbackError.message); }
+        }
+        return autoMxhError(res, error, 'Không thể cập nhật đơn AutoMXH.');
+    } finally {
+        if (client) client.release();
+    }
+});
+
 const AFFILIATE_COMMISSION_RATES_BPS = Object.freeze({
     blue_tick: 2000,
     automxh: 1000,
@@ -8156,6 +10370,53 @@ app.post('/api/admin/users', requireAdminToken, async (req, res) => {
     } catch (err) {
         console.error('❌ Lỗi admin users:', err.message);
         res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+    }
+});
+
+app.get('/api/admin/dashboard/users', requireAdminToken, async (req, res) => {
+    try {
+        const search = String(req.query.search || '').trim().slice(0, 80);
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const requestedOffset = Number.parseInt(req.query.offset, 10);
+        const limit = Number.isFinite(requestedLimit)
+            ? Math.min(Math.max(requestedLimit, 1), 100)
+            : 50;
+        const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+        const where = search
+            ? `WHERE username ILIKE $1 OR COALESCE(full_name, '') ILIKE $1 OR COALESCE(email, '') ILIKE $1`
+            : '';
+        const values = search ? [`%${search}%`, limit, offset] : [limit, offset];
+        const limitParameter = search ? '$2' : '$1';
+        const offsetParameter = search ? '$3' : '$2';
+        const countValues = search ? [`%${search}%`] : [];
+
+        const [usersResult, countResult] = await Promise.all([
+            pool.query(
+                `SELECT username, full_name, email, balance, status, created_at
+                 FROM users ${where}
+                 ORDER BY created_at DESC
+                 LIMIT ${limitParameter} OFFSET ${offsetParameter}`,
+                values
+            ),
+            pool.query(`SELECT COUNT(*) FROM users ${where}`, countValues)
+        ]);
+        return res.json({
+            success: true,
+            users: usersResult.rows.map(user => ({
+                username: user.username,
+                fullName: user.full_name || '',
+                email: user.email || '',
+                balance: Number(user.balance) || 0,
+                status: user.status || 'active',
+                createdAt: user.created_at
+            })),
+            total: Number(countResult.rows[0].count) || 0,
+            limit,
+            offset
+        });
+    } catch (err) {
+        console.error('Lỗi lấy danh sách thành viên cho admin dashboard:', err.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách thành viên.' });
     }
 });
 
@@ -11701,13 +13962,22 @@ app.use((err, req, res, next) => {
 
 async function startServer() {
     await initDB();
+    await initAdminDashboardTables();
     await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
     await initPressTables();
     await initTikTokChannelTables();
+    await initAdminResourceTables();
     await initForumTables();
     await initFindJobTables();
     await initNotificationTables();
+
+    const adminIpBlockRefresh = setInterval(() => {
+        refreshAdminIpBlockSet().catch(error => {
+            console.error('Không thể đồng bộ danh sách chặn IP admin:', error.message);
+        });
+    }, 15000);
+    adminIpBlockRefresh.unref();
 
     const server = app.listen(PORT, async () => {
         console.log(`\n╔══════════════════════════════════════════════════════════════╗`);
