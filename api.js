@@ -2177,7 +2177,7 @@ app.use('/api/', globalLimiter);
 const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
     'https://buyoptimizertc.infinityfreeapp.com',
-    'https://tcgmmo.infinityfreeapp.com',
+    'https://tyoncaommotesting.vercel.app',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
