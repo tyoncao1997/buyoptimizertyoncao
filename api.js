@@ -2931,7 +2931,7 @@ app.delete('/api/admin/accounting/expenses/:id', requireAdminToken, async (req, 
 app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
     try {
         const period = req.body && req.body.period ? String(req.body.period) : '7d';
-        const periodDays = { '7d': 7, '30d': 30, '90d': 90, all: 99999 };
+        const periodDays = { '7d': 7, '30d': 30, '60d': 60, '90d': 90, all: 99999 };
         if (!Object.prototype.hasOwnProperty.call(periodDays, period)) {
             return res.status(400).json({ success: false, error: 'Khoảng thời gian không hợp lệ.' });
         }
@@ -3078,7 +3078,7 @@ app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
         });
 
         const buildChart = map => {
-            if (period === '7d' || period === '30d') {
+            if (period === '7d' || period === '30d' || period === '60d') {
                 const count = periodDays[period];
                 const result = [];
                 for (let index = count - 1; index >= 0; index--) {
@@ -3181,7 +3181,7 @@ app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
             financialEntries: expenseEntriesResult.rows.map(serializeAdminFinancialEntry),
             chartData: buildChart(revenueByDay),
             depositChartData: buildChart(depositsByDay),
-            chartScope: period === '7d' ? '7 ngày' : period === '30d' ? '30 ngày' : period === '90d' ? '13 tuần' : '24 tháng gần nhất',
+            chartScope: period === '7d' ? '7 ngày' : period === '30d' ? '30 ngày' : period === '60d' ? '60 ngày' : period === '90d' ? '13 tuần' : '24 tháng gần nhất',
             transactions: transactions.slice(0, 500)
         });
     } catch (err) {
@@ -9710,9 +9710,10 @@ app.post('/api/admin/affiliate/withdrawals/:id/review', requireAdminToken, async
     }
 });
 
-app.get('/api/user/:username', requireAuthOnly, async (req, res) => {
+app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
     try {
         const requestedUsername = req.params.username.trim();
+        if (requestedUsername.toLowerCase() === 'deposit-intents') return next();
         if (req.username.toLowerCase() !== requestedUsername.toLowerCase()) {
             return res.status(403).json({ success: false, error: 'Không có quyền truy cập' });
         }
@@ -10580,7 +10581,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
 app.get('/api/user/deposit-intents', requireUserSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT order_code, amount,
+            `SELECT order_code, amount, created_at,
                     CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                     expires_at, paid_at
              FROM payment_intents
@@ -10733,6 +10734,7 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
             success: true,
             message: 'Thanh toán thành công',
             newBalance,
+            purchaseId,
             productId: Number(productId),
             purchasedAt: now
         });
