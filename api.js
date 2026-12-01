@@ -93,7 +93,7 @@ function escapeTelegramHtml(value) {
 }
 
 async function notifyAdminNewPaidOrder(order) {
-  if (!BOT_TOKEN || !ADMIN_ID) return;
+  if (!BOT_TOKEN || !ADMIN_ID) return false;
 
   const text = [
     '🔔 <b>ĐƠN MỚI ĐÃ THANH TOÁN</b>',
@@ -115,14 +115,34 @@ async function notifyAdminNewPaidOrder(order) {
   ]);
 
   try {
-    await bot.telegram.sendMessage(ADMIN_ID, text, {
+    await recordOrderTelegramDelivery(order.orderCode, 'sending', 'system');
+  } catch (error) {
+    console.error(`[TG] Không thể ghi nhận trạng thái gửi đơn ${order.orderCode}:`, error.message);
+  }
+
+  let sentMessage;
+  try {
+    sentMessage = await bot.telegram.sendMessage(ADMIN_ID, text, {
       parse_mode: 'HTML',
       reply_markup: keyboard.reply_markup
     });
-    console.log(`[TG] Đã báo admin đơn ${order.orderCode}`);
-  } catch (err) {
-    console.error('[TG] Lỗi gửi:', err.message);
+  } catch (error) {
+    try {
+      await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, error.message);
+    } catch (statusError) {
+      console.error(`[TG] Không thể lưu lỗi gửi đơn ${order.orderCode}:`, statusError.message);
+    }
+    console.error('[TG] Lỗi gửi:', error.message);
+    return false;
   }
+
+  try {
+    await recordOrderTelegramDelivery(order.orderCode, 'sent', 'system', sentMessage.message_id);
+  } catch (error) {
+    console.error(`[TG] Đã gửi đơn ${order.orderCode} nhưng không thể lưu trạng thái:`, error.message);
+  }
+  console.log(`[TG] Đã báo admin đơn ${order.orderCode}`);
+  return true;
 }
 
 async function notifyAdminNewAutoMxhOrder(order) {
@@ -466,6 +486,31 @@ const pool = new Pool({
 });
 pool.on('error', (err) => console.error('❌ Pool error:', err.message));
 
+async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messageId, errorMessage) {
+    const normalizedCode = String(orderCode || '').trim().slice(0, 100);
+    if (!normalizedCode) throw new Error('Thiếu mã đơn hàng khi ghi trạng thái Telegram.');
+    await pool.query(
+        `INSERT INTO public.admin_order_telegram_status
+            (order_code, status, attempted_by, attempted_at, telegram_message_id, sent_at, last_error, updated_at)
+         VALUES ($1, $2, $3, NOW(), $4, CASE WHEN $2 = 'sent' THEN NOW() ELSE NULL END, $5, NOW())
+         ON CONFLICT (order_code) DO UPDATE SET
+            status = EXCLUDED.status,
+            attempted_by = EXCLUDED.attempted_by,
+            attempted_at = NOW(),
+            telegram_message_id = COALESCE(EXCLUDED.telegram_message_id, admin_order_telegram_status.telegram_message_id),
+            sent_at = CASE WHEN EXCLUDED.status = 'sent' THEN EXCLUDED.sent_at ELSE admin_order_telegram_status.sent_at END,
+            last_error = EXCLUDED.last_error,
+            updated_at = NOW()`,
+        [
+            normalizedCode,
+            status,
+            String(attemptedBy || 'system').slice(0, 100),
+            messageId == null ? null : Number(messageId),
+            errorMessage ? String(errorMessage).slice(0, 500) : null
+        ]
+    );
+}
+
 const emailLogPool = new Pool({
     connectionString: process.env.EMAIL_LOG_DATABASE_URL || process.env.DATABASE_URL,
     ssl: { rejectUnauthorized: false },
@@ -529,7 +574,7 @@ async function streamToBuffer(stream) {
    SECTION 6: ADMIN CREDENTIALS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const ADMIN_USERNAME = process.env.ADMIN_TK_TYONCAOMMO || process.env.ADMIN_USERNAME;
+const ADMIN_USERNAME = String(process.env.ADMIN_TK_TYONCAOMMO || process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD_TYONCAOMMO || process.env.ADMIN_PASSWORD;
 
 if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN || !JWT_SECRET) {
@@ -1086,6 +1131,18 @@ async function initAdminDashboardTables() {
             )
         `);
         await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.admin_order_telegram_status (
+                order_code VARCHAR(100) PRIMARY KEY,
+                status VARCHAR(16) NOT NULL CHECK (status IN ('sending', 'sent', 'failed')),
+                attempted_by VARCHAR(100) NOT NULL,
+                attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                telegram_message_id BIGINT,
+                sent_at TIMESTAMPTZ,
+                last_error VARCHAR(500),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
             CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
                 id BIGSERIAL PRIMARY KEY,
                 admin_username VARCHAR(100) NOT NULL,
@@ -1441,6 +1498,24 @@ async function initForumTables() {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
     `);
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.admin_financial_entries (
+            id BIGSERIAL PRIMARY KEY,
+            entry_date DATE NOT NULL,
+            kind VARCHAR(16) NOT NULL CHECK (kind IN ('input', 'other', 'tax')),
+            amount NUMERIC(16, 0) NOT NULL CHECK (amount > 0),
+            description VARCHAR(500) NOT NULL DEFAULT '',
+            created_by VARCHAR(100) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_by VARCHAR(100),
+            updated_at TIMESTAMPTZ,
+            deleted_by VARCHAR(100),
+            deleted_at TIMESTAMPTZ
+        )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS admin_financial_entries_period_idx
+        ON public.admin_financial_entries (entry_date DESC, id DESC)
+        WHERE deleted_at IS NULL`);
     await pool.query(`CREATE INDEX IF NOT EXISTS forum_threads_feed_idx
         ON public.forum_threads (status, category, is_pinned DESC, last_activity_at DESC)
         WHERE deleted_at IS NULL`);
@@ -2102,13 +2177,16 @@ app.use('/api/', globalLimiter);
 const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
     'https://buyoptimizertc.infinityfreeapp.com',
-    'https://tcmmo.infinityfreeapp.com',
+    'https://tcgmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
+    'https://tyoncaommo.vn',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'http://localhost:5500',
-    'http://127.0.0.1:5500'
+    'http://127.0.0.1:5500',
+    'http://localhost:8765',
+    'http://127.0.0.1:8765'
 ].map(origin => origin.replace(/\/+$/, ''));
 const CORS_ALLOWED_ORIGIN_SET = new Set(CORS_ALLOWED_ORIGINS);
 
@@ -2685,6 +2763,171 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
     }
 });
 
+function vietnamBusinessDate(date = new Date()) {
+    return new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(date);
+}
+
+function parseAdminFinancialEntry(body) {
+    const entryDate = String(body && body.entryDate || '').trim();
+    const kind = String(body && body.kind || '').trim();
+    const amount = Number(body && body.amount);
+    const description = String(body && body.description || '').trim();
+    const validDate = /^\d{4}-\d{2}-\d{2}$/.test(entryDate) &&
+        !Number.isNaN(new Date(`${entryDate}T00:00:00.000Z`).getTime()) &&
+        new Date(`${entryDate}T00:00:00.000Z`).toISOString().slice(0, 10) === entryDate;
+
+    if (!validDate || entryDate > vietnamBusinessDate()) {
+        throw new Error('Ngày phát sinh không hợp lệ hoặc nằm trong tương lai.');
+    }
+    if (!['input', 'other', 'tax'].includes(kind)) {
+        throw new Error('Loại khoản chi không hợp lệ.');
+    }
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+        throw new Error('Số tiền phải là số nguyên dương hợp lệ.');
+    }
+    if (description.length > 500) {
+        throw new Error('Diễn giải không được vượt quá 500 ký tự.');
+    }
+
+    return { entryDate, kind, amount, description };
+}
+
+function serializeAdminFinancialEntry(row) {
+    return {
+        id: String(row.id),
+        entryDate: row.entry_date instanceof Date
+            ? row.entry_date.toISOString().slice(0, 10)
+            : String(row.entry_date).slice(0, 10),
+        kind: row.kind,
+        amount: Number(row.amount),
+        description: row.description || '',
+        createdAt: row.created_at,
+        updatedAt: row.updated_at || null
+    };
+}
+
+app.post('/api/admin/accounting/expenses', requireAdminToken, async (req, res) => {
+    let entry;
+    try {
+        entry = parseAdminFinancialEntry(req.body);
+    } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO public.admin_financial_entries
+                (entry_date, kind, amount, description, created_by)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id, entry_date, kind, amount, description, created_at, updated_at`,
+            [entry.entryDate, entry.kind, entry.amount, entry.description, req.admin.username]
+        );
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'financial_entry_created',
+            'admin_financial_entry',
+            String(rows[0].id),
+            { entryDate: entry.entryDate, kind: entry.kind, amount: entry.amount }
+        );
+        res.status(201).json({
+            success: true,
+            entry: serializeAdminFinancialEntry(rows[0]),
+            message: 'Đã lưu khoản phát sinh.',
+            auditWarning
+        });
+    } catch (error) {
+        console.error('Admin accounting expense create error:', error);
+        res.status(500).json({ success: false, error: 'Không thể lưu khoản phát sinh.' });
+    }
+});
+
+app.put('/api/admin/accounting/expenses/:id', requireAdminToken, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Mã khoản phát sinh không hợp lệ.' });
+    }
+
+    let entry;
+    try {
+        entry = parseAdminFinancialEntry(req.body);
+    } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.admin_financial_entries
+             SET entry_date = $2, kind = $3, amount = $4, description = $5,
+                 updated_by = $6, updated_at = NOW()
+             WHERE id = $1 AND deleted_at IS NULL
+             RETURNING id, entry_date, kind, amount, description, created_at, updated_at`,
+            [id, entry.entryDate, entry.kind, entry.amount, entry.description, req.admin.username]
+        );
+        if (!rows.length) {
+            return res.status(404).json({ success: false, error: 'Không tìm thấy khoản phát sinh.' });
+        }
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'financial_entry_updated',
+            'admin_financial_entry',
+            String(id),
+            { entryDate: entry.entryDate, kind: entry.kind, amount: entry.amount }
+        );
+        res.json({
+            success: true,
+            entry: serializeAdminFinancialEntry(rows[0]),
+            message: 'Đã cập nhật khoản phát sinh.',
+            auditWarning
+        });
+    } catch (error) {
+        console.error('Admin accounting expense update error:', error);
+        res.status(500).json({ success: false, error: 'Không thể cập nhật khoản phát sinh.' });
+    }
+});
+
+app.delete('/api/admin/accounting/expenses/:id', requireAdminToken, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Mã khoản phát sinh không hợp lệ.' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE public.admin_financial_entries
+             SET deleted_by = $2, deleted_at = NOW()
+             WHERE id = $1 AND deleted_at IS NULL
+             RETURNING id, entry_date, kind, amount`,
+            [id, req.admin.username]
+        );
+        if (!rows.length) {
+            return res.status(404).json({ success: false, error: 'Không tìm thấy khoản phát sinh.' });
+        }
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'financial_entry_deleted',
+            'admin_financial_entry',
+            String(id),
+            {
+                entryDate: serializeAdminFinancialEntry(rows[0]).entryDate,
+                kind: rows[0].kind,
+                amount: Number(rows[0].amount)
+            }
+        );
+        res.json({ success: true, message: 'Đã xóa khoản phát sinh khỏi báo cáo.', auditWarning });
+    } catch (error) {
+        console.error('Admin accounting expense delete error:', error);
+        res.status(500).json({ success: false, error: 'Không thể xóa khoản phát sinh.' });
+    }
+});
+
 app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
     try {
         const period = req.body && req.body.period ? String(req.body.period) : '7d';
@@ -2887,18 +3130,55 @@ app.post('/api/admin/revenue', requireAdminToken, async (req, res) => {
             });
         };
         const totalRevenue = purchaseRevenue + orderRevenue + tiktokRevenue + pressRevenue;
+        const periodOrderCount = transactions.filter(transaction =>
+            ['purchase', 'order', 'tiktok', 'press'].includes(transaction.type)
+        ).length;
+        const expenseFromDate = vietnamBusinessDate(new Date(cutoff));
+        const expenseToDate = vietnamBusinessDate();
+        const [expenseTotalsResult, expenseEntriesResult] = await Promise.all([
+            pool.query(
+                `SELECT kind, COALESCE(SUM(amount), 0)::text AS total
+                 FROM public.admin_financial_entries
+                 WHERE entry_date BETWEEN $1::date AND $2::date
+                   AND deleted_at IS NULL
+                 GROUP BY kind`,
+                [expenseFromDate, expenseToDate]
+            ),
+            pool.query(
+                `SELECT id, entry_date, kind, amount, description, created_at, updated_at
+                 FROM public.admin_financial_entries
+                 WHERE entry_date BETWEEN $1::date AND $2::date
+                   AND deleted_at IS NULL
+                 ORDER BY entry_date DESC, id DESC
+                 LIMIT 200`,
+                [expenseFromDate, expenseToDate]
+            )
+        ]);
+        const expenseTotals = { input: 0, other: 0, tax: 0 };
+        expenseTotalsResult.rows.forEach(row => {
+            if (Object.prototype.hasOwnProperty.call(expenseTotals, row.kind)) {
+                expenseTotals[row.kind] = Number(row.total) || 0;
+            }
+        });
+        const incurredTotal = expenseTotals.other + expenseTotals.tax;
         transactions.sort((a, b) => new Date(b.time) - new Date(a.time));
 
         res.json({
             success: true,
             totalRevenue,
             netRevenue: totalRevenue - refundTotal,
+            periodOrderCount,
             purchaseRevenue,
             orderRevenue,
             tiktokRevenue,
             pressRevenue,
             depositTotal,
             refundTotal,
+            inputCostTotal: expenseTotals.input,
+            otherCostTotal: expenseTotals.other,
+            taxTotal: expenseTotals.tax,
+            incurredTotal,
+            financialEntries: expenseEntriesResult.rows.map(serializeAdminFinancialEntry),
             chartData: buildChart(revenueByDay),
             depositChartData: buildChart(depositsByDay),
             chartScope: period === '7d' ? '7 ngày' : period === '30d' ? '30 ngày' : period === '90d' ? '13 tuần' : '24 tháng gần nhất',
@@ -4509,9 +4789,23 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                     order_row.customer_phone, order_row.plan_name, order_row.amount,
                     order_row.paid_amount, order_row.status, order_row.created_at,
                     order_row.paid_at, order_row.confirmed_by, order_row.note,
-                    archive.archived_by, archive.archived_at, archive.reason AS archive_reason
+                    archive.archived_by, archive.archived_at, archive.reason AS archive_reason,
+                    CASE
+                        WHEN telegram.status = 'sending'
+                             AND telegram.attempted_at < NOW() - INTERVAL '2 minutes' THEN 'failed'
+                        ELSE COALESCE(telegram.status, 'not_sent')
+                    END AS telegram_status,
+                    telegram.attempted_at AS telegram_attempted_at,
+                    telegram.sent_at AS telegram_sent_at,
+                    CASE
+                        WHEN telegram.status = 'sending'
+                             AND telegram.attempted_at < NOW() - INTERVAL '2 minutes'
+                            THEN 'Lần gửi trước bị gián đoạn, hãy thử lại.'
+                        ELSE COALESCE(telegram.last_error, '')
+                    END AS telegram_error
              FROM orders AS order_row
              LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
+             LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = order_row.order_code
              WHERE ${whereClause}
              ORDER BY order_row.created_at DESC
              LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
@@ -4535,7 +4829,11 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                 archived: !!order.archived_at,
                 archivedBy: order.archived_by || '',
                 archivedAt: order.archived_at,
-                archiveReason: order.archive_reason || ''
+                archiveReason: order.archive_reason || '',
+                telegramStatus: order.telegram_status,
+                telegramAttemptedAt: order.telegram_attempted_at,
+                telegramSentAt: order.telegram_sent_at,
+                telegramError: order.telegram_error || ''
             })),
             total: Number(countResult.rows[0].count) || 0,
             limit,
@@ -4548,12 +4846,124 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
     }
 });
 
+app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, async (req, res) => {
+    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    if (!orderCode) {
+        return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
+    }
+    if (!BOT_TOKEN || !ADMIN_ID) {
+        return res.status(503).json({ success: false, error: 'Telegram chưa được cấu hình trên máy chủ.' });
+    }
+
+    try {
+        const { rows: orderRows } = await pool.query(
+            `SELECT order_code, customer_name, customer_username, customer_phone,
+                    plan_name, amount, paid_amount, status, created_at, paid_at, note
+             FROM public.orders
+             WHERE order_code = $1`,
+            [orderCode]
+        );
+        if (!orderRows.length) {
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        }
+
+        const { rows: lockRows } = await pool.query(
+            `INSERT INTO public.admin_order_telegram_status
+                (order_code, status, attempted_by, attempted_at, updated_at)
+             VALUES ($1, 'sending', $2, NOW(), NOW())
+             ON CONFLICT (order_code) DO UPDATE SET
+                status = 'sending',
+                attempted_by = EXCLUDED.attempted_by,
+                attempted_at = NOW(),
+                last_error = NULL,
+                updated_at = NOW()
+             WHERE admin_order_telegram_status.status <> 'sending'
+                OR admin_order_telegram_status.attempted_at < NOW() - INTERVAL '2 minutes'
+             RETURNING order_code`,
+            [orderCode, req.admin.username]
+        );
+        if (!lockRows.length) {
+            return res.status(409).json({ success: false, error: 'Thông báo Telegram cho đơn này đang được gửi.' });
+        }
+
+        const order = orderRows[0];
+        const statusLabels = {
+            pending: 'Đang chờ xác nhận',
+            underpaid: 'Thiếu tiền',
+            paid: 'Đã thanh toán',
+            completed: 'Hoàn thành',
+            cancelled: 'Đã hủy',
+            rejected: 'Từ chối',
+            expired: 'Hết hạn'
+        };
+        const createdAtLabel = order.created_at
+            ? new Date(order.created_at).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+            : '—';
+        const text = [
+            '📦 <b>CẬP NHẬT TRẠNG THÁI ĐƠN HÀNG</b>',
+            '',
+            `🆔 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
+            `👤 Khách hàng: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'Khách hàng')}`,
+            order.customer_username ? `Tài khoản: <code>${escapeTelegramHtml(order.customer_username)}</code>` : '',
+            order.customer_phone ? `📱 Số điện thoại: ${escapeTelegramHtml(order.customer_phone)}` : '',
+            `📦 Gói dịch vụ: ${escapeTelegramHtml(order.plan_name || '—')}`,
+            `💰 Giá trị: <b>${fmtMoney(Number(order.amount) || 0)}</b>`,
+            `✅ Đã thanh toán: ${fmtMoney(Number(order.paid_amount) || 0)}`,
+            `📌 Trạng thái: <b>${escapeTelegramHtml(statusLabels[order.status] || order.status || 'Không rõ')}</b>`,
+            `🕒 Ngày tạo: ${escapeTelegramHtml(createdAtLabel)}`,
+            order.note ? `📝 Ghi chú: ${escapeTelegramHtml(order.note)}` : ''
+        ].filter(Boolean).join('\n');
+
+        let telegramMessage;
+        try {
+            telegramMessage = await bot.telegram.sendMessage(ADMIN_ID, text, { parse_mode: 'HTML' });
+        } catch (error) {
+            try {
+                await recordOrderTelegramDelivery(orderCode, 'failed', req.admin.username, null, error.message);
+            } catch (statusError) {
+                console.error(`Không thể lưu trạng thái Telegram lỗi của đơn ${orderCode}:`, statusError.message);
+            }
+            console.error(`Không thể gửi trạng thái Telegram đơn ${orderCode}:`, error.message);
+            return res.status(502).json({
+                success: false,
+                error: `Telegram không gửi được thông báo: ${String(error.message || 'Lỗi không xác định').slice(0, 250)}`
+            });
+        }
+
+        let statusWarning = null;
+        try {
+            await recordOrderTelegramDelivery(orderCode, 'sent', req.admin.username, telegramMessage.message_id);
+        } catch (error) {
+            console.error(`Đã gửi Telegram đơn ${orderCode} nhưng không thể lưu trạng thái:`, error.message);
+            statusWarning = 'Tin nhắn đã gửi nhưng máy chủ không lưu được trạng thái Telegram.';
+        }
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            req.ip,
+            'order_telegram_sent',
+            'order',
+            orderCode,
+            { status: order.status, telegramMessageId: telegramMessage.message_id }
+        );
+        return res.json({
+            success: true,
+            message: `Đã gửi trạng thái đơn ${orderCode} tới Telegram.`,
+            telegramStatus: 'sent',
+            telegramSentAt: new Date().toISOString(),
+            statusWarning,
+            auditWarning
+        });
+    } catch (error) {
+        console.error(`Lỗi gửi trạng thái Telegram đơn ${orderCode}:`, error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật trạng thái Telegram cho đơn hàng.' });
+    }
+});
+
 app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
     const requestedLimit = Number.parseInt(req.query.limit, 10);
     const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 30) : 15;
     try {
-        const [orderResult, noticeResult] = await Promise.all([
-            pool.query(
+        const orderResult = await pool.query(
             `SELECT source, order_code, title, customer, amount, status, created_at
              FROM (
                  SELECT 'order'::text AS source, order_code, COALESCE(plan_name, 'Đơn hàng') AS title,
@@ -4570,31 +4980,17 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
                         customer_username AS customer, price_vnd::numeric AS amount,
                         status, created_at
                  FROM public.press_orders
+                 UNION ALL
+                 SELECT 'automxh'::text AS source, ('AX-' || id::text) AS order_code,
+                        product_name || ' — ' || variant_name AS title,
+                        username AS customer, amount::numeric AS amount, status, created_at
+                 FROM public.automxh_api_orders
              ) AS new_orders
              ORDER BY created_at DESC
              LIMIT $1`,
-                [limit]
-            ),
-            pool.query(
-                `SELECT id, title, sent_by, status, created_at
-                 FROM public.notifications
-                 ORDER BY created_at DESC
-                 LIMIT $1`,
-                [limit]
-            )
-        ]);
-        const rows = [
-            ...orderResult.rows,
-            ...noticeResult.rows.map(row => ({
-                source: 'notice',
-                order_code: `#${row.id}`,
-                title: row.title,
-                customer: row.sent_by || 'Quản trị viên',
-                amount: 0,
-                status: row.status,
-                created_at: row.created_at
-            }))
-        ].sort((left, right) => new Date(right.created_at) - new Date(left.created_at)).slice(0, limit);
+            [limit]
+        );
+        const rows = orderResult.rows;
         return res.json({
             success: true,
             data: rows.map(row => ({
@@ -4602,7 +4998,8 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
                 type: row.source,
                 source: row.source === 'tiktok' ? 'Kênh TikTok' :
                     row.source === 'press' ? 'Dịch vụ lên báo' :
-                        row.source === 'notice' ? 'Thông báo quản trị' : 'Đơn hàng',
+                        row.source === 'automxh' ? 'API AutoMXH' :
+                            'Đơn hàng',
                 orderCode: String(row.order_code || ''),
                 title: String(row.title || 'Đơn hàng'),
                 customer: String(row.customer || 'Khách hàng'),
@@ -4902,10 +5299,11 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         const isManualOrder = !!(order.remote_tool && order.remote_id);
         const wasUnderpaid  = order.status === 'underpaid';
         const wasAlreadyNotified = (order.note || '').includes('[TG_NOTIFIED]');
+        let telegramWarning = null;
 
         if (isManualOrder && !wasAlreadyNotified && !wasUnderpaid) {
             try {
-                await notifyAdminNewPaidOrder({
+                const telegramSent = await notifyAdminNewPaidOrder({
                     orderCode:        order.order_code,
                     customerName:     order.customer_name,
                     customerUsername: order.customer_username,
@@ -4918,17 +5316,23 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
                     remotePass:       order.remote_pass,
                     paidAt:           now
                 });
-                await pool.query(
-                    `UPDATE orders SET note = note || ' | [TG_NOTIFIED]' WHERE order_code = $1`,
-                    [orderCode]
-                );
+                if (telegramSent) {
+                    await pool.query(
+                        `UPDATE orders SET note = note || ' | [TG_NOTIFIED]' WHERE order_code = $1`,
+                        [orderCode]
+                    );
+                } else {
+                    telegramWarning = 'Không gửi được thông báo Telegram; bạn có thể thử gửi lại từ bảng đơn hàng.';
+                }
             } catch (tgErr) {
                 console.error('[TG] Lỗi thông báo admin:', tgErr.message);
+                telegramWarning = 'Đơn đã xác nhận nhưng không gửi được thông báo Telegram.';
             }
         }
         return res.json({
             success: true,
             message: `Đã xác nhận đơn ${orderCode}.`,
+            telegramWarning,
             order: {
                 orderCode:    order.order_code,
                 status:       'paid',
@@ -4955,21 +5359,29 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
 });
 
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
+    let client;
     try {
         const { pin, orderCode } = req.body;
         if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
 
-        const { rows } = await pool.query('SELECT * FROM orders WHERE order_code = $1', [orderCode]);
-        if (rows.length === 0) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows } = await client.query('SELECT * FROM orders WHERE order_code = $1 FOR UPDATE', [orderCode]);
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
+        }
         if (rows[0].status !== 'paid') {
+            await client.query('ROLLBACK');
             return res.status(400).json({ success: false, error: 'Chỉ có thể hoàn tất đơn đã thanh toán' });
         }
 
         const note = (rows[0].note || '') + ` | Admin ${req.admin.username} đã hoàn tất dịch vụ.`;
-        await pool.query(
+        await client.query(
             `UPDATE orders SET status='completed', note=$1 WHERE order_code=$2`,
             [note, orderCode]
         );
+        await client.query('COMMIT');
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
             req.ip,
@@ -4980,10 +5392,17 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
         );
 
         console.log(`✅ [ADMIN] ${req.admin.username} hoàn tất đơn ${orderCode}`);
-        res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.`, auditWarning });
+        return res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.`, auditWarning });
     } catch (err) {
+        if (client) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) {
+                console.error('Không thể rollback hoàn tất đơn admin:', rollbackError.message);
+            }
+        }
         console.error('Admin complete order error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        return res.status(500).json({ success: false, error: 'Lỗi server' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -5012,37 +5431,44 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             }
 
             const note = (order.note || '') + ` | Admin ${req.admin.username} từ chối.`;
+            const paidAmount = Number(order.paid_amount || 0);
+            let refundUser = null;
+            if (paidAmount > 0) {
+                const targetUsername = order.customer_username || order.username;
+                if (!targetUsername) {
+                    await client.query('ROLLBACK');
+                    return res.status(409).json({ success: false, error: 'Đơn đã nhận tiền nhưng không có username để hoàn vào ví.' });
+                }
+                const { rows: userRows } = await client.query(
+                    'SELECT username, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE',
+                    [targetUsername]
+                );
+                if (!userRows.length) {
+                    await client.query('ROLLBACK');
+                    return res.status(409).json({ success: false, error: 'Không tìm thấy ví thành viên để hoàn tiền; đơn chưa bị từ chối.' });
+                }
+                refundUser = userRows[0];
+            }
+
             await client.query(
                 `UPDATE orders SET status='cancelled', confirmed_by=$1, note=$2 WHERE order_code=$3`,
                 [req.admin.username, note, orderCode]
             );
-
-            const paidAmount = Number(order.paid_amount || 0);
-            if (paidAmount > 0) {
-                const targetUsername = order.username || order.customer_name;
-                if (targetUsername) {
-                    const { rows: userRows } = await client.query(
-                        'SELECT username, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE',
-                        [targetUsername]
-                    );
-                    if (userRows.length > 0) {
-                        const user = userRows[0];
-                        const depositHistory = safeParseJSON(user.deposit_history);
-                        depositHistory.push({
-                            amount: paidAmount,
-                            method: 'refund_rejected_order',
-                            content: `Hoàn tiền đơn bị từ chối: ${orderCode}`,
-                            transactionId: 'REFUND_' + Date.now(),
-                            at: new Date().toISOString(),
-                            addedBy: req.admin.username
-                        });
-                        await client.query(
-                            'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
-                            [paidAmount, JSON.stringify(depositHistory), user.username]
-                        );
-                        console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
-                    }
-                }
+            if (refundUser) {
+                const depositHistory = safeParseJSON(refundUser.deposit_history);
+                depositHistory.push({
+                    amount: paidAmount,
+                    method: 'refund_rejected_order',
+                    content: `Hoàn tiền đơn bị từ chối: ${orderCode}`,
+                    transactionId: 'REFUND_' + Date.now(),
+                    at: new Date().toISOString(),
+                    addedBy: req.admin.username
+                });
+                await client.query(
+                    'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
+                    [paidAmount, JSON.stringify(depositHistory), refundUser.username]
+                );
+                console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${refundUser.username}`);
             }
 
             await recordAdminActivity(
@@ -5101,11 +5527,21 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 return res.status(400).json({ success: false, error: 'Đơn hàng này chưa thu tiền' });
             }
 
-            const targetUsername = order.customer_username || order.customer_name;
+            const targetUsername = order.customer_username || order.username;
             if (!targetUsername) {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ success: false, error: 'Không tìm thấy thông tin khách hàng' });
             }
+
+            const { rows: userRows } = await client.query(
+                'SELECT username, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE',
+                [targetUsername]
+            );
+            if (!userRows.length) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ success: false, error: 'Không tìm thấy ví thành viên để hoàn tiền; đơn chưa bị hủy.' });
+            }
+            const user = userRows[0];
 
             const note = (order.note || '') + ` | Admin ${req.admin.username} đã hoàn tiền.`;
             await client.query(
@@ -5119,28 +5555,20 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 [`optimizer:${order.order_code}`]
             );
 
-            const { rows: userRows } = await client.query(
-                'SELECT username, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE',
-                [targetUsername]
+            const depositHistory = safeParseJSON(user.deposit_history);
+            depositHistory.push({
+                amount: paidAmount,
+                method: 'admin_refund',
+                content: `Hoàn tiền đơn hàng: ${orderCode}`,
+                transactionId: 'REFUND_' + Date.now(),
+                at: new Date().toISOString(),
+                addedBy: req.admin.username
+            });
+            await client.query(
+                'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
+                [paidAmount, JSON.stringify(depositHistory), user.username]
             );
-            
-            if (userRows.length > 0) {
-                const user = userRows[0];
-                const depositHistory = safeParseJSON(user.deposit_history);
-                depositHistory.push({
-                    amount: paidAmount,
-                    method: 'admin_refund',
-                    content: `Hoàn tiền đơn hàng: ${orderCode}`,
-                    transactionId: 'REFUND_' + Date.now(),
-                    at: new Date().toISOString(),
-                    addedBy: req.admin.username
-                });
-                await client.query(
-                    'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
-                    [paidAmount, JSON.stringify(depositHistory), user.username]
-                );
-                console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
-            }
+            console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
 
             await recordAdminActivity(
                 client,
@@ -5574,12 +6002,15 @@ app.get('/api/admin/dashboard/kyc', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/kyc-list', requireAdminToken, async (req, res) => {
     try {
+        const username = String(req.body && req.body.username || '').trim();
+        const filter = username ? ' AND LOWER(username) = LOWER($1)' : '';
+        const values = username ? [username] : [];
         const { rows } = await pool.query(`
             SELECT username, full_name, kyc_status, kyc_full_name, kyc_id_number,
                    kyc_front_image, kyc_back_image, kyc_submitted_at
-            FROM users WHERE kyc_status IN ('pending', 'verified', 'rejected')
+            FROM users WHERE kyc_status IN ('pending', 'verified', 'rejected')${filter}
             ORDER BY kyc_submitted_at DESC
-        `);
+        `, values);
         res.json({ success: true, kycs: rows });
     } catch (err) {
         console.error('Lỗi lấy KYC list:', err.message);
@@ -10474,7 +10905,7 @@ app.get('/api/admin/dashboard/users', requireAdminToken, async (req, res) => {
 
         const [usersResult, countResult] = await Promise.all([
             pool.query(
-                `SELECT username, full_name, email, balance, status, created_at
+                `SELECT username, full_name, email, phone, telegram, job, hometown, balance, status, created_at
                  FROM users ${where}
                  ORDER BY created_at DESC
                  LIMIT ${limitParameter} OFFSET ${offsetParameter}`,
@@ -10488,6 +10919,10 @@ app.get('/api/admin/dashboard/users', requireAdminToken, async (req, res) => {
                 username: user.username,
                 fullName: user.full_name || '',
                 email: user.email || '',
+                phone: user.phone || '',
+                telegram: user.telegram || '',
+                job: user.job || '',
+                hometown: user.hometown || '',
                 balance: Number(user.balance) || 0,
                 status: user.status || 'active',
                 createdAt: user.created_at
@@ -10531,16 +10966,28 @@ app.post('/api/admin/update-user-info', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/email-logs', requireAdminToken, async (req, res) => {
     try {
-        const { page = 1, limit = 50, status = 'all' } = req.body;
+        const body = req.body || {};
+        const page = body.page == null ? 1 : Number(body.page);
+        const limit = body.limit == null ? 50 : Number(body.limit);
+        const status = String(body.status || 'all').trim().toUpperCase();
+        if (!Number.isSafeInteger(page) || page < 1) {
+            return res.status(400).json({ success: false, error: 'Số trang không hợp lệ.' });
+        }
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+            return res.status(400).json({ success: false, error: 'Số dòng mỗi trang phải từ 1 đến 100.' });
+        }
+        if (!['ALL', 'SUCCESS', 'FAILED'].includes(status)) {
+            return res.status(400).json({ success: false, error: 'Trạng thái email không hợp lệ.' });
+        }
         const offset = (page - 1) * limit;
 
         let query = 'SELECT * FROM email_logs';
         const params = [];
         let paramIndex = 1;
 
-        if (status !== 'all') {
+        if (status !== 'ALL') {
             query += ` WHERE status = $${paramIndex}`;
-            params.push(status.toUpperCase());
+            params.push(status);
             paramIndex++;
         }
 
@@ -10551,9 +10998,9 @@ app.post('/api/admin/email-logs', requireAdminToken, async (req, res) => {
 
         let countQuery = 'SELECT COUNT(*) FROM email_logs';
         const countParams = [];
-        if (status !== 'all') {
+        if (status !== 'ALL') {
             countQuery += ' WHERE status = $1';
-            countParams.push(status.toUpperCase());
+            countParams.push(status);
         }
         const countResult = await emailLogPool.query(countQuery, countParams);
         const total = parseInt(countResult.rows[0].count);
@@ -10565,7 +11012,7 @@ app.post('/api/admin/email-logs', requireAdminToken, async (req, res) => {
                 page,
                 limit,
                 total,
-                totalPages: Math.ceil(total / limit)
+                totalPages: Math.max(1, Math.ceil(total / limit))
             }
         });
     } catch (err) {
@@ -10844,6 +11291,8 @@ app.post('/api/admin/feedbacks', requireAdminToken, async (req, res) => {
 app.get('/api/health', globalLimiter, async (req, res) => {
     let orderStats = { total: 0, pending: 0, paid: 0, underpaid: 0 };
     let totalUsers = 0;
+    let databaseHealthy = true;
+    let storageHealthy = true;
 
     try {
         const { rows } = await pool.query('SELECT status, COUNT(*) as count FROM orders GROUP BY status');
@@ -10852,13 +11301,17 @@ app.get('/api/health', globalLimiter, async (req, res) => {
             orderStats[r.status] = Number(r.count);
         });
     } catch (err) {
+        databaseHealthy = false;
         console.error('Lỗi health orders:', err.message);
     }
 
     try {
         const { rows } = await pool.query('SELECT COUNT(*) FROM users');
         totalUsers = Number(rows[0].count);
-    } catch (_) {}
+    } catch (err) {
+        databaseHealthy = false;
+        console.error('Lỗi health users:', err.message);
+    }
 
     let totalKeys = 0, pendingKeys = 0, confirmedKeys = 0, totalFeedbacks = 0;
     try {
@@ -10867,10 +11320,18 @@ app.get('/api/health', globalLimiter, async (req, res) => {
         pendingKeys = (db.keys || []).filter(k => k.status === 'pending').length;
         confirmedKeys = (db.keys || []).filter(k => k.status === 'confirmed').length;
         totalFeedbacks = (db.feedbacks || []).length;
-    } catch (_) {}
+    } catch (err) {
+        storageHealthy = false;
+        console.error('Lỗi health storage:', err.message);
+    }
 
-    res.json({
-        status: 'ok',
+    const healthy = databaseHealthy && storageHealthy;
+    res.status(healthy ? 200 : 503).json({
+        status: healthy ? 'ok' : 'degraded',
+        checks: {
+            database: databaseHealthy ? 'ok' : 'error',
+            storage: storageHealthy ? 'ok' : 'error'
+        },
         uptime: process.uptime(),
         storage: USE_GIST ? 'github-gist' : 'local-file',
         emailConfigured: !!(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN),
@@ -13772,8 +14233,14 @@ app.put('/api/admin/forum/members/:username/cover', requireAdminToken, async (re
     if (!username || username.length > 100) {
         return res.status(400).json({ success: false, error: 'Tên thành viên không hợp lệ.' });
     }
-    if (coverImage.length > 2048 || (coverImage && !/^(https?:\/\/|\/(?!\/))/i.test(coverImage))) {
-        return res.status(400).json({ success: false, error: 'Ảnh bìa cần là URL HTTP(S) hoặc đường dẫn nội bộ hợp lệ.' });
+    if (/^data:/i.test(coverImage)) {
+        try {
+            parseSocialImageAttachment({ dataUrl: coverImage, name: 'cover-image' });
+        } catch (error) {
+            return res.status(400).json({ success: false, error: error.message });
+        }
+    } else if (coverImage.length > 2048 || (coverImage && !/^(https?:\/\/|\/(?!\/))/i.test(coverImage))) {
+        return res.status(400).json({ success: false, error: 'Ảnh bìa cần là URL HTTP(S), đường dẫn nội bộ hoặc ảnh JPEG, PNG, WebP, GIF tối đa 5 MB.' });
     }
     if (/^https?:\/\//i.test(coverImage)) {
         try {
