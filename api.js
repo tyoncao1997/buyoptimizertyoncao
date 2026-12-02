@@ -96,6 +96,21 @@ function escapeTelegramHtml(value) {
     .replace(/>/g, '&gt;');
 }
 
+function orderInlineKeyboard(orderType, orderId, detailsHidden = false) {
+  const prefix = orderType === 'order' ? 'ord'
+    : orderType === 'automxh' ? 'ax'
+      : orderType === 'press' ? 'pr' : 'tk';
+  return {
+    inline_keyboard: [
+      [{ text: detailsHidden ? '👁 Hiện thông tin' : '🙈 Ẩn thông tin', callback_data: `${prefix}:${detailsHidden ? 'show' : 'hide'}:${orderId}` }],
+      [
+        { text: '❌ Hủy kèo', callback_data: `${prefix}:cancel:${orderId}` },
+        { text: '✅ Done kèo', callback_data: `${prefix}:done:${orderId}` }
+      ]
+    ]
+  };
+}
+
 async function sendOrderNotificationToGroup(text, options = {}) {
   if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
     console.warn('[TG] Bỏ qua thông báo đơn hàng: chưa cấu hình TELEGRAM_GROUP_ID.');
@@ -118,6 +133,7 @@ async function notifyAdminNewPaidOrder(order) {
     `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customerPhone || 'N/A')}`,
     `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
     `🎯 Gói: ${escapeTelegramHtml(order.planName || order.plan || 'N/A')}`,
+    '📌 Trạng thái: Đang chờ admin xử lý',
     `⏰ ${new Date(order.paidAt || Date.now()).toLocaleString('vi-VN')}`
   ].filter(Boolean).join('\n');
 
@@ -129,7 +145,10 @@ async function notifyAdminNewPaidOrder(order) {
 
   let sentMessage;
   try {
-    sentMessage = await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+    sentMessage = await sendOrderNotificationToGroup(text, {
+      parse_mode: 'HTML',
+      reply_markup: orderInlineKeyboard('order', order.orderCode)
+    });
   } catch (error) {
     try {
       await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, error.message);
@@ -166,7 +185,10 @@ async function notifyAdminNewAutoMxhOrder(order) {
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
   try {
-    await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+    await sendOrderNotificationToGroup(text, {
+      parse_mode: 'HTML',
+      reply_markup: orderInlineKeyboard('automxh', order.orderId)
+    });
     console.log(`[TG] Đã báo nhóm đơn API AutoMXH #${order.orderId}`);
   } catch (error) {
     console.error('[TG] Lỗi gửi thông báo đơn API AutoMXH:', error.message);
@@ -189,7 +211,10 @@ async function notifyAdminNewTikTokOrder(order) {
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
   try {
-    await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+    await sendOrderNotificationToGroup(text, {
+      parse_mode: 'HTML',
+      reply_markup: orderInlineKeyboard('tiktok', order.id)
+    });
     console.log(`[TG] Đã báo nhóm đơn TikTok ${order.orderCode}`);
   } catch (error) {
     console.error('[TG] Lỗi gửi thông báo đơn TikTok:', error.message);
@@ -203,7 +228,7 @@ bot.start(async (ctx) => {
   await ctx.reply(
     '👑 <b>TYON Admin Bot</b>\n\n' +
     'Thông báo đơn đã thanh toán đủ được gửi vào nhóm Telegram.\n' +
-    'Quản lý trạng thái đơn trên trang quản trị; không nhập PIN trong nhóm.\n\n' +
+    'Dùng các nút trên thông báo để ẩn/hiện thông tin, hủy hoặc hoàn tất đơn; không gửi PIN trong nhóm.\n\n' +
     'Lệnh:\n' +
     '/pending — Xem đơn đang chờ\n' +
     '/help — Trợ giúp',
@@ -215,8 +240,8 @@ bot.help(async (ctx) => {
   if (!isAdmin(ctx.from.id)) return;
   await ctx.reply(
     '📖 <b>Hướng dẫn:</b>\n\n' +
-    '• Bot chỉ gửi thông báo đơn đã thanh toán đủ vào nhóm Telegram\n' +
-    '• Quản lý đơn trong trang quản trị\n' +
+    '• Dùng nút trên thông báo để ẩn/hiện thông tin, hủy hoặc hoàn tất đơn\n' +
+    '• Chỉ tài khoản Telegram admin được phép thao tác\n' +
     '• Không gửi mã PIN trong nhóm chat\n\n' +
     '/pending — Xem đơn chờ xử lý',
     { parse_mode: 'HTML' }
@@ -260,6 +285,87 @@ bot.command('pending', async (ctx) => {
 });
 
 const pendingActions = new Map();
+
+bot.action(/^(ord|ax|tk|pr):(hide|show|cancel|done):(.+)$/, async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+
+  const [, orderType, action, orderId] = ctx.match;
+  const messageText = ctx.callbackQuery.message && ctx.callbackQuery.message.text;
+  if (!messageText) return ctx.answerCbQuery('Không tìm thấy nội dung đơn hàng.');
+
+  if (action === 'hide' || action === 'show') {
+    const hidden = action === 'hide';
+    const text = messageText.split('\n').map(line =>
+      hidden && /^(👤|📲|🔗)/u.test(line)
+        ? `<tg-spoiler>${escapeTelegramHtml(line)}</tg-spoiler>`
+        : escapeTelegramHtml(line)
+    ).join('\n');
+    try {
+      const normalizedOrderType = orderType === 'ord' ? 'order'
+        : orderType === 'ax' ? 'automxh'
+          : orderType === 'pr' ? 'press' : 'tiktok';
+      await ctx.editMessageText(text, {
+        parse_mode: 'HTML',
+        reply_markup: orderInlineKeyboard(normalizedOrderType, orderId, hidden)
+      });
+      return ctx.answerCbQuery(hidden ? 'Đã ẩn thông tin khách hàng.' : 'Đã hiện thông tin khách hàng.');
+    } catch (error) {
+      console.error('[TG] Không thể ẩn/hiện thông tin đơn:', error.message);
+      return ctx.answerCbQuery('Không thể cập nhật tin nhắn đơn hàng.');
+    }
+  }
+
+  const completed = action === 'done';
+  const status = completed ? 'completed' : 'rejected';
+  try {
+    let result;
+    if (orderType === 'ord') {
+      result = await callApi(
+        completed ? '/api/admin/complete-order' : '/api/admin/refund-order',
+        { orderCode: orderId, pin: String(ADMIN_PIN || '') }
+      );
+    } else if (orderType === 'ax') {
+      result = await callApi(
+        `/api/admin/automxh/orders/${encodeURIComponent(orderId)}`,
+        { status, pin: String(ADMIN_PIN || '') },
+        'PATCH'
+      );
+    } else if (orderType === 'pr') {
+      result = await callApi(
+        `/api/admin/press/orders/${encodeURIComponent(orderId)}`,
+        { status: completed ? 'published' : 'rejected' },
+        'PATCH'
+      );
+    } else {
+      result = await callApi(
+        `/api/admin/tiktok/orders/${encodeURIComponent(orderId)}`,
+        { status },
+        'PATCH'
+      );
+    }
+
+    if (!result || !result.success) {
+      const errorMessage = result && result.error ? String(result.error) : 'Không thể cập nhật đơn hàng.';
+      return ctx.answerCbQuery(errorMessage.slice(0, 180));
+    }
+
+    const updatedText = messageText
+      .split('\n')
+      .filter(line => !line.startsWith('📌 Trạng thái:'))
+      .concat(`📌 Trạng thái: ${orderType === 'pr' && completed ? 'Đã đăng bài' : completed ? 'Đã hoàn thành' : 'Đã hủy và hoàn tiền'}`)
+      .map(escapeTelegramHtml)
+      .join('\n');
+    await ctx.editMessageText(updatedText, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [] }
+    });
+    const successMessage = result.message || (completed ? 'Đơn đã hoàn thành.' : 'Đơn đã hủy và hoàn tiền.');
+    return ctx.answerCbQuery(String(successMessage).slice(0, 180));
+  } catch (error) {
+    console.error(`[TG] Không thể cập nhật đơn ${orderId}:`, error.message);
+    return ctx.answerCbQuery('Lỗi kết nối hoặc cập nhật đơn thất bại.');
+  }
+});
 
 bot.action(/^(complete|reject):(.+)$/, async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
@@ -771,9 +877,6 @@ async function writeStorage(data, { strictGist = false } = {}) {
 const telegramOtpStore = new Map();
 const registerOtpStore = new Map();
 const passwordResetTokens = new Map();
-const emailQueue = [];
-let isProcessingQueue = false;
-let isSendingNotification = false;
 
 setInterval(() => {
     const now = Date.now();
@@ -1015,7 +1118,7 @@ async function upsertOrderToSupabase(order) {
 async function checkAndSendTierUpgrade(username, oldDepositHistory) {
     try {
         const dbUser = await getUserByUsername(username);
-        if (!dbUser || !dbUser.email) return;
+        if (!dbUser) return;
         const newDeposits = safeParseJSON(dbUser.deposit_history);
         const newTotalDeposit = newDeposits.reduce((sum, item) => {
             if (item.method === 'refund_rejected_order' || item.method === 'admin_refund') return sum;
@@ -1037,29 +1140,16 @@ async function checkAndSendTierUpgrade(username, oldDepositHistory) {
         console.log(`🎉 [Tier] ${username} THĂNG HẠNG: ${oldTier} → ${newTier}`);
         const tier = TIER_CONFIG[newTier];
         if (!tier) return;
-        const subjectMap = {
-            Silver:  `🥈 [TyonCao] Bạn đã thăng hạng BẠC`,
-            Gold:    `🥇 [TyonCao] Bạn đã thăng hạng VÀNG`,
-            Diamond: `💎 [TyonCao] Bạn đã thăng hạng KIM CƯƠNG`,
-        };
-        const emailSubject = subjectMap[newTier] || `✨ [TyonCao] Bạn đã thăng hạng ${tier.displayName}`;
-        queueEmail(
-            dbUser.email,
-            emailSubject,
-            emailTemplates.tierUpgrade(
-                dbUser.full_name || username,
-                tier.name,
-                tier.displayName,
-                tier.color,
-                tier.colorSecondary,
-                tier.colorLight,
-                tier.metallicGradient,
-                tier.iconSvg,
-                tier.tagline,
-                newTotalDeposit,
-                tier.benefits
-            )
-        ).catch(err => console.error('❌ Lỗi gửi mail tier upgrade:', err.message));
+        const title = `Chúc mừng! Bạn đã lên hạng ${tier.displayName}`;
+        const message = `Tổng nạp của bạn đạt ${newTotalDeposit.toLocaleString('vi-VN')}đ. Hạng thành viên mới: ${tier.displayName}.`;
+        await createUserNotification({
+            username: dbUser.username,
+            title,
+            contentHtml: `<p>${escapeHtml(message)}</p>`,
+            contentText: message,
+            type: 'account',
+            targetUrl: '/user/profile.html'
+        });
     } catch (err) {
         console.error('❌ checkAndSendTierUpgrade error:', err.message);
     }
@@ -1669,7 +1759,14 @@ async function writeEmailLogToDB(to, subject, status, errorMessage = null) {
     }
 }
 
-async function sendEmailCore(to, subject, htmlContent, retries = 3) {
+async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = '') {
+    if (!['otp', 'password-reset'].includes(purpose)) {
+        const error = 'Chỉ cho phép gửi email OTP hoặc xác thực đặt lại mật khẩu.';
+        console.warn(`[Email] Đã chặn email không thuộc luồng xác thực: ${subject}`);
+        await writeEmailLogToDB(to, subject, 'SKIPPED', error);
+        return false;
+    }
+
     if (!process.env.GMAIL_CLIENT_ID || !process.env.GMAIL_CLIENT_SECRET || !process.env.GMAIL_REFRESH_TOKEN) {
         console.warn('⚠️ Chưa cấu hình GMAIL_API, không thể gửi mail.');
         await writeEmailLogToDB(to, subject, 'FAILED', 'Missing GMAIL Config');
@@ -1725,103 +1822,8 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3) {
     return false;
 }
 
-async function processEmailQueue() {
-    if (isProcessingQueue || emailQueue.length === 0) return;
-    isProcessingQueue = true;
-
-    while (emailQueue.length > 0) {
-        const { to, subject, htmlContent } = emailQueue.shift();
-        await sendEmailCore(to, subject, htmlContent);
-        await new Promise(resolve => setTimeout(resolve, 1500));
-    }
-
-    isProcessingQueue = false;
-}
-
-function queueEmail(to, subject, htmlContent) {
-    return new Promise((resolve) => {
-        emailQueue.push({ to, subject, htmlContent });
-        processEmailQueue();
-        resolve(true);
-    });
-}
-
-async function sendEmailImmediate(to, subject, htmlContent) {
-    return await sendEmailCore(to, subject, htmlContent);
-}
-
-function buildEmailHeaders({ to, subject, messageId, replyTo, unsubscribeUrl }) {
-    const utf8Subject = `=?utf-8?B?${Buffer.from(subject).toString('base64')}?=`;
-    const domain = (process.env.EMAIL_FROM_DOMAIN || 'tyoncao.com').trim();
-    const fromEmail = (process.env.EMAIL_FROM_ADDRESS || `no-reply@${domain}`).trim();
-    const fromName = (process.env.EMAIL_FROM_NAME || 'TyonCao Global Optimizer').trim();
-
-    const headers = [
-        `From: "${fromName}" <${fromEmail}>`,
-        `To: ${to}`,
-        `Subject: ${utf8Subject}`,
-        `Message-ID: <${messageId}@${domain}>`,
-        `Date: ${new Date().toUTCString()}`,
-        `Reply-To: ${replyTo || fromEmail}`,
-        `X-Mailer: TyonCao-Notification-System`,
-        `Precedence: bulk`,
-        `List-Unsubscribe: <${unsubscribeUrl}>, <mailto:unsubscribe@${domain}?subject=unsubscribe>`,
-        `List-Unsubscribe-Post: List-Unsubscribe=One-Click`,
-        `X-Auto-Response-Suppress: All`,
-        `Auto-Submitted: auto-generated`,
-    ];
-    return { headers, fromEmail, fromName, domain };
-}
-
-async function sendNotificationEmail({ to, subject, htmlContent, textContent, messageId, unsubscribeUrl }) {
-    try {
-        const { token } = await gmailOAuth2Client.getAccessToken();
-        const { headers } = buildEmailHeaders({
-            to, subject, messageId, unsubscribeUrl
-        });
-
-        const rawMime = [
-            ...headers,
-            'MIME-Version: 1.0',
-            `Content-Type: multipart/alternative; boundary="BOUNDARY_${messageId}"`,
-            '',
-            `--BOUNDARY_${messageId}`,
-            'Content-Type: text/plain; charset="UTF-8"',
-            'Content-Transfer-Encoding: base64',
-            '',
-            Buffer.from(textContent || stripHtml(htmlContent) || ' ').toString('base64'),
-            `--BOUNDARY_${messageId}`,
-            'Content-Type: text/html; charset="UTF-8"',
-            'Content-Transfer-Encoding: base64',
-            '',
-            Buffer.from(htmlContent).toString('base64'),
-            `--BOUNDARY_${messageId}--`
-        ].join('\r\n');
-
-        const encodedMessage = Buffer.from(rawMime)
-            .toString('base64')
-            .replace(/\+/g, '-')
-            .replace(/\//g, '_')
-            .replace(/=+$/, '');
-
-        const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${token}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ raw: encodedMessage })
-        });
-
-        if (!response.ok) {
-            const errData = await response.json();
-            console.error('🔴 Gmail API Error Details:', errData);
-            throw new Error(errData.error?.message || `Gmail API ${response.status}`);
-        }
-        return { success: true };
-    } catch (err) {
-        return { success: false, error: err.message };
-    }
+async function sendEmailImmediate(to, subject, htmlContent, purpose) {
+    return await sendEmailCore(to, subject, htmlContent, 3, purpose);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -4052,6 +4054,15 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         transactionOpen = false;
 
         const order = serializeTikTokChannelOrder(inserted[0]);
+        const orderNotice = `Đơn mua kênh TikTok ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
+        createUserNotification({
+            username: user.username,
+            title: 'Đã tạo đơn mua kênh — đang chờ xử lý',
+            contentHtml: `<p>${escapeHtml(orderNotice)}</p>`,
+            contentText: orderNotice,
+            type: 'order',
+            targetUrl: '/user/history.html'
+        }).catch(error => console.error('Không thể tạo thông báo đơn TikTok:', error.message));
         notifyAdminNewTikTokOrder({
             id: order.id,
             orderCode: order.order_code,
@@ -4495,6 +4506,19 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
         );
         await client.query('COMMIT');
         transactionOpen = false;
+        const statusMessage = nextStatus === 'processing'
+            ? 'Đơn mua kênh TikTok của bạn đang được admin xử lý.'
+            : nextStatus === 'completed'
+                ? 'Đơn mua kênh TikTok của bạn đã được hoàn thành.'
+                : 'Đơn mua kênh TikTok bị từ chối và tiền đã được hoàn vào ví.';
+        await createUserNotification({
+            username: order.customer_username,
+            title: nextStatus === 'completed' ? 'Đơn hàng đã hoàn thành' : 'Cập nhật trạng thái đơn hàng',
+            contentHtml: `<p>${escapeHtml(statusMessage)}</p>`,
+            contentText: statusMessage,
+            type: 'order',
+            targetUrl: '/user/orders.html'
+        }).catch(error => console.error('Không thể tạo thông báo trạng thái đơn TikTok:', error.message));
         return res.json({ success: true, data: serializeTikTokChannelOrder(updated[0]) });
     } catch (error) {
         if (client && transactionOpen) {
@@ -4686,18 +4710,32 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         docxUploaded = false;
 
         const order = serializePressOrder(inserted[0]);
+        const orderNotice = `Đơn lên báo ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
+        createUserNotification({
+            username: user.username,
+            title: 'Đã tạo đơn lên báo — đang chờ xử lý',
+            contentHtml: `<p>${escapeHtml(orderNotice)}</p>`,
+            contentText: orderNotice,
+            type: 'order',
+            targetUrl: '/user/orders.html'
+        }).catch(error => console.error('Không thể tạo thông báo đơn lên báo:', error.message));
+
         if (TELEGRAM_ENABLED && bot && TELEGRAM_GROUP_ID) {
             const message = [
-                'ĐƠN LÊN BÁO MỚI',
-                `Mã đơn: ${order.order_code}`,
-                `Khách: ${user.full_name || user.username} (@${user.username})`,
-                `Đầu báo: ${publication.name}`,
-                `Giá: ${fmtMoney(price)}`,
-                `Tiêu đề: ${title}`,
-                `Liên hệ: ${contact}`,
-                `DOCX: ${docx ? docx.name : 'chưa đính kèm'}`
+                '🔔 <b>ĐƠN LÊN BÁO MỚI</b>',
+                `🆔 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
+                `👤 Khách: ${escapeTelegramHtml(user.full_name || user.username)} (@${escapeTelegramHtml(user.username)})`,
+                `📰 Đầu báo: ${escapeTelegramHtml(publication.name)}`,
+                `💰 Giá: <b>${fmtMoney(price)}</b>`,
+                `📝 Tiêu đề: ${escapeTelegramHtml(title)}`,
+                `📲 Liên hệ: ${escapeTelegramHtml(contact)}`,
+                `📎 DOCX: ${escapeTelegramHtml(docx ? docx.name : 'chưa đính kèm')}`,
+                '📌 Trạng thái: Chờ admin xử lý'
             ].join('\n');
-            sendOrderNotificationToGroup(message)
+            sendOrderNotificationToGroup(message, {
+                parse_mode: 'HTML',
+                reply_markup: orderInlineKeyboard('press', order.id)
+            })
                 .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
         } else if (TELEGRAM_ENABLED && !TELEGRAM_GROUP_ID) {
             console.warn(`Không gửi thông báo đơn báo chí ${order.order_code}: chưa cấu hình TELEGRAM_GROUP_ID.`);
@@ -4826,6 +4864,19 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
         );
         await client.query('COMMIT');
         transactionOpen = false;
+        const statusMessage = nextStatus === 'processing'
+            ? 'Đơn lên báo của bạn đang được admin xử lý.'
+            : nextStatus === 'published'
+                ? 'Bài viết của bạn đã được đăng.'
+                : 'Đơn lên báo bị từ chối và tiền đã được hoàn vào ví.';
+        createUserNotification({
+            username: order.customer_username,
+            title: nextStatus === 'published' ? 'Bài viết đã được đăng' : 'Cập nhật trạng thái đơn lên báo',
+            contentHtml: `<p>${escapeHtml(statusMessage)}</p>`,
+            contentText: statusMessage,
+            type: 'order',
+            targetUrl: '/user/orders.html'
+        }).catch(error => console.error('Không thể tạo thông báo trạng thái đơn lên báo:', error.message));
         return res.json({ success: true, data: serializePressOrder(updated[0]) });
     } catch (error) {
         if (client && transactionOpen) {
@@ -5585,6 +5636,19 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             {}
         );
 
+        const orderUsername = rows[0].customer_username || rows[0].username;
+        if (orderUsername) {
+            const completionNotice = `Đơn ${orderCode} đã được admin đánh dấu hoàn thành.`;
+            createUserNotification({
+                username: orderUsername,
+                title: 'Đơn hàng đã hoàn thành',
+                contentHtml: `<p>${escapeHtml(completionNotice)}</p>`,
+                contentText: completionNotice,
+                type: 'order',
+                targetUrl: '/user/orders.html'
+            }).catch(error => console.error('Không thể tạo thông báo hoàn thành đơn:', error.message));
+        }
+
         console.log(`✅ [ADMIN] ${req.admin.username} hoàn tất đơn ${orderCode}`);
         return res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.`, auditWarning });
     } catch (err) {
@@ -5675,6 +5739,18 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 { refundedAmount: paidAmount }
             );
             await client.query('COMMIT');
+            const orderUsername = order.customer_username || order.username;
+            if (orderUsername) {
+                const rejectionNotice = `Đơn ${orderCode} đã bị từ chối.${paidAmount > 0 ? ' Tiền đã được hoàn vào ví.' : ''}`;
+                createUserNotification({
+                    username: orderUsername,
+                    title: 'Cập nhật trạng thái đơn hàng',
+                    contentHtml: `<p>${escapeHtml(rejectionNotice)}</p>`,
+                    contentText: rejectionNotice,
+                    type: 'order',
+                    targetUrl: '/user/orders.html'
+                }).catch(error => console.error('Không thể tạo thông báo từ chối đơn:', error.message));
+            }
             return res.json({
                 success: true,
                 message: `Đã từ chối đơn ${orderCode}.${paidAmount > 0 ? ' Tiền đã hoàn vào ví khách.' : ''}`
@@ -5774,6 +5850,15 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 { refundedAmount: paidAmount }
             );
             await client.query('COMMIT');
+            const refundNotice = `Đơn ${orderCode} đã bị hủy và ${paidAmount.toLocaleString('vi-VN')}đ đã được hoàn vào ví.`;
+            createUserNotification({
+                username: user.username,
+                title: 'Đơn hàng đã hủy và hoàn tiền',
+                contentHtml: `<p>${escapeHtml(refundNotice)}</p>`,
+                contentText: refundNotice,
+                type: 'order',
+                targetUrl: '/user/orders.html'
+            }).catch(error => console.error('Không thể tạo thông báo hoàn tiền đơn:', error.message));
             return res.json({
                 success: true,
                 message: `Đã hoàn tiền ${paidAmount.toLocaleString('vi-VN')}đ cho đơn ${orderCode}.`
@@ -5912,6 +5997,15 @@ async function applyWalletDeposit({ orderCode, transactionId, amount, payload })
         client.release();
     }
     if (tierCheck) {
+        const depositNotice = `Nạp thành công ${amount.toLocaleString('vi-VN')}đ vào ví của bạn.`;
+        createUserNotification({
+            username: tierCheck.username,
+            title: 'Nạp tiền thành công',
+            contentHtml: `<p>${escapeHtml(depositNotice)}</p>`,
+            contentText: depositNotice,
+            type: 'account',
+            targetUrl: '/user/deposit.html'
+        }).catch(error => console.error('Không thể tạo thông báo nạp tiền:', error.message));
         setImmediate(() => checkAndSendTierUpgrade(tierCheck.username, tierCheck.history)
             .catch(error => console.error('Tier check error:', error.message)));
         return { status: 'credited' };
@@ -6238,12 +6332,14 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
                 username,
                 {}
             );
-            const user = await getUserByUsername(username);
-            if (user && user.email) {
-                queueEmail(user.email, 'Xác thực danh tính thành công - TyonCao Global Optimizer',
-                    emailTemplates.kycSuccess(user.full_name || username))
-                    .catch(err => console.error('Lỗi gửi mail KYC:', err));
-            }
+            await createUserNotification({
+                username,
+                title: 'Xác thực danh tính thành công',
+                contentHtml: '<p>Thông tin xác thực danh tính của bạn đã được duyệt.</p>',
+                contentText: 'Thông tin xác thực danh tính của bạn đã được duyệt.',
+                type: 'account',
+                targetUrl: '/user/profile.html'
+            }).catch(error => console.error('Không thể tạo thông báo duyệt KYC:', error.message));
             return res.json({ success: true, message: `Đã duyệt KYC cho ${username}`, auditWarning });
         } else {
             const { rowCount } = await pool.query(`
@@ -6263,6 +6359,14 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
                 username,
                 {}
             );
+            await createUserNotification({
+                username,
+                title: 'Hồ sơ xác thực danh tính cần cập nhật',
+                contentHtml: '<p>Hồ sơ KYC của bạn chưa được duyệt. Vui lòng kiểm tra và gửi lại thông tin.</p>',
+                contentText: 'Hồ sơ KYC của bạn chưa được duyệt. Vui lòng kiểm tra và gửi lại thông tin.',
+                type: 'account',
+                targetUrl: '/user/profile.html'
+            }).catch(error => console.error('Không thể tạo thông báo từ chối KYC:', error.message));
             return res.json({ success: true, message: `Đã từ chối và xóa dữ liệu KYC của ${username}`, auditWarning });
         }
     } catch (err) {
@@ -6388,7 +6492,8 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, async
                     </div>
                     <p style="color:#57606a;font-size:14px;">Mã có hiệu lực trong <strong>5 phút</strong>.</p>
                 </div>
-            </div>`
+            </div>`,
+                    'otp'
         );
 
         if (!mailSent) {
@@ -6627,11 +6732,14 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
 
         registerOtpStore.delete(emailKey);
 
-        queueEmail(
-            emailTrim,
-            'Chào mừng bạn đến với TyonCao Global Optimizer!',
-            emailTemplates.welcome(fullNameTrim, usernameTrim)
-        ).catch(err => console.error('Lỗi gửi mail welcome:', err));
+        createUserNotification({
+            username: usernameTrim,
+            title: 'Chào mừng bạn đến với TyonCao',
+            contentHtml: `<p>Xin chào ${escapeHtml(fullNameTrim)}. Tài khoản của bạn đã được tạo thành công.</p>`,
+            contentText: `Xin chào ${fullNameTrim}. Tài khoản của bạn đã được tạo thành công.`,
+            type: 'system',
+            targetUrl: '/user/home.html'
+        }).catch(error => console.error('Không thể tạo thông báo chào mừng:', error.message));
 
         return res.json({
             success: true,
@@ -6699,7 +6807,8 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
         const emailSent = await sendEmailImmediate(
             record.email,
             'Hướng dẫn đặt lại mật khẩu - TyonCao Global Optimizer',
-            emailTemplates.forgotPassword(user.full_name, resetUrl.href, token)
+            emailTemplates.forgotPassword(user.full_name, resetUrl.href, token),
+            'password-reset'
         );
         if (!emailSent) throw new Error('Password reset email was not accepted by the mail provider.');
 
@@ -8627,7 +8736,7 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
             });
         }
 
-        const key = `tcmmo_game_${crypto.randomBytes(32).toString('hex')}`;
+        const key = `tcmmo_apikey_${crypto.randomBytes(32).toString('hex')}`;
         const encrypted = encryptPartnerApiKey(key);
         const keyHash = crypto.createHash('sha256').update(key).digest('hex');
         const saved = await pool.query(
@@ -8983,8 +9092,8 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
         const { rows: inserted } = await client.query(
             `INSERT INTO public.automxh_api_orders
                 (username, product_id, variant_id, product_name, variant_name,
-                 link, amount, idempotency_key, request_hash)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                 link, amount, idempotency_key, request_hash, status)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending')
              RETURNING id, status, created_at`,
             [
                 user.username, productId, variantId, variant.product_name,
@@ -9015,6 +9124,17 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
         });
         await client.query('COMMIT');
         transactionOpen = false;
+
+        const orderNotice = `Đơn API AutoMXH #${inserted[0].id} đã được tạo và đang chờ admin xử lý.`;
+        createUserNotification({
+            username: user.username,
+            title: 'Đã tạo đơn API — đang chờ xử lý',
+            contentHtml: `<p>${escapeHtml(orderNotice)}</p>`,
+            contentText: orderNotice,
+            type: 'order',
+            targetUrl: '/user/ai-lap-trinh/dau-api.html'
+        }).catch(error => console.error('Không thể tạo thông báo đơn API AutoMXH:', error.message));
+
         notifyAdminNewAutoMxhOrder({
             orderId: inserted[0].id,
             username: user.username,
@@ -9403,6 +9523,19 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
         );
         await client.query('COMMIT');
         transactionOpen = false;
+        const statusMessage = nextStatus === 'processing'
+            ? 'Đơn dịch vụ của bạn đang được admin xử lý.'
+            : nextStatus === 'completed'
+                ? 'Đơn dịch vụ của bạn đã được hoàn thành.'
+                : 'Đơn dịch vụ bị từ chối và tiền đã được hoàn vào ví.';
+        await createUserNotification({
+            username: order.username,
+            title: nextStatus === 'completed' ? 'Đơn hàng đã hoàn thành' : 'Cập nhật trạng thái đơn hàng',
+            contentHtml: `<p>${escapeHtml(statusMessage)}</p>`,
+            contentText: statusMessage,
+            type: 'order',
+            targetUrl: '/user/orders.html'
+        }).catch(error => console.error('Không thể tạo thông báo trạng thái đơn AutoMXH:', error.message));
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username, req.ip, `automxh_order_${nextStatus}`,
             'automxh_api_order', orderId,
@@ -11377,7 +11510,11 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
         if (!Array.isArray(purchaseHistory)) {
             throw new Error('Lịch sử mua hàng không hợp lệ.');
         }
-        if (purchaseHistory.some(p => String(p.productId) === productId)) {
+        if (purchaseHistory.some(p =>
+            String(p.productId) === productId &&
+            (p.source === 'tyon-shop' ||
+                (!p.source && String(p.productName || '') === productName))
+        )) {
             await client.query('ROLLBACK');
             transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Bạn đã sở hữu sản phẩm này rồi!' });
@@ -11387,6 +11524,7 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
         const purchaseId = crypto.randomBytes(16).toString('hex');
         const newPurchase = {
             purchaseId,
+            source: 'tyon-shop',
             productId,
             productName,
             price: numericPrice,
@@ -11418,23 +11556,6 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
         transactionOpen = false;
         const newBalance = Number(updatedUsers[0].balance);
 
-        if (dbUser.email) {
-            const orderInfo = {
-                orderCode: `TYON${purchaseId.slice(0, 12).toUpperCase()}`,
-                customerName: dbUser.full_name || dbUser.username,
-                planName: productName,
-                amount: numericPrice,
-                paidAt: now,
-                transactionId: `BALANCE_${purchaseId}`,
-                key: `TYON-KEY-${purchaseId.slice(-6).toUpperCase()}`
-            };
-
-            queueEmail(
-                dbUser.email, 
-                'Hóa đơn mua hàng thành công - TyonCao Shop',
-                emailTemplates.purchaseInvoice(orderInfo)
-            ).catch(err => console.error('Lỗi gửi mail hóa đơn:', err));
-        }
         return res.json({
             success: true,
             message: 'Thanh toán thành công',
@@ -12198,179 +12319,11 @@ app.post('/api/admin/video-tasks/review', requireAdminToken, async (req, res) =>
 });
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 39: NOTIFICATION TEMPLATE
-   ═══════════════════════════════════════════════════════════════════════════ */
-
-function buildNotificationTemplate({ title, content, webUrl, unsubscribeUrl, username }) {
-    return `<!DOCTYPE html>
-<html lang="vi">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${escapeHtml(title)}</title>
-</head>
-<body style="margin:0;padding:0;background:#f4f6f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:32px 16px;">
-<tr><td align="center">
-  <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:14px;overflow:hidden;box-shadow:0 4px 24px rgba(15,23,42,0.08);border:1px solid #e2e8f0;">
-    <tr><td style="background:linear-gradient(135deg,#1e3a5f 0%,#2c5282 100%);padding:28px 32px;">
-      <table width="100%" cellpadding="0" cellspacing="0"><tr>
-        <td style="color:#ffffff;font-size:18px;font-weight:700;letter-spacing:1px;">TYONCAO</td>
-        <td align="right" style="color:#cbd5e1;font-size:11px;letter-spacing:1.5px;text-transform:uppercase;">Global Optimizer</td>
-      </tr></table>
-    </td></tr>
-    <tr><td style="padding:32px 32px 8px;">
-      <p style="margin:0 0 6px;font-size:11px;font-weight:600;letter-spacing:1.5px;color:#2c5282;text-transform:uppercase;">Thông báo từ hệ thống</p>
-      <h1 style="margin:0;font-size:22px;font-weight:700;color:#0f172a;line-height:1.35;">${escapeHtml(title)}</h1>
-    </td></tr>
-    <tr><td style="padding:16px 32px 8px;font-size:15px;line-height:1.75;color:#334155;">
-      <p style="margin:0 0 16px;">Xin chào <strong style="color:#0f172a;">${escapeHtml(username || 'Quý khách')}</strong>,</p>
-      <div style="color:#334155;">${content}</div>
-    </td></tr>
-    ${webUrl ? `
-    <tr><td style="padding:12px 32px 24px;" align="center">
-      <a href="${escapeHtml(webUrl)}" style="display:inline-block;padding:13px 36px;background:linear-gradient(135deg,#1e3a5f,#2c5282);color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;border-radius:10px;letter-spacing:0.3px;">Truy cập website</a>
-    </td></tr>` : ''}
-    <tr><td style="padding:8px 32px 24px;font-size:14px;line-height:1.7;color:#475569;">
-      <p style="margin:0;">Trân trọng,</p>
-      <p style="margin:4px 0 0;font-weight:700;color:#0f172a;">Đội ngũ TyonCao Global Optimizer</p>
-    </td></tr>
-    <tr><td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:20px 32px;text-align:center;font-size:12px;line-height:1.6;color:#64748b;">
-      <p style="margin:0 0 6px;">Email này được gửi từ hệ thống TyonCao.</p>
-      <p style="margin:0 0 6px;">TYONCGO247 · (+84) 97 8568 965 · tyonoptimizer.infinityfreeapp.com</p>
-      <p style="margin:8px 0 0;font-size:11px;">
-        <a href="${escapeHtml(unsubscribeUrl)}" style="color:#94a3b8;text-decoration:underline;">Hủy nhận thông báo</a>
-        &nbsp;·&nbsp; © ${new Date().getFullYear()} TyonCao. All rights reserved.
-      </p>
-    </td></tr>
-  </table>
-</td></tr>
-</table>
-</body>
-</html>`;
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 40: PROCESS NOTIFICATION QUEUE
-   ═══════════════════════════════════════════════════════════════════════════ */
-
-async function processNotificationQueue(notificationId) {
-    if (isSendingNotification) {
-        console.log('⚠️ Notification worker đang bận, skip');
-        return;
-    }
-    isSendingNotification = true;
-
-    try {
-        await pool.query(
-            `UPDATE notifications SET status='sending' WHERE id=$1`,
-            [notificationId]
-        );
-
-        // ✅ FIX: Dùng đúng cột email_status
-        const { rows: recipients } = await pool.query(
-            `SELECT * FROM notification_recipients 
-             WHERE notification_id=$1 AND email_status='pending'`,
-            [notificationId]
-        );
-
-        const { rows: notifRows } = await pool.query(
-            'SELECT * FROM notifications WHERE id=$1', [notificationId]
-        );
-        if (notifRows.length === 0) throw new Error('Notification not found');
-        const notif = notifRows[0];
-
-        const baseUrl = process.env.BASE_URL || 'https://buyoptimizertyoncao.onrender.com';
-        const webUrl = process.env.FRONTEND_URL || 'https://tyonoptimizer.infinityfreeapp.com';
-
-        let sent = 0, failed = 0;
-
-        for (const r of recipients) {
-            try {
-                const unsubscribeToken = crypto
-                    .createHmac('sha256', JWT_SECRET)
-                    .update(r.email.toLowerCase())
-                    .digest('hex')
-                    .slice(0, 32);
-                const unsubscribeUrl = `${baseUrl}/api/unsubscribe?token=${unsubscribeToken}&email=${encodeURIComponent(r.email)}`;
-
-                const html = buildNotificationTemplate({
-                    title: notif.title,
-                    content: notif.content_html,
-                    webUrl,
-                    unsubscribeUrl,
-                    username: r.username
-                });
-
-                const messageId = crypto.randomBytes(16).toString('hex');
-
-                const result = await sendNotificationEmail({
-                    to: r.email,
-                    subject: notif.subject,
-                    htmlContent: html,
-                    textContent: notif.content_text || stripHtml(notif.content_html),
-                    messageId,
-                    unsubscribeUrl
-                });
-
-                if (result.success) {
-                    // ✅ FIX: Dùng email_status='sent'
-                    await pool.query(
-                        `UPDATE notification_recipients SET email_status='sent', sent_at=NOW() WHERE id=$1`,
-                        [r.id]
-                    );
-                    sent++;
-                } else {
-                    // ✅ FIX: Dùng email_status='failed'
-                    await pool.query(
-                        `UPDATE notification_recipients SET email_status='failed', error_message=$1 WHERE id=$2`,
-                        [result.error, r.id]
-                    );
-                    failed++;
-                }
-
-                const delay = 3000 + Math.random() * 3000;
-                await new Promise(res => setTimeout(res, delay));
-
-            } catch (err) {
-                // ✅ FIX: Dùng email_status='failed'
-                await pool.query(
-                    `UPDATE notification_recipients SET email_status='failed', error_message=$1 WHERE id=$2`,
-                    [err.message, r.id]
-                );
-                failed++;
-     
-                if (String(err.message).includes('quota') || String(err.message).includes('rate')) {
-                    await new Promise(res => setTimeout(res, 60000));
-                }
-            }
-        }
-
-        await pool.query(
-            `UPDATE notifications 
-             SET status='completed', total_sent=$1, total_failed=$2, completed_at=NOW() 
-             WHERE id=$3`,
-            [sent, failed, notificationId]
-        );
-
-        console.log(`✅ Notification #${notificationId}: ${sent} sent, ${failed} failed`);
-    } catch (err) {
-        console.error(`❌ Notification #${notificationId} error:`, err.message);
-        await pool.query(
-            `UPDATE notifications SET status='failed', completed_at=NOW() WHERE id=$1`,
-            [notificationId]
-        ).catch(() => {});
-    } finally {
-        isSendingNotification = false;
-    }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 41: ADMIN NOTIFICATIONS SEND/LIST/DETAIL
+   SECTION 39: ADMIN NOTIFICATIONS SEND/LIST/DETAIL
    ═══════════════════════════════════════════════════════════════════════════ */
 
 app.post('/api/admin/notifications/send', requireAdminToken, async (req, res) => {
-    const { pin, title, subject, content, targetType = 'all', usernames = [], type = 'all' } = req.body;
+    const { pin, title, subject, content, targetType = 'all', usernames = [] } = req.body;
 
     if (!verifyPin(pin)) {
         return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
@@ -12398,32 +12351,27 @@ app.post('/api/admin/notifications/send', requireAdminToken, async (req, res) =>
             if (cleanUsernames.length === 0) throw new Error('Danh sách username không hợp lệ');
 
             const { rows } = await client.query(
-                `SELECT username, full_name, email FROM users 
-                 WHERE LOWER(username) = ANY($1::text[]) AND email IS NOT NULL AND email <> ''`,
+                `SELECT username, email FROM users 
+                 WHERE LOWER(username) = ANY($1::text[])`,
                 [cleanUsernames]
             );
             recipients = rows;
         } else {
             const { rows } = await client.query(
-                `SELECT username, full_name, email FROM users WHERE email IS NOT NULL AND email <> ''`
+                `SELECT username, email FROM users`
             );
             recipients = rows;
         }
 
-        const { rows: unsubRows } = await client.query('SELECT LOWER(email) AS email FROM email_unsubscribes');
-        const unsubSet = new Set(unsubRows.map(r => r.email));
-        const beforeCount = recipients.length;
-        recipients = recipients.filter(r => !unsubSet.has(r.email.toLowerCase()));
-
-        const seenEmails = new Set();
+        const seenUsernames = new Set();
         const finalRecipients = recipients.filter(r => {
-            if (!r.username || !r.email) return false;
+            if (!r.username) return false;
             const cleanUsername = String(r.username).trim().normalize('NFC');
-            const cleanEmail = String(r.email).trim().toLowerCase().normalize('NFC');
-            if (!cleanUsername || !cleanEmail || seenEmails.has(cleanEmail)) return false;
-            seenEmails.add(cleanEmail);
+            const normalizedUsername = cleanUsername.toLowerCase();
+            if (!cleanUsername || seenUsernames.has(normalizedUsername)) return false;
+            seenUsernames.add(normalizedUsername);
             r.username = cleanUsername;
-            r.email = cleanEmail;
+            r.email = String(r.email || '').trim().toLowerCase().normalize('NFC');
             return true;
         });
 
@@ -12436,8 +12384,9 @@ app.post('/api/admin/notifications/send', requireAdminToken, async (req, res) =>
 
         const { rows: notifInsert } = await client.query(
             `INSERT INTO notifications 
-             (title, subject, content_html, content_text, target_type, target_usernames, sent_by, total_recipients, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending') RETURNING id`,
+             (title, subject, content_html, content_text, target_type, target_usernames,
+              sent_by, total_recipients, total_sent, status, type)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, 'completed', 'system') RETURNING id`,
             [
                 finalTitle, finalSubject, finalContent, contentText, targetType,
                 targetType === 'specific' ? usernames : null,
@@ -12452,41 +12401,27 @@ app.post('/api/admin/notifications/send', requireAdminToken, async (req, res) =>
             await client.query(
                 `INSERT INTO notification_recipients 
                  (notification_id, username, email, read_status, email_status) 
-                 VALUES ($1::int, $2::text, $3::text, 'unread'::varchar, 'pending'::varchar)`,
+                 VALUES ($1::int, $2::text, $3::text, 'unread'::varchar, 'no_email'::varchar)`,
                 [notifId, String(r.username).trim(), String(r.email).trim()]
             );
             insertedCount++;
         }
         console.log(`📝 [Notification] Đã insert ${insertedCount}/${finalRecipients.length} người nhận`);
 
-        if (type === 'email' || type === 'all') {
-            await client.query(`UPDATE notifications SET status = 'sending' WHERE id = $1`, [notifId]);
-            await client.query('COMMIT');
-            setImmediate(() => processNotificationQueue(notifId));
-            console.log(`📧 [Notification] Đã COMMIT & xếp hàng gửi Email #${notifId}`);
-        } else {
-            await client.query(
-                `UPDATE notifications SET status = 'completed', total_sent = $1, completed_at = NOW() WHERE id = $2`,
-                [finalRecipients.length, notifId]
-            );
-            await client.query(
-                `UPDATE notification_recipients SET email_status = 'no_email' WHERE notification_id = $1`,
-                [notifId]
-            );
-            await client.query('COMMIT');
-            console.log(`💻 [Notification] Đã COMMIT thông báo Hệ thống #${notifId}`);
-        }
+        await client.query(
+            `UPDATE notifications SET completed_at = NOW() WHERE id = $1`,
+            [notifId]
+        );
+        await client.query('COMMIT');
+        console.log(`💻 [Notification] Đã lưu thông báo hệ thống #${notifId}`);
 
         const elapsed = Date.now() - startTime;
         res.json({
             success: true,
             notificationId: notifId,
             totalRecipients: finalRecipients.length,
-            filteredUnsubscribed: beforeCount - finalRecipients.length,
             elapsedMs: elapsed,
-            message: (type === 'email' || type === 'all')
-                ? `✅ Đã gửi tới ${finalRecipients.length} người (đang xử lý nền).`
-                : `✅ Đã lưu thông báo Hệ thống cho ${finalRecipients.length} người.`
+            message: `Đã lưu thông báo hệ thống cho ${finalRecipients.length} người dùng.`
         });
 
     } catch (err) {
@@ -12565,41 +12500,10 @@ app.post('/api/admin/notifications/detail', requireAdminToken, async (req, res) 
 });
 
 app.post('/api/admin/notifications/test', requireAdminToken, async (req, res) => {
-    try {
-        const { pin, toEmail, title, subject, content } = req.body;
-        if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'PIN sai' });
-        if (!isValidEmail(toEmail)) return res.status(400).json({ success: false, error: 'Email không hợp lệ' });
-
-        const unsubscribeToken = crypto.createHmac('sha256', JWT_SECRET)
-            .update(toEmail.toLowerCase()).digest('hex').slice(0, 32);
-        const baseUrl = process.env.BASE_URL || 'https://buyoptimizertyoncao.onrender.com';
-        const unsubscribeUrl = `${baseUrl}/api/unsubscribe?token=${unsubscribeToken}&email=${encodeURIComponent(toEmail)}`;
-
-        const html = buildNotificationTemplate({
-            title: title || 'Test thông báo',
-            content: content || '<p>Đây là email test.</p>',
-            webUrl: process.env.FRONTEND_URL,
-            unsubscribeUrl,
-            username: 'Test User'
-        });
-
-        const result = await sendNotificationEmail({
-            to: toEmail,
-            subject: (subject || 'Test') + ' [TEST]',
-            htmlContent: html,
-            textContent: stripHtml(content || 'Test'),
-            messageId: crypto.randomBytes(16).toString('hex'),
-            unsubscribeUrl
-        });
-
-        if (result.success) {
-            res.json({ success: true, message: `Đã gửi test tới ${toEmail}` });
-        } else {
-            res.status(500).json({ success: false, error: result.error });
-        }
-    } catch (err) {
-        res.status(500).json({ success: false, error: err.message });
-    }
+    return res.status(410).json({
+        success: false,
+        error: 'Đã tắt email hệ thống. Email chỉ còn dùng cho OTP và khôi phục mật khẩu.'
+    });
 });
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -12867,26 +12771,6 @@ app.post('/api/admin/band-user-warning', requireAdminToken, async (req, res) => 
             type: 'band_warning',
             bandId
         });
-
-        if (dbUser.email) {
-            try {
-                await sendEmailImmediate(
-                    dbUser.email,
-                    '⚠️ Cảnh báo: Tài khoản của bạn sẽ bị khóa sau 7 ngày',
-                    `<div style="font-family: system-ui, sans-serif; line-height: 1.7; padding: 20px;">
-                        <h2 style="color: #ef4444;">⚠️ CẢNH BÁO VI PHẠM</h2>
-                        <p>Xin chào <strong>${escapeHtml(username)}</strong>,</p>
-                        <p>Tài khoản của bạn <strong style="color: #ef4444;">sẽ bị BAND sau 7 ngày</strong> vì vi phạm chính sách.</p>
-                        <p><strong>Lý do:</strong> ${escapeHtml(reason.trim())}</p>
-                        <p>Bạn có thể đăng nhập vào website để <strong>kháng cáo</strong>.</p>
-                        <p><strong>Hạn chót:</strong> ${new Date(scheduledBandAt).toLocaleString('vi-VN')}</p>
-                        <p>Xin cảm ơn!</p>
-                    </div>`
-                );
-            } catch (mailErr) {
-                console.error('Send band warning email error:', mailErr.message);
-            }
-        }
 
         console.log(`🚫 [BAND] Admin ${req.admin.username} đã cảnh báo band ${username}, sẽ khóa lúc ${new Date(scheduledBandAt).toLocaleString('vi-VN')}`);
 
