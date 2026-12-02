@@ -30,15 +30,19 @@ const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
 const TELEGRAM_BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || '').trim();
 const TELEGRAM_ENABLED = !!(TELEGRAM_BOT_TOKEN && TELEGRAM_WEBHOOK_SECRET && TELEGRAM_BOT_USERNAME);
-const { Telegraf, Markup } = require('telegraf');
+const { Telegraf } = require('telegraf');
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_ID  = process.env.TELEGRAM_ADMIN_ID;
+const TELEGRAM_GROUP_ID = (process.env.TELEGRAM_GROUP_ID || '').trim();
 const ADMIN_PIN = process.env.ADMIN_PIN;
 const API_BASE  = process.env.API_BASE || `http://localhost:${process.env.PORT || 3000}`;
 
 if (!BOT_TOKEN || !ADMIN_ID) {
   console.warn('⚠️ Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_ADMIN_ID — bot tắt');
+}
+if (BOT_TOKEN && !TELEGRAM_GROUP_ID) {
+  console.warn('⚠️ Thiếu TELEGRAM_GROUP_ID — bot sẽ không gửi thông báo đơn hàng');
 }
 
 let bot;
@@ -92,27 +96,30 @@ function escapeTelegramHtml(value) {
     .replace(/>/g, '&gt;');
 }
 
+async function sendOrderNotificationToGroup(text, options = {}) {
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+    console.warn('[TG] Bỏ qua thông báo đơn hàng: chưa cấu hình TELEGRAM_GROUP_ID.');
+    return null;
+  }
+  return bot.telegram.sendMessage(TELEGRAM_GROUP_ID, text, options);
+}
+
 async function notifyAdminNewPaidOrder(order) {
-  if (!BOT_TOKEN || !ADMIN_ID) return false;
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+    console.warn(`[TG] Không thể báo đơn ${order.orderCode}: chưa cấu hình TELEGRAM_GROUP_ID.`);
+    return false;
+  }
 
   const text = [
-    '🔔 <b>ĐƠN MỚI ĐÃ THANH TOÁN</b>',
+    '🔔 <b>ĐƠN HÀNG ĐÃ THANH TOÁN ĐỦ</b>',
     '',
-    `📦 Mã đơn: <code>${order.orderCode}</code>`,
-    `👤 Khách: ${order.customerName || order.customerUsername || 'N/A'}`,
-    `📱 SĐT: ${order.customerPhone || 'N/A'}`,
+    `📦 Mã đơn: <code>${escapeTelegramHtml(order.orderCode)}</code>`,
+    `👤 Khách: ${escapeTelegramHtml(order.customerName || order.customerUsername || 'N/A')}`,
+    `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customerPhone || 'N/A')}`,
     `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
-    `🎯 Gói: ${order.planName || order.plan || 'N/A'}`,
-    order.remoteTool ? `🖥️ ${order.remoteTool}: <code>${order.remoteId}</code> / <code>${order.remotePass}</code>` : '',
+    `🎯 Gói: ${escapeTelegramHtml(order.planName || order.plan || 'N/A')}`,
     `⏰ ${new Date(order.paidAt || Date.now()).toLocaleString('vi-VN')}`
   ].filter(Boolean).join('\n');
-
-  const keyboard = Markup.inlineKeyboard([
-    [
-      Markup.button.callback('✅ Hoàn thành', `complete:${order.orderCode}`),
-      Markup.button.callback('❌ Từ chối', `reject:${order.orderCode}`)
-    ]
-  ]);
 
   try {
     await recordOrderTelegramDelivery(order.orderCode, 'sending', 'system');
@@ -122,10 +129,7 @@ async function notifyAdminNewPaidOrder(order) {
 
   let sentMessage;
   try {
-    sentMessage = await bot.telegram.sendMessage(ADMIN_ID, text, {
-      parse_mode: 'HTML',
-      reply_markup: keyboard.reply_markup
-    });
+    sentMessage = await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
   } catch (error) {
     try {
       await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, error.message);
@@ -141,12 +145,15 @@ async function notifyAdminNewPaidOrder(order) {
   } catch (error) {
     console.error(`[TG] Đã gửi đơn ${order.orderCode} nhưng không thể lưu trạng thái:`, error.message);
   }
-  console.log(`[TG] Đã báo admin đơn ${order.orderCode}`);
+  console.log(`[TG] Đã báo nhóm đơn ${order.orderCode}`);
   return true;
 }
 
 async function notifyAdminNewAutoMxhOrder(order) {
-  if (!BOT_TOKEN || !ADMIN_ID) return;
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+    console.warn(`[TG] Không thể báo đơn API AutoMXH #${order.orderId}: chưa cấu hình TELEGRAM_GROUP_ID.`);
+    return;
+  }
   const text = [
     '🔔 <b>ĐƠN API AUTOMXH MỚI</b>',
     '',
@@ -158,26 +165,19 @@ async function notifyAdminNewAutoMxhOrder(order) {
     '📌 Trạng thái: Chờ xử lý · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
-  const keyboard = Markup.inlineKeyboard([
-    [Markup.button.callback('🚀 Nhận xử lý', `ax:processing:${order.orderId}`)],
-    [
-      Markup.button.callback('✅ Done kèo', `ax:completed:${order.orderId}`),
-      Markup.button.callback('❌ Hủy + hoàn tiền', `ax:rejected:${order.orderId}`)
-    ]
-  ]);
   try {
-    await bot.telegram.sendMessage(ADMIN_ID, text, {
-      parse_mode: 'HTML',
-      reply_markup: keyboard.reply_markup
-    });
-    console.log(`[TG] Đã báo admin đơn API AutoMXH #${order.orderId}`);
+    await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+    console.log(`[TG] Đã báo nhóm đơn API AutoMXH #${order.orderId}`);
   } catch (error) {
     console.error('[TG] Lỗi gửi thông báo đơn API AutoMXH:', error.message);
   }
 }
 
 async function notifyAdminNewTikTokOrder(order) {
-  if (!BOT_TOKEN || !ADMIN_ID) return;
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+    console.warn(`[TG] Không thể báo đơn TikTok ${order.orderCode}: chưa cấu hình TELEGRAM_GROUP_ID.`);
+    return;
+  }
   const text = [
     '🔔 <b>ĐƠN MUA KÊNH TIKTOK MỚI</b>',
     '',
@@ -188,19 +188,9 @@ async function notifyAdminNewTikTokOrder(order) {
     '📌 Trạng thái: Chờ xử lý · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
-  const keyboard = Markup.inlineKeyboard([
-    [Markup.button.callback('🚀 Nhận xử lý', `tk:processing:${order.id}`)],
-    [
-      Markup.button.callback('✅ Done kèo', `tk:completed:${order.id}`),
-      Markup.button.callback('❌ Hủy + hoàn tiền', `tk:rejected:${order.id}`)
-    ]
-  ]);
   try {
-    await bot.telegram.sendMessage(ADMIN_ID, text, {
-      parse_mode: 'HTML',
-      reply_markup: keyboard.reply_markup
-    });
-    console.log(`[TG] Đã báo admin đơn TikTok ${order.orderCode}`);
+    await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+    console.log(`[TG] Đã báo nhóm đơn TikTok ${order.orderCode}`);
   } catch (error) {
     console.error('[TG] Lỗi gửi thông báo đơn TikTok:', error.message);
   }
@@ -212,7 +202,8 @@ bot.start(async (ctx) => {
   }
   await ctx.reply(
     '👑 <b>TYON Admin Bot</b>\n\n' +
-    'Bot sẽ tự động thông báo khi có đơn dịch vụ mới chờ xử lý.\n\n' +
+    'Thông báo đơn đã thanh toán đủ được gửi vào nhóm Telegram.\n' +
+    'Quản lý trạng thái đơn trên trang quản trị; không nhập PIN trong nhóm.\n\n' +
     'Lệnh:\n' +
     '/pending — Xem đơn đang chờ\n' +
     '/help — Trợ giúp',
@@ -224,9 +215,9 @@ bot.help(async (ctx) => {
   if (!isAdmin(ctx.from.id)) return;
   await ctx.reply(
     '📖 <b>Hướng dẫn:</b>\n\n' +
-    '• Khi có đơn mới → bot tự gửi tin nhắn\n' +
-    '• Bấm 🚀 Nhận xử lý, ✅ Hoàn thành hoặc ❌ Hủy/hoàn tiền\n' +
-    '• Nhập mã PIN admin để xác nhận\n\n' +
+    '• Bot chỉ gửi thông báo đơn đã thanh toán đủ vào nhóm Telegram\n' +
+    '• Quản lý đơn trong trang quản trị\n' +
+    '• Không gửi mã PIN trong nhóm chat\n\n' +
     '/pending — Xem đơn chờ xử lý',
     { parse_mode: 'HTML' }
   );
@@ -248,7 +239,7 @@ bot.command('pending', async (ctx) => {
   try {
     const data = await callApi('/api/admin/orders');
     const pending = (data.orders || []).filter(o =>
-      o.status === 'paid' || o.status === 'pending'
+      o.status === 'paid' && Number(o.paidAmount) >= Number(o.amount)
     );
 
     if (pending.length === 0) {
@@ -274,6 +265,9 @@ bot.action(/^(complete|reject):(.+)$/, async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
     return ctx.answerCbQuery('⛔ Bạn không có quyền.');
   }
+  if (ctx.chat.type !== 'private') {
+    return ctx.answerCbQuery('Vui lòng xử lý đơn trên trang quản trị; không nhập PIN trong nhóm.');
+  }
 
   const [, action, orderCode] = ctx.match;
   pendingActions.set(ctx.from.id, { action, orderCode });
@@ -288,6 +282,9 @@ bot.action(/^(complete|reject):(.+)$/, async (ctx) => {
 
 bot.action(/^ax:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
   if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+  if (ctx.chat.type !== 'private') {
+    return ctx.answerCbQuery('Vui lòng xử lý đơn trên trang quản trị; không nhập PIN trong nhóm.');
+  }
   const [, action, orderId] = ctx.match;
   pendingActions.set(ctx.from.id, { action, orderId, orderType: 'automxh' });
   await ctx.answerCbQuery();
@@ -299,6 +296,9 @@ bot.action(/^ax:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
 
 bot.action(/^tk:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
   if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+  if (ctx.chat.type !== 'private') {
+    return ctx.answerCbQuery('Vui lòng xử lý đơn trên trang quản trị; không nhập PIN trong nhóm.');
+  }
   const [, action, orderId] = ctx.match;
   pendingActions.set(ctx.from.id, { action, orderId, orderType: 'tiktok' });
   await ctx.answerCbQuery();
@@ -397,7 +397,7 @@ const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
 const REGISTRATION_DAILY_ACCOUNT_LIMIT = 5;
-const RESET_OTP_TTL_MS = 15 * 60 * 1000;
+const PASSWORD_RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 const TG_OTP_TTL_MS = 5 * 60 * 1000;
 const TG_OTP_MAX_ATTEMPTS = 5;
@@ -415,7 +415,7 @@ const TIER_CONFIG = {
         minDeposit: 0,
         benefits: [
             'Mở toàn bộ module cơ bản',
-            'Hỗ trợ qua WhatsApp/Zalo 24/7',
+            'Hỗ trợ qua Telegram/Zalo 24/7',
             'Truy cập shop file cơ bản'
         ]
     },
@@ -452,7 +452,7 @@ const TIER_CONFIG = {
             'Ưu tiên duyệt bài/forum',
             'Badge "Gold" hiển thị nổi bật với viền vàng',
             'Tỉ tệ thưởng Voucher',
-            'Hỗ trợ qua kênh riêng Telegram/Zalo/WhatsApp'
+            'Hỗ trợ qua kênh riêng Telegram/Zalo'
         ]
     },
     Diamond: {
@@ -770,7 +770,7 @@ async function writeStorage(data, { strictGist = false } = {}) {
 
 const telegramOtpStore = new Map();
 const registerOtpStore = new Map();
-const otpStore = new Map();
+const passwordResetTokens = new Map();
 const emailQueue = [];
 let isProcessingQueue = false;
 let isSendingNotification = false;
@@ -783,8 +783,8 @@ setInterval(() => {
     for (const [k, v] of registerOtpStore.entries()) {
         if (now > v.expiresAt) registerOtpStore.delete(k);
     }
-    for (const [k, v] of otpStore.entries()) {
-        if (now > v.expiresAt) otpStore.delete(k);
+    for (const [k, v] of passwordResetTokens.entries()) {
+        if (now > v.expiresAt) passwordResetTokens.delete(k);
     }
 }, 5 * 60 * 1000).unref();
 
@@ -807,6 +807,10 @@ function isValidUsername(username) {
 function escapeHtml(s) {
     if (s == null) return '';
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+}
+
+function hashPasswordResetToken(token) {
+    return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
 function escapeHtmlTg(s) {
@@ -1217,6 +1221,27 @@ async function initTuTienCheckinHistory() {
                 checkin_date DATE NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (username, checkin_date)
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS user_cultivation_daily_missions (
+                username VARCHAR(100) NOT NULL,
+                mission_date DATE NOT NULL,
+                bonus_awarded BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (username, mission_date)
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS user_cultivation_reward_events (
+                id BIGSERIAL PRIMARY KEY,
+                username VARCHAR(100) NOT NULL,
+                event_type VARCHAR(40) NOT NULL,
+                event_key VARCHAR(160) NOT NULL,
+                points INTEGER NOT NULL CHECK (points > 0),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (event_key)
             )
         `);
     } catch (error) {
@@ -1844,7 +1869,7 @@ const emailTemplates = {
               <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 32px;">
                 <tr>
                   <td align="center" style="border-radius:50px; background:linear-gradient(135deg, #0e7490 0%, #0891b2 100%);">
-                    <a href="https://api.whatsapp.com/send/?phone=84978568965" style="display:inline-block; padding:14px 40px; color:#ffffff; font-size:14px; font-weight:600; text-decoration:none; border-radius:50px;">Liên hệ Chuyên viên</a>
+                    <a href="https://t.me/tyoncao_support" style="display:inline-block; padding:14px 40px; color:#ffffff; font-size:14px; font-weight:600; text-decoration:none; border-radius:50px;">Liên hệ qua Telegram</a>
                   </td>
                 </tr>
               </table>
@@ -1978,46 +2003,35 @@ const emailTemplates = {
 </html>
 `,
 
-    forgotPassword: (fullName, otp) => `
+    forgotPassword: (fullName, resetUrl, token) => `
 <!DOCTYPE html>
 <html lang="vi">
-<head><meta charset="UTF-8"><title>Đặt lại mật khẩu</title></head>
-<body style="margin:0; padding:0; background-color:#eef2f7; font-family: 'Segoe UI', Arial, sans-serif;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#eef2f7; padding:40px 16px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px; width:100%; background:#ffffff; border-radius:16px; overflow:hidden;">
-          <tr>
-            <td style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #e67e22 200%); padding:36px 40px; text-align:center;">
-              <h1 style="margin:0; color:#ffffff; font-size:22px; font-weight:700;">TYONCAO <span style="color:#e67e22;">GLOBAL</span> OPTIMIZER</h1>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:44px 40px 20px;">
-              <h2 style="margin:0 0 12px; color:#0f172a; font-size:22px; font-weight:700; text-align:center;">Yêu cầu đặt lại mật khẩu</h2>
-              <p style="margin:0 0 8px; color:#334155; font-size:15px;">Xin chào <strong>${fullName}</strong>,</p>
-              <p style="margin:0 0 24px; color:#334155; font-size:14px;">Vui lòng sử dụng mã xác thực bên dưới. Mã có hiệu lực trong <strong style="color:#e67e22;">15 phút</strong>.</p>
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
-                <tr>
-                  <td align="center">
-                    <div style="display:inline-block; background: linear-gradient(135deg, #fef5e7 0%, #fde8c4 100%); border:1px solid #f5c98a; border-radius:12px; padding:22px 40px;">
-                      <div style="font-size:11px; color:#b45309; letter-spacing:2.5px; font-weight:600; text-transform:uppercase;">Mã xác thực</div>
-                      <div style="font-size:38px; font-weight:800; letter-spacing:10px; color:#c2620a; font-family:'Courier New', monospace;">${otp}</div>
-                    </div>
-                  </td>
-                </tr>
-              </table>
-              <p style="margin:0; color:#0f172a; font-size:14px; font-weight:700;">Đội ngũ TyonCao Global Optimizer</p>
-            </td>
-          </tr>
-          <tr>
-            <td style="background:#f8fafc; border-top:1px solid #e2e8f0; padding:24px 40px; text-align:center;">
-              <p style="margin:0; color:#cbd5e1; font-size:11px;">© ${new Date().getFullYear()} TyonCao Global Optimizer</p>
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Đặt lại mật khẩu</title></head>
+<body style="margin:0;padding:0;background:#f4f7fb;font-family:Arial,Helvetica,sans-serif;color:#14213d;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f7fb;padding:36px 12px;">
+    <tr><td align="center">
+      <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="width:100%;max-width:560px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+        <tr><td style="padding:28px 24px;background:linear-gradient(120deg,#13234a,#2459de);color:#fff;">
+          <div style="font-size:11px;font-weight:700;letter-spacing:2px;text-transform:uppercase;">Password reset</div>
+          <h1 style="margin:8px 0 0;font-size:25px;line-height:1.25;">Đặt lại mật khẩu</h1>
+        </td></tr>
+        <tr><td style="padding:28px 24px 20px;font-size:14px;line-height:1.7;">
+          <p style="margin:0 0 12px;">Xin chào <strong>${escapeHtml(fullName || 'bạn')}</strong>,</p>
+          <p style="margin:0 0 18px;">Bạn vừa yêu cầu đặt lại mật khẩu cho tài khoản <strong>TYONCAOMMO.VN</strong>. Liên kết có hiệu lực trong 15 phút.</p>
+          <p style="margin:0 0 22px;"><a href="${escapeHtml(resetUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9px;background:#2563eb;color:#fff;text-decoration:none;font-weight:700;">Mở trang đặt lại mật khẩu</a></p>
+          <div style="padding:14px;border:1px solid #e2e8f0;border-radius:11px;background:#f8fafc;">
+            <div style="margin-bottom:7px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">LINK TRỰC TIẾP</div>
+            <a href="${escapeHtml(resetUrl)}" style="color:#2563eb;word-break:break-all;font-size:12px;">${escapeHtml(resetUrl)}</a>
+          </div>
+          <div style="margin-top:12px;padding:14px;border:1px solid #e2e8f0;border-radius:11px;background:#f8fafc;">
+            <div style="margin-bottom:7px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">TOKEN THỦ CÔNG</div>
+            <code style="font-size:13px;word-break:break-all;color:#14213d;">${escapeHtml(token)}</code>
+          </div>
+          <p style="margin:20px 0 0;color:#64748b;font-size:12px;">Nếu bạn không yêu cầu thao tác này, hãy bỏ qua email này.</p>
+        </td></tr>
+        <tr><td style="padding:18px 24px;border-top:1px solid #e2e8f0;text-align:center;color:#94a3b8;font-size:11px;">© ${new Date().getFullYear()} TyonCao Global Optimizer</td></tr>
+      </table>
+    </td></tr>
   </table>
 </body>
 </html>
@@ -2100,6 +2114,20 @@ const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, max: 5, skipSuccessfulRequests: true,
     message: { error: 'Sai mật khẩu quá 5 lần. Vui lòng thử lại sau 15 phút.' }
 });
+const passwordResetRequestLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Quá nhiều yêu cầu khôi phục mật khẩu. Vui lòng thử lại sau.' }
+});
+const passwordResetApplyLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Quá nhiều lần thử đặt mật khẩu. Vui lòng thử lại sau.' }
+});
 const registrationOtpLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 5,
@@ -2177,7 +2205,7 @@ app.use('/api/', globalLimiter);
 const CORS_ALLOWED_ORIGINS = [
     FRONTEND_URL,
     'https://buyoptimizertc.infinityfreeapp.com',
-    'https://tyoncaommotesting.vercel.app',
+    'https://tcgmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
@@ -2194,7 +2222,7 @@ app.use(cors({
     origin: CORS_ALLOWED_ORIGINS,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key']
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Idempotency-Key']
 }));
 
 app.use((req, res, next) => {
@@ -3200,12 +3228,22 @@ const PCMB_ORDER_PLANS = Object.freeze({
     pro: Object.freeze({ name: 'TỐI ƯU CHUYÊN SÂU', amount: 550000 })
 });
 
-app.post('/api/create-order', requireUserSession, requireActiveUser, async (req, res) => {
+const PCMB_ORDER_OPTIONS = Object.freeze({
+    default: Object.freeze({ name: 'Mặc định', extras: Object.freeze({ basic: 0, advanced: 0, pro: 0 }) }),
+    tool: Object.freeze({ name: 'Kèm tool', extras: Object.freeze({ basic: 50000, advanced: 100000, pro: 150000 }) }),
+    tutorial: Object.freeze({ name: 'Kèm tool + TUT/HDSD', extras: Object.freeze({ basic: 75000, advanced: 150000, pro: 200000 }) })
+});
+
+async function createPcmbOrder(req, res) {
+    let client;
+    let transactionOpen = false;
     try {
-        const { 
-            plan, customerName,
-            customerUsername, customerPhone, remoteTool, remoteId, remotePass 
-        } = req.body;
+        const { plan } = req.body || {};
+        const packageOption = String((req.body && req.body.packageOption) || 'default');
+        const customerPhone = String((req.body && req.body.customerPhone) || '').trim();
+        const remoteTool = String((req.body && req.body.remoteTool) || '').trim();
+        const remoteId = String((req.body && req.body.remoteId) || '').trim();
+        const remotePass = String((req.body && req.body.remotePass) || '').trim();
 
         const selectedPlan = typeof plan === 'string' && Object.prototype.hasOwnProperty.call(PCMB_ORDER_PLANS, plan)
             ? PCMB_ORDER_PLANS[plan]
@@ -3213,17 +3251,27 @@ app.post('/api/create-order', requireUserSession, requireActiveUser, async (req,
         if (!selectedPlan) {
             return res.status(400).json({ success: false, error: 'Gói dịch vụ không hợp lệ' });
         }
+        const selectedOption = Object.prototype.hasOwnProperty.call(PCMB_ORDER_OPTIONS, packageOption)
+            ? PCMB_ORDER_OPTIONS[packageOption]
+            : null;
+        if (!selectedOption) {
+            return res.status(400).json({ success: false, error: 'Tùy chọn gói không hợp lệ' });
+        }
+        const optionExtra = selectedOption.extras[plan];
+        if (!Number.isSafeInteger(optionExtra) || optionExtra < 0) {
+            return res.status(400).json({ success: false, error: 'Tùy chọn gói không hợp lệ' });
+        }
+        const totalAmount = selectedPlan.amount + optionExtra;
+        const planName = `${selectedPlan.name} · ${selectedOption.name}`;
 
-        if (!customerUsername || !customerPhone || !remoteTool || !remoteId || !remotePass) {
+        if (!customerPhone || !remoteTool || !remoteId || !remotePass) {
             return res.status(400).json({ success: false, error: 'Thiếu thông tin đơn hàng' });
         }
-        if (String(customerUsername).trim().toLowerCase() !== req.username.toLowerCase()) {
-            return res.status(403).json({ success: false, error: 'Đơn hàng phải được tạo cho tài khoản đang đăng nhập.' });
-        }
 
-        const phoneClean = String(customerPhone).replace(/[^0-9]/g, '');
-        if (phoneClean.length < 10 || phoneClean.length > 11) {
-            return res.status(400).json({ success: false, error: 'Số điện thoại không hợp lệ (10-11 số)' });
+        const phoneClean = customerPhone.replace(/[^0-9]/g, '');
+        const telegramUsername = /^@?[A-Za-z][A-Za-z0-9_]{4,31}$/.test(customerPhone);
+        if ((phoneClean.length < 10 || phoneClean.length > 11) && !telegramUsername) {
+            return res.status(400).json({ success: false, error: 'Nhập số điện thoại 10-11 số hoặc username Telegram hợp lệ.' });
         }
 
         if (remoteTool === 'UltraView') {
@@ -3245,39 +3293,118 @@ app.post('/api/create-order', requireUserSession, requireActiveUser, async (req,
             return res.status(400).json({ success: false, error: 'Ứng dụng hỗ trợ không hợp lệ' });
         }
 
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+
+        const { rows: users } = await client.query(
+            `SELECT username, full_name, balance
+             FROM users
+             WHERE LOWER(username) = LOWER($1)
+             FOR UPDATE`,
+            [req.username]
+        );
+        const dbUser = users[0];
+        if (!dbUser) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(404).json({ success: false, error: 'Không tìm thấy người dùng' });
+        }
+
+        const { rows: updatedUsers } = await client.query(
+            `UPDATE users
+             SET balance = balance - $1
+             WHERE LOWER(username) = LOWER($2) AND balance >= $1
+             RETURNING balance`,
+            [totalAmount, dbUser.username]
+        );
+        if (!updatedUsers.length) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(400).json({ success: false, error: 'Số dư ví không đủ để thanh toán gói này' });
+        }
+
         const orderCode = generateOrderCode();
         const randomPart = Math.random().toString(36).substring(2, 8).toUpperCase();
         const key = `TYON-${plan.toUpperCase()}-${randomPart}-${orderCode.slice(-6)}`;
-
+        const paidAt = new Date().toISOString();
+        const transactionId = `WALLET_${orderCode}`;
         const newOrder = {
-            orderCode, key, plan,
-            planName: selectedPlan.name,
-            customerName: customerName || customerUsername,
-            amount: selectedPlan.amount,
-            status: 'pending',
-            createdAt: new Date().toISOString(),
-            paidAt: null, paidAmount: 0,
-            transactionId: null, sepayTransactionId: null, note: '',
-            customerUsername, customerPhone,
-            remoteTool, remoteId, remotePass
+            orderCode,
+            key,
+            plan,
+            planName,
+            customerName: dbUser.full_name || dbUser.username,
+            amount: totalAmount,
+            status: 'paid',
+            createdAt: paidAt,
+            paidAt,
+            paidAmount: totalAmount,
+            transactionId,
+            sepayTransactionId: null,
+            confirmedBy: 'wallet',
+            note: `Thanh toán bằng ví chính · ${selectedOption.name}.`,
+            customerUsername: dbUser.username,
+            customerPhone,
+            remoteTool,
+            remoteId,
+            remotePass
         };
 
-        const saved = await upsertOrderToSupabase(newOrder);
-        if (!saved) return res.status(500).json({ success: false, error: 'Không lưu được đơn hàng' });
+        await client.query(`
+            INSERT INTO orders (order_code, key, plan, plan_name, customer_name, amount,
+                                status, created_at, paid_at, paid_amount, transaction_id,
+                                sepay_transaction_id, confirmed_by, note,
+                                customer_username, customer_phone, remote_tool, remote_id, remote_pass)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        `, [
+            newOrder.orderCode, newOrder.key, newOrder.plan, newOrder.planName,
+            newOrder.customerName, newOrder.amount, newOrder.status, newOrder.createdAt,
+            newOrder.paidAt, newOrder.paidAmount, newOrder.transactionId,
+            newOrder.sepayTransactionId, newOrder.confirmedBy, newOrder.note,
+            newOrder.customerUsername, newOrder.customerPhone, newOrder.remoteTool,
+            newOrder.remoteId, newOrder.remotePass
+        ]);
 
-        const qrContent = `SEVQR ${orderCode}`;
-        const qrUrl = `https://img.vietqr.io/image/${SEPAY_BANK_CODE}-${SEPAY_BANK_ACCOUNT}-qr_only.png?amount=${selectedPlan.amount}&addInfo=${encodeURIComponent(qrContent)}&accountName=${encodeURIComponent(SEPAY_ACCOUNT_HOLDER)}`;
+        await recordAffiliateCommission(client, {
+            buyerUsername: dbUser.username,
+            sourceOrderId: `optimizer:${orderCode}`,
+            category: 'optimizer',
+            grossAmount: totalAmount
+        });
 
-        res.json({
-            success: true, orderCode, key, amount: selectedPlan.amount,
-            qrContent, qrUrl,
-            bankInfo: { bankCode: SEPAY_BANK_CODE, accountNumber: SEPAY_BANK_ACCOUNT, accountHolder: SEPAY_ACCOUNT_HOLDER }
+        await client.query('COMMIT');
+        transactionOpen = false;
+
+        void notifyAdminNewPaidOrder(newOrder).catch(error => {
+            console.error(`[TG] Không thể thông báo đơn ví ${orderCode}:`, error.message);
+        });
+        return res.json({
+            success: true,
+            orderCode,
+            amount: totalAmount,
+            packageOption,
+            planName,
+            balanceAfter: Number(updatedUsers[0].balance),
+            transactionId
         });
     } catch (err) {
-        console.error('Lỗi tạo đơn hàng:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        if (transactionOpen && client) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('Lỗi rollback thanh toán gói tối ưu:', rollbackError.message);
+            }
+        }
+        console.error('Lỗi thanh toán gói tối ưu bằng ví:', err);
+        return res.status(500).json({ success: false, error: 'Không thể thanh toán gói bằng ví lúc này' });
+    } finally {
+        if (client) client.release();
     }
-});
+}
+
+app.post('/api/create-order', requireUserSession, requireActiveUser, createPcmbOrder);
+app.post('/api/create-optimizer-order', requireUserSession, requireActiveUser, createPcmbOrder);
 
 app.get('/api/order-status/:orderCode', async (req, res) => {
     try {
@@ -3311,10 +3438,16 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
         const limit = Number.isFinite(requestedLimit)
             ? Math.min(Math.max(requestedLimit, 1), 120)
             : 120;
+        const orderType = String(req.query.type || '');
+        const planFilter = orderType === 'optimizer'
+            ? "AND plan IN ('basic', 'advanced', 'pro')"
+            : '';
         const { rows } = await pool.query(
-            `SELECT order_code, plan_name, amount, status, created_at
+            `SELECT order_code, plan, plan_name, amount, status, created_at,
+                    customer_phone, remote_tool, remote_id
              FROM orders
              WHERE LOWER(customer_username) = LOWER($1)
+             ${planFilter}
              ORDER BY created_at DESC
              LIMIT $2`,
             [req.username, limit]
@@ -3324,10 +3457,14 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             success: true,
             data: rows.map(order => ({
                 orderCode: order.order_code,
+                plan: order.plan,
                 planName: order.plan_name,
                 amount: Number(order.amount) || 0,
                 status: order.status,
-                createdAt: order.created_at
+                createdAt: order.created_at,
+                customerPhone: order.customer_phone || '',
+                remoteTool: order.remote_tool || '',
+                remoteId: order.remote_id || ''
             }))
         });
     } catch (err) {
@@ -4549,7 +4686,7 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         docxUploaded = false;
 
         const order = serializePressOrder(inserted[0]);
-        if (TELEGRAM_ENABLED && bot && ADMIN_ID) {
+        if (TELEGRAM_ENABLED && bot && TELEGRAM_GROUP_ID) {
             const message = [
                 'ĐƠN LÊN BÁO MỚI',
                 `Mã đơn: ${order.order_code}`,
@@ -4560,8 +4697,10 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
                 `Liên hệ: ${contact}`,
                 `DOCX: ${docx ? docx.name : 'chưa đính kèm'}`
             ].join('\n');
-            bot.telegram.sendMessage(ADMIN_ID, message)
+            sendOrderNotificationToGroup(message)
                 .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
+        } else if (TELEGRAM_ENABLED && !TELEGRAM_GROUP_ID) {
+            console.warn(`Không gửi thông báo đơn báo chí ${order.order_code}: chưa cấu hình TELEGRAM_GROUP_ID.`);
         }
 
         return res.status(201).json({
@@ -4760,35 +4899,63 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
         const requestedOffset = Number.parseInt(req.query.offset, 10);
         const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50;
         const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+        const orderNumbersCte = `WITH order_numbers AS (
+            SELECT order_code,
+                   ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
+            FROM orders
+        )`;
         const values = [archived];
-        const filters = ['(archive.order_code IS NOT NULL) = $1'];
+        const filters = [
+            '(archive.order_code IS NOT NULL) = $1',
+            "order_row.status NOT IN ('pending', 'underpaid')",
+            'COALESCE(order_row.paid_amount, 0) >= order_row.amount'
+        ];
         if (status !== 'all') {
             values.push(status);
             filters.push(`order_row.status = $${values.length}`);
         }
         if (search) {
             values.push(`%${search}%`);
-            filters.push(`(
-                order_row.order_code ILIKE $${values.length}
-                OR COALESCE(order_row.customer_name, '') ILIKE $${values.length}
-                OR COALESCE(order_row.customer_username, '') ILIKE $${values.length}
-                OR COALESCE(order_row.plan_name, '') ILIKE $${values.length}
-            )`);
+            const searchPlaceholder = values.length;
+            const searchConditions = [
+                `order_row.order_code ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.customer_name, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.customer_username, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.customer_phone, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.plan_name, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.key, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.remote_tool, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.remote_id, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.remote_pass, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.transaction_id, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(order_row.sepay_transaction_id, '') ILIKE $${searchPlaceholder}`,
+                `order_row.amount::text ILIKE $${searchPlaceholder}`
+            ];
+            if (/^#?\d+$/.test(search)) {
+                values.push(search.replace(/^#/, '').replace(/^0+(?=\d)/, ''));
+                searchConditions.push(`order_numbers.order_number::text = $${values.length}`);
+            }
+            filters.push(`(${searchConditions.join(' OR ')})`);
         }
         const whereClause = filters.join(' AND ');
         const countResult = await pool.query(
-            `SELECT COUNT(*)
+            `${orderNumbersCte}
+             SELECT COUNT(*)
              FROM orders AS order_row
+             LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
              LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
              WHERE ${whereClause}`,
             values
         );
         const listValues = [...values, limit, offset];
         const { rows } = await pool.query(
-            `SELECT order_row.order_code, order_row.customer_name, order_row.customer_username,
+            `${orderNumbersCte}
+             SELECT order_numbers.order_number, order_row.order_code, order_row.key, order_row.plan, order_row.customer_name, order_row.customer_username,
                     order_row.customer_phone, order_row.plan_name, order_row.amount,
                     order_row.paid_amount, order_row.status, order_row.created_at,
                     order_row.paid_at, order_row.confirmed_by, order_row.note,
+                    order_row.transaction_id, order_row.sepay_transaction_id,
+                    order_row.remote_tool, order_row.remote_id, order_row.remote_pass,
                     archive.archived_by, archive.archived_at, archive.reason AS archive_reason,
                     CASE
                         WHEN telegram.status = 'sending'
@@ -4804,26 +4971,42 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                         ELSE COALESCE(telegram.last_error, '')
                     END AS telegram_error
              FROM orders AS order_row
+             LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
              LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
              LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = order_row.order_code
              WHERE ${whereClause}
-             ORDER BY order_row.created_at DESC
+             ORDER BY CASE
+                          WHEN order_row.status = 'paid' THEN 0
+                          WHEN order_row.status = 'completed' THEN 2
+                          ELSE 1
+                      END ASC,
+                      order_row.created_at DESC,
+                      order_row.order_code DESC
              LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
             listValues
         );
         return res.json({
             success: true,
             orders: rows.map(order => ({
+                orderNumber: Number(order.order_number) || 0,
+                packageCode: order.order_code,
                 orderCode: order.order_code,
+                key: order.key || '',
+                plan: order.plan || '',
                 customerName: order.customer_name || '',
                 customerUsername: order.customer_username || '',
                 customerPhone: order.customer_phone || '',
+                remoteTool: order.remote_tool || '',
+                remoteId: order.remote_id || '',
+                remotePass: order.remote_pass || '',
                 planName: order.plan_name || '',
                 amount: Number(order.amount) || 0,
                 paidAmount: Number(order.paid_amount) || 0,
                 status: order.status,
                 createdAt: order.created_at,
                 paidAt: order.paid_at,
+                transactionId: order.transaction_id || '',
+                sepayTransactionId: order.sepay_transaction_id || '',
                 confirmedBy: order.confirmed_by || '',
                 note: order.note || '',
                 archived: !!order.archived_at,
@@ -4851,8 +5034,8 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
     if (!orderCode) {
         return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
     }
-    if (!BOT_TOKEN || !ADMIN_ID) {
-        return res.status(503).json({ success: false, error: 'Telegram chưa được cấu hình trên máy chủ.' });
+    if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+        return res.status(503).json({ success: false, error: 'Chưa cấu hình TELEGRAM_GROUP_ID trên máy chủ.' });
     }
 
     try {
@@ -4865,6 +5048,10 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
         );
         if (!orderRows.length) {
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        }
+        const order = orderRows[0];
+        if (['pending', 'underpaid'].includes(order.status) || Number(order.paid_amount) < Number(order.amount)) {
+            return res.status(409).json({ success: false, error: 'Đơn chưa được thanh toán đủ nên không thể gửi thông báo Telegram.' });
         }
 
         const { rows: lockRows } = await pool.query(
@@ -4886,7 +5073,6 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
             return res.status(409).json({ success: false, error: 'Thông báo Telegram cho đơn này đang được gửi.' });
         }
 
-        const order = orderRows[0];
         const statusLabels = {
             pending: 'Đang chờ xác nhận',
             underpaid: 'Thiếu tiền',
@@ -4905,7 +5091,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
             `🆔 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
             `👤 Khách hàng: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'Khách hàng')}`,
             order.customer_username ? `Tài khoản: <code>${escapeTelegramHtml(order.customer_username)}</code>` : '',
-            order.customer_phone ? `📱 Số điện thoại: ${escapeTelegramHtml(order.customer_phone)}` : '',
+            order.customer_phone ? `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customer_phone)}` : '',
             `📦 Gói dịch vụ: ${escapeTelegramHtml(order.plan_name || '—')}`,
             `💰 Giá trị: <b>${fmtMoney(Number(order.amount) || 0)}</b>`,
             `✅ Đã thanh toán: ${fmtMoney(Number(order.paid_amount) || 0)}`,
@@ -4916,7 +5102,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
 
         let telegramMessage;
         try {
-            telegramMessage = await bot.telegram.sendMessage(ADMIN_ID, text, { parse_mode: 'HTML' });
+            telegramMessage = await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
         } catch (error) {
             try {
                 await recordOrderTelegramDelivery(orderCode, 'failed', req.admin.username, null, error.message);
@@ -5176,6 +5362,14 @@ app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, as
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
+        const oldThread = await client.query(
+            'SELECT author_username, status, is_pinned FROM public.forum_threads WHERE id = $1 FOR UPDATE',
+            [threadId]
+        );
+        if (!oldThread.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề cần duyệt.' });
+        }
         const { rows } = await client.query(
             `DELETE FROM public.admin_order_archives
              WHERE order_code = $1
@@ -6469,62 +6663,123 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
     }
 });
 
-app.post('/api/forgot-password', async (req, res) => {
+app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) => {
+    let tokenHash = null;
     try {
-        const { email } = req.body;
-        if (!email) return res.status(400).json({ success: false, error: 'Vui lòng nhập email' });
+        const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        if (!isValidEmail(email) || email.length > 254) {
+            return res.status(400).json({ success: false, error: 'Vui lòng nhập địa chỉ email hợp lệ.' });
+        }
 
         const { rows } = await pool.query(
-            'SELECT username, full_name FROM users WHERE LOWER(email) = LOWER($1)',
-            [email.trim()]
+            'SELECT username, full_name, email FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+            [email]
         );
         if (rows.length === 0) {
-            return res.json({ success: true, message: 'Nếu email tồn tại, bạn sẽ nhận được mã xác thực.' });
+            return res.json({ success: true, message: 'Nếu email tồn tại, hướng dẫn đặt lại mật khẩu sẽ được gửi đến hộp thư.' });
         }
 
         const user = rows[0];
-        const otp = generateOtp();
-        const expiresAt = Date.now() + RESET_OTP_TTL_MS;
+        const token = crypto.randomBytes(32).toString('hex');
+        tokenHash = hashPasswordResetToken(token);
+        const record = {
+            username: user.username,
+            email: String(user.email || email).trim().toLowerCase(),
+            expiresAt: Date.now() + PASSWORD_RESET_TOKEN_TTL_MS,
+            busy: false
+        };
+        passwordResetTokens.set(tokenHash, record);
 
-        otpStore.set(email.trim().toLowerCase(), { otp, expiresAt, username: user.username });
+        const requestOrigin = req.get('Origin');
+        const frontendOrigin = CORS_ALLOWED_ORIGIN_SET.has(requestOrigin) ? requestOrigin : FRONTEND_URL;
+        const resetUrl = new URL('/auth/reset-password', frontendOrigin);
+        resetUrl.searchParams.set('email', record.email);
+        resetUrl.searchParams.set('token', token);
 
-        await sendEmailImmediate(
-            email.trim(),
-            'Mã xác thực đặt lại mật khẩu - TyonCao Global Optimizer',
-            emailTemplates.forgotPassword(user.full_name, otp)
+        const emailSent = await sendEmailImmediate(
+            record.email,
+            'Hướng dẫn đặt lại mật khẩu - TyonCao Global Optimizer',
+            emailTemplates.forgotPassword(user.full_name, resetUrl.href, token)
         );
+        if (!emailSent) throw new Error('Password reset email was not accepted by the mail provider.');
 
-        res.json({ success: true, message: 'Mã xác thực đã được gửi đến email của bạn.' });
+        for (const [existingHash, existingRecord] of passwordResetTokens.entries()) {
+            if (existingHash !== tokenHash && existingRecord.username === record.username) {
+                passwordResetTokens.delete(existingHash);
+            }
+        }
+        return res.json({
+            success: true,
+            message: 'Nếu email tồn tại, hướng dẫn đặt lại mật khẩu sẽ được gửi đến hộp thư.'
+        });
     } catch (err) {
+        if (tokenHash) passwordResetTokens.delete(tokenHash);
         console.error('Forgot password error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        return res.status(500).json({ success: false, error: 'Không thể gửi hướng dẫn đặt lại mật khẩu. Vui lòng thử lại.' });
     }
 });
 
-app.post('/api/reset-password', async (req, res) => {
+app.post('/api/reset-password', passwordResetApplyLimiter, async (req, res) => {
+    const body = req.body || {};
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const token = typeof body.token === 'string' ? body.token : '';
+    const newPassword = body.newPassword;
+    if (!isValidEmail(email) || typeof newPassword !== 'string') {
+        return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
+    }
+    if (newPassword.length < 8) {
+        return res.status(400).json({ success: false, error: 'Mật khẩu phải có ít nhất 8 ký tự.' });
+    }
+    if (!/^[a-f0-9]{64}$/.test(token)) {
+        return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
+    }
+
+    const tokenHash = hashPasswordResetToken(token);
+    const record = passwordResetTokens.get(tokenHash);
+    if (!record || record.busy || Date.now() >= record.expiresAt || record.email !== email) {
+        return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
+    }
+
+    record.busy = true;
+    let client;
+    let transactionOpen = false;
     try {
-        const { email, otp, newPassword } = req.body;
-        if (!email || !otp || !newPassword) return res.status(400).json({ success: false, error: 'Thiếu thông tin' });
-        if (typeof newPassword !== 'string' || newPassword.length < 8) {
-            return res.status(400).json({ success: false, error: 'Mật khẩu phải ≥8 ký tự' });
-        }
-
-        const record = otpStore.get(email.trim().toLowerCase());
-        if (!record || record.otp !== otp || Date.now() > record.expiresAt) {
-            return res.status(400).json({ success: false, error: 'Mã xác thực không đúng hoặc đã hết hạn' });
-        }
-
         const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-        await pool.query('UPDATE users SET password = $1 WHERE LOWER(username) = LOWER($2)',
-            [hashedPassword, record.username]);
-
-        await pool.query('DELETE FROM sessions WHERE LOWER(username) = LOWER($1)', [record.username]);
-
-        otpStore.delete(email.trim().toLowerCase());
-        res.json({ success: true, message: 'Đặt lại mật khẩu thành công! Vui lòng đăng nhập lại.' });
+        if (passwordResetTokens.get(tokenHash) !== record || Date.now() >= record.expiresAt) {
+            passwordResetTokens.delete(tokenHash);
+            return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
+        }
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rowCount } = await client.query(
+            'UPDATE users SET password = $1 WHERE LOWER(username) = LOWER($2) AND LOWER(email) = LOWER($3)',
+            [hashedPassword, record.username, record.email]
+        );
+        if (rowCount !== 1) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            passwordResetTokens.delete(tokenHash);
+            return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
+        }
+        await client.query('DELETE FROM sessions WHERE LOWER(username) = LOWER($1)', [record.username]);
+        await client.query('COMMIT');
+        transactionOpen = false;
+        passwordResetTokens.delete(tokenHash);
+        return res.json({ success: true, message: 'Đặt lại mật khẩu thành công! Vui lòng đăng nhập lại.' });
     } catch (err) {
+        if (client && transactionOpen) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('Rollback password reset failed:', rollbackError.message);
+            }
+        }
+        if (passwordResetTokens.get(tokenHash) === record) record.busy = false;
         console.error('Reset password error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        return res.status(500).json({ success: false, error: 'Không thể đặt lại mật khẩu. Vui lòng thử lại.' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -6619,16 +6874,16 @@ app.post('/api/logout', async (req, res) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const TUVI_REALMS = [
-    { id: 'pham-nhan', name: 'Phàm Nhân', threshold: 0, frames: [0, 16, 9, 26, 42, 59] },
-    { id: 'luyen-khi', name: 'Luyện Khí', threshold: 76, frames: [76, 126, 176, 226, 276, 326] },
-    { id: 'truc-co', name: 'Trúc Cơ', threshold: 376, frames: [376, 476, 576, 676, 776, 876] },
-    { id: 'kim-dan', name: 'Kim Đan', threshold: 976, frames: [976, 1142, 1309, 1476, 1642, 1809] },
-    { id: 'nguyen-anh', name: 'Nguyên Anh', threshold: 1976, frames: [1976, 2226, 2476, 2726, 2976, 3226] },
-    { id: 'hoa-than', name: 'Hóa Thần', threshold: 3476, frames: [3476, 3892, 4309, 4726, 5142, 5559] },
-    { id: 'luyen-hu', name: 'Luyện Hư', threshold: 5976, frames: [5976, 6476, 6976, 7476, 7976, 8476] },
-    { id: 'hop-the', name: 'Hợp Thể', threshold: 8976, frames: [8976, 9642, 10309, 10976, 11642, 12309] },
-    { id: 'dai-thua', name: 'Đại Thừa', threshold: 12976, frames: [12976, 13809, 14642, 15476, 16309, 17142] },
-    { id: 'do-kiep', name: 'Độ Kiếp', threshold: 17976, frames: [17976, 18976, 19976, 20976, 21976, 22976] }
+    { id: 'pham-nhan', name: 'Phàm Nhân', threshold: 0, frames: [0, 16, 33, 50, 66, 83] },
+    { id: 'luyen-khi', name: 'Luyện Khí', threshold: 76, frames: [100, 150, 200, 250, 300, 350] },
+    { id: 'truc-co', name: 'Trúc Cơ', threshold: 376, frames: [400, 500, 600, 700, 800, 900] },
+    { id: 'kim-dan', name: 'Kim Đan', threshold: 976, frames: [1000, 1166, 1333, 1500, 1666, 1833] },
+    { id: 'nguyen-anh', name: 'Nguyên Anh', threshold: 1976, frames: [2000, 2250, 2500, 2750, 3000, 3250] },
+    { id: 'hoa-than', name: 'Hóa Thần', threshold: 3476, frames: [3500, 3916, 4333, 4750, 5166, 5583] },
+    { id: 'luyen-hu', name: 'Luyện Hư', threshold: 5976, frames: [6000, 6500, 7000, 7500, 8000, 8500] },
+    { id: 'hop-the', name: 'Hợp Thể', threshold: 8976, frames: [9000, 9666, 10333, 11000, 11666, 12333] },
+    { id: 'dai-thua', name: 'Đại Thừa', threshold: 12976, frames: [13000, 13833, 14666, 15500, 16333, 17166] },
+    { id: 'do-kiep', name: 'Độ Kiếp', threshold: 17976, frames: [18000, 19000, 20000, 21000, 22000, 23000] }
 ];
 const TUVI_DAILY_REWARD = 10;
 const TUVI_STREAK_REWARD_STEP = 2;
@@ -6673,6 +6928,28 @@ function getTuViProgress(points) {
     const progress = ((points - currentRealm.threshold) /
         (nextRealm.threshold - currentRealm.threshold)) * 100;
     return Math.min(100, Math.max(0, progress));
+}
+
+async function awardCultivationReward(client, { username, points, eventType, eventKey }) {
+    if (!username || !Number.isFinite(Number(points)) || Number(points) <= 0) return 0;
+    await client.query(
+        'INSERT INTO public.user_cultivation (username) VALUES ($1) ON CONFLICT (username) DO NOTHING',
+        [username]
+    );
+    const awarded = await client.query(
+        `INSERT INTO public.user_cultivation_reward_events
+             (username, event_type, event_key, points)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (event_key) DO NOTHING
+         RETURNING id`,
+        [username, eventType, eventKey, Number(points)]
+    );
+    if (!awarded.rowCount) return 0;
+    await client.query(
+        'UPDATE public.user_cultivation SET points = points + $1, updated_at = NOW() WHERE LOWER(username) = LOWER($2)',
+        [Number(points), username]
+    );
+    return Number(points);
 }
 
 function getBestTuViFrame(points) {
@@ -6795,35 +7072,211 @@ app.get('/api/user/tu-tien', requireUserSession, async (req, res) => {
         const equippedFrameMode = ['auto', 'none', 'frame'].includes(rows[0].equipped_frame_mode)
             ? rows[0].equipped_frame_mode
             : 'auto';
+        const [replyRows, reactionRows] = await Promise.all([
+            pool.query(
+                `SELECT COUNT(DISTINCT thread_id)::int AS count
+                 FROM public.forum_replies
+                 WHERE LOWER(author_username) = LOWER($1)
+                   AND deleted_at IS NULL
+                   AND status = 'approved'
+                   AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+                [req.username]
+            ),
+            pool.query(
+                `SELECT COUNT(DISTINCT target_type || ':' || target_id)::int AS count
+                 FROM public.forum_reactions
+                 WHERE LOWER(username) = LOWER($1)
+                   AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+                [req.username]
+            )
+        ]);
+        const repliedToday = Number(replyRows.rows[0].count) >= 1;
+        const reactionCount = Math.min(3, Number(reactionRows.rows[0].count) || 0);
+        const completedMissions = (checkedToday ? 1 : 0) + (repliedToday ? 1 : 0) + (reactionCount >= 3 ? 1 : 0);
+
+        let bonusAwarded = false;
+        let newlyAwarded = false;
+        const missionClient = await pool.connect();
+        try {
+            await missionClient.query('BEGIN');
+            await missionClient.query(
+                `INSERT INTO user_cultivation_daily_missions (username, mission_date)
+                 VALUES ($1, (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)
+                 ON CONFLICT (username, mission_date) DO NOTHING`,
+                [req.username]
+            );
+            const missionRows = await missionClient.query(
+                `SELECT bonus_awarded FROM user_cultivation_daily_missions
+                 WHERE LOWER(username) = LOWER($1)
+                   AND mission_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                 FOR UPDATE`,
+                [req.username]
+            );
+            bonusAwarded = missionRows.rows[0]?.bonus_awarded === true;
+            if (completedMissions === 3 && !bonusAwarded) {
+                await awardCultivationReward(missionClient, {
+                    username: req.username,
+                    points: 20,
+                    eventType: 'daily_mission',
+                    eventKey: `daily-mission:${req.username}:${new Date().toISOString().slice(0, 10)}`
+                });
+                await missionClient.query(
+                    `UPDATE user_cultivation_daily_missions
+                     SET bonus_awarded = TRUE, updated_at = NOW()
+                     WHERE LOWER(username) = LOWER($1)
+                       AND mission_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date`,
+                    [req.username]
+                );
+                bonusAwarded = true;
+                newlyAwarded = true;
+            }
+            await missionClient.query('COMMIT');
+        } catch (missionError) {
+            await missionClient.query('ROLLBACK').catch(() => {});
+            throw missionError;
+        } finally {
+            missionClient.release();
+        }
+        const updatedPoints = points + (newlyAwarded ? 20 : 0);
         return res.json({
             success: true,
             data: {
-                points,
+                points: updatedPoints,
                 streakDays,
                 totalCheckins,
                 checkedToday,
                 checkedYesterday,
-                progressPercent: getTuViProgress(points),
+                progressPercent: getTuViProgress(updatedPoints),
                 todayReward: getTuViCheckinReward(checkedToday ? streakDays : streakDays + 1),
                 nextReward: getTuViCheckinReward(checkedToday ? streakDays + 1 : streakDays + 2),
                 streakRewards: getTuViCheckinRewardSchedule(streakDays, checkedToday),
-                realmName: getTuViRealm(points),
+                realmName: getTuViRealm(updatedPoints),
                 equippedFrame: {
                     mode: equippedFrameMode,
                     realmId: rows[0].equipped_frame_realm,
                     frameIndex: rows[0].equipped_frame_index
                 },
                 frame: getEquippedTuViFrame(
-                    points,
+                    updatedPoints,
                     equippedFrameMode,
                     rows[0].equipped_frame_realm,
                     rows[0].equipped_frame_index
-                )
+                ),
+                dailyMission: {
+                    checkedToday,
+                    replyCount: repliedToday ? 1 : 0,
+                    reactionCount,
+                    completedCount: completedMissions,
+                    complete: completedMissions === 3,
+                    bonusAwarded
+                }
             }
         });
     } catch (error) {
         console.error('Tu Vi profile error:', error.message);
         return res.status(500).json({ success: false, error: 'Could not load cultivation data.' });
+    }
+});
+
+app.get('/api/user/tu-tien/history', requireUserSession, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const events = await pool.query(
+            `SELECT event_type, points, created_at
+             FROM public.user_cultivation_reward_events
+             WHERE LOWER(username) = LOWER($1)
+             ORDER BY created_at DESC
+             LIMIT 100`,
+            [req.username]
+        );
+        const checkins = await pool.query(
+            `SELECT checkin_date AS created_at
+             FROM public.user_cultivation_checkins
+             WHERE LOWER(username) = LOWER($1)
+             ORDER BY checkin_date DESC
+             LIMIT 100`,
+            [req.username]
+        );
+        const jobApplications = await pool.query(
+            `SELECT id, reward_points_awarded, created_at
+             FROM public.find_job_applications
+             WHERE LOWER(applicant_username) = LOWER($1)
+               AND reward_points_awarded > 0
+             ORDER BY created_at DESC
+             LIMIT 100`,
+            [req.username]
+        );
+        const approvedJobs = await pool.query(
+            `SELECT id, reward_points_awarded, reviewed_at AS created_at
+             FROM public.find_jobs
+             WHERE LOWER(author_username) = LOWER($1)
+               AND reward_points_awarded > 0
+               AND reviewed_at IS NOT NULL
+             ORDER BY reviewed_at DESC
+             LIMIT 100`,
+            [req.username]
+        );
+        const labels = {
+            checkin: 'Điểm danh',
+            daily_mission: 'Hoàn thành nhiệm vụ ngày',
+            forum_reply: 'Trả lời chủ đề',
+            forum_reaction_given: 'Thả cảm xúc',
+            forum_reaction_received: 'Được thả cảm xúc',
+            forum_thread_approved: 'Chủ đề được duyệt',
+            forum_thread_pinned: 'Chủ đề được ghim',
+            job_application: 'Ứng tuyển việc làm',
+            job_approved: 'Tin việc làm được duyệt',
+            job_selected: 'Được tuyển qua Việc Làm'
+        };
+        const icons = {
+            checkin: 'calendarCheck',
+            daily_mission: 'gift',
+            forum_reply: 'messageCircle',
+            forum_reaction_given: 'heart',
+            forum_reaction_received: 'heart',
+            forum_thread_approved: 'circleCheck',
+            forum_thread_pinned: 'pin',
+            job_application: 'briefcase',
+            job_approved: 'briefcase',
+            job_selected: 'trophy'
+        };
+        const items = events.rows.map(row => ({
+            title: labels[row.event_type] || row.event_type,
+            points: Number(row.points) || 0,
+            createdAt: new Date(row.created_at).getTime(),
+            icon: icons[row.event_type] || 'sparkles'
+        }));
+        checkins.rows.forEach(row => {
+            const dateValue = row.created_at instanceof Date
+                ? row.created_at.toISOString().slice(0, 10)
+                : String(row.created_at).slice(0, 10);
+            if (!events.rows.some(event => event.event_type === 'checkin' &&
+                new Date(event.created_at).toISOString().slice(0, 10) === dateValue)) {
+                items.push({
+                    title: 'Điểm danh',
+                    points: 10,
+                    createdAt: new Date(`${dateValue}T12:00:00+07:00`).getTime(),
+                    icon: 'calendarCheck'
+                });
+            }
+        });
+        jobApplications.rows.forEach(row => items.push({
+            title: 'Ứng tuyển việc làm',
+            points: Number(row.reward_points_awarded) || 0,
+            createdAt: new Date(row.created_at).getTime(),
+            icon: 'briefcase'
+        }));
+        approvedJobs.rows.forEach(row => items.push({
+            title: 'Tin việc làm được duyệt',
+            points: Number(row.reward_points_awarded) || 0,
+            createdAt: new Date(row.created_at).getTime(),
+            icon: 'briefcase'
+        }));
+        items.sort((a, b) => b.createdAt - a.createdAt);
+        return res.json({ success: true, data: items.slice(0, 100) });
+    } catch (error) {
+        console.error('Tu Vi history error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải nhật ký tu vi.' });
     }
 });
 
@@ -6903,6 +7356,13 @@ app.post('/api/user/tu-tien/check-in', requireUserSession, requireActiveUser, as
              VALUES ($1, (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)
              ON CONFLICT (username, checkin_date) DO NOTHING`,
             [req.username]
+        );
+        await client.query(
+            `INSERT INTO public.user_cultivation_reward_events
+                 (username, event_type, event_key, points)
+             VALUES ($1, 'checkin', $2, $3)
+             ON CONFLICT (event_key) DO NOTHING`,
+            [req.username, `checkin:${req.username}:${new Date().toISOString().slice(0, 10)}`, todayReward]
         );
         const { rows: countRows } = await client.query(
             'SELECT COUNT(*)::int AS total_checkins FROM user_cultivation_checkins WHERE username = $1',
@@ -10178,6 +10638,102 @@ async function createGoogleUserSession(queryable, { email, fullName, picture, re
     };
 }
 
+function shopGoogleOAuthRedirectUri() {
+    const baseUrl = (process.env.BASE_URL || 'https://buyoptimizertyoncao.onrender.com').trim().replace(/\/+$/, '');
+    return `${baseUrl}/api/auth/google/callback`;
+}
+
+function getShopGoogleStateCookie(req) {
+    const cookieHeader = req.get('Cookie') || '';
+    for (const cookie of cookieHeader.split(';')) {
+        const separator = cookie.indexOf('=');
+        if (separator > 0 && cookie.slice(0, separator).trim() === 'tyon_google_oauth_state') {
+            return cookie.slice(separator + 1).trim();
+        }
+    }
+    return null;
+}
+
+function getAllowedShopGoogleReturnOrigin(value) {
+    if (typeof value !== 'string' || value.length > 255 || !CORS_ALLOWED_ORIGIN_SET.has(value)) return null;
+    try {
+        const parsed = new URL(value);
+        return parsed.origin === value ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function parseShopGoogleRedirectState(value) {
+    if (typeof value !== 'string') return null;
+    const match = /^([a-f0-9]{64})\.([01])\.([a-f0-9]{2,510})$/.exec(value);
+    if (!match || match[3].length % 2 !== 0) return null;
+    const returnOrigin = Buffer.from(match[3], 'hex').toString('utf8');
+    if (Buffer.from(returnOrigin, 'utf8').toString('hex') !== match[3] ||
+        !getAllowedShopGoogleReturnOrigin(returnOrigin)) return null;
+    return { challengeId: match[1], rememberMe: match[2] === '1', returnOrigin };
+}
+
+function redirectShopGoogleAuthError(res, returnOrigin, errorCode) {
+    const target = new URL('/auth.html', returnOrigin);
+    target.hash = new URLSearchParams({ google_error: errorCode }).toString();
+    return res.redirect(302, target.href);
+}
+
+app.get('/api/shop-auth/google/start', shopGoogleChallengeLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const returnOrigin = getAllowedShopGoogleReturnOrigin(req.query.return_origin);
+    if (!returnOrigin) {
+        return res.status(400).type('text').send('Địa chỉ quay lại đăng nhập không hợp lệ.');
+    }
+    if (!shopGoogleClient || !SHOP_GOOGLE_CLIENT_ID || !SHOP_GOOGLE_CLIENT_SECRET) {
+        return redirectShopGoogleAuthError(res, returnOrigin, 'not_configured');
+    }
+
+    const challengeId = crypto.randomBytes(32).toString('hex');
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + SHOP_GOOGLE_CHALLENGE_TTL_MS);
+    const rememberMe = req.query.remember_me === '1';
+
+    try {
+        await pool.query(
+            `DELETE FROM public.google_login_challenges
+             WHERE expires_at <= NOW()
+                OR consumed_at <= NOW() - INTERVAL '1 day'`
+        );
+        await pool.query(
+            `INSERT INTO public.google_login_challenges
+                (challenge_id_hash, nonce_hash, expires_at)
+             VALUES ($1, $2, $3)`,
+            [hashShopGoogleValue(challengeId), hashShopGoogleValue(nonce), expiresAt]
+        );
+
+        res.cookie('tyon_google_oauth_state', challengeId, {
+            httpOnly: true,
+            secure: new URL(shopGoogleOAuthRedirectUri()).protocol === 'https:',
+            sameSite: 'lax',
+            maxAge: SHOP_GOOGLE_CHALLENGE_TTL_MS,
+            path: '/api/auth/google/callback'
+        });
+        const state = `${challengeId}.${rememberMe ? '1' : '0'}.${Buffer.from(returnOrigin, 'utf8').toString('hex')}`;
+        const authorizationUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        authorizationUrl.search = new URLSearchParams({
+            client_id: SHOP_GOOGLE_CLIENT_ID,
+            redirect_uri: shopGoogleOAuthRedirectUri(),
+            response_type: 'code',
+            scope: 'openid email profile',
+            state,
+            nonce,
+            prompt: 'select_account'
+        }).toString();
+        return res.redirect(302, authorizationUrl.href);
+    } catch (error) {
+        res.clearCookie('tyon_google_oauth_state', { path: '/api/auth/google/callback' });
+        console.error('Shop Google OAuth start error:', error.message);
+        return redirectShopGoogleAuthError(res, returnOrigin, 'GoogleAuthFailed');
+    }
+});
+
 app.post('/api/shop-auth/google/challenge', shopGoogleChallengeLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!shopGoogleClient || !SHOP_GOOGLE_CLIENT_ID) {
@@ -10469,6 +11025,148 @@ app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req,
 });
 
 app.get('/api/auth/google/callback', async (req, res) => {
+    if (req.query.state !== undefined) {
+        if (typeof req.query.state !== 'string') {
+            return res.status(400).type('text').send('Yêu cầu đăng nhập Google không hợp lệ hoặc đã hết hạn.');
+        }
+        const state = parseShopGoogleRedirectState(req.query.state);
+        if (!state) return res.status(400).type('text').send('Yêu cầu đăng nhập Google không hợp lệ hoặc đã hết hạn.');
+        if (getShopGoogleStateCookie(req) !== state.challengeId) {
+            return res.status(400).type('text').send('Yêu cầu đăng nhập Google không khớp với trình duyệt này.');
+        }
+
+        res.set('Cache-Control', 'no-store');
+        res.set('Referrer-Policy', 'no-referrer');
+        res.clearCookie('tyon_google_oauth_state', { path: '/api/auth/google/callback' });
+        let client;
+        let transactionOpen = false;
+        try {
+            client = await pool.connect();
+            await client.query('BEGIN');
+            transactionOpen = true;
+
+            const { rows: challenges } = await client.query(
+                `SELECT nonce_hash
+                 FROM public.google_login_challenges
+                 WHERE challenge_id_hash = $1
+                   AND consumed_at IS NULL
+                   AND expires_at > NOW()
+                 FOR UPDATE`,
+                [hashShopGoogleValue(state.challengeId)]
+            );
+            if (!challenges.length) {
+                await client.query('ROLLBACK');
+                transactionOpen = false;
+                return redirectShopGoogleAuthError(res, state.returnOrigin, 'GoogleAuthFailed');
+            }
+
+            if (typeof req.query.error === 'string') {
+                await client.query(
+                    `UPDATE public.google_login_challenges
+                     SET consumed_at = NOW()
+                     WHERE challenge_id_hash = $1`,
+                    [hashShopGoogleValue(state.challengeId)]
+                );
+                await client.query('COMMIT');
+                transactionOpen = false;
+                return redirectShopGoogleAuthError(
+                    res,
+                    state.returnOrigin,
+                    req.query.error === 'access_denied' ? 'access_denied' : 'GoogleAuthFailed'
+                );
+            }
+
+            const code = req.query.code;
+            if (typeof code !== 'string' || !code || code.length > 4096 ||
+                !SHOP_GOOGLE_CLIENT_ID || !SHOP_GOOGLE_CLIENT_SECRET) {
+                await client.query('ROLLBACK');
+                transactionOpen = false;
+                return redirectShopGoogleAuthError(res, state.returnOrigin, 'GoogleAuthFailed');
+            }
+
+            const controller = new AbortController();
+            const tokenTimeout = setTimeout(() => controller.abort(), 15000);
+            let tokenResponse;
+            let tokenData;
+            try {
+                tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams({
+                        code,
+                        client_id: SHOP_GOOGLE_CLIENT_ID,
+                        client_secret: SHOP_GOOGLE_CLIENT_SECRET,
+                        redirect_uri: shopGoogleOAuthRedirectUri(),
+                        grant_type: 'authorization_code'
+                    }),
+                    signal: controller.signal
+                });
+                tokenData = await tokenResponse.json();
+            } finally {
+                clearTimeout(tokenTimeout);
+            }
+
+            if (!tokenResponse.ok || typeof tokenData?.id_token !== 'string') {
+                throw new Error(`Google token exchange rejected: ${tokenData?.error || tokenResponse.status}`);
+            }
+
+            const ticket = await shopGoogleClient.verifyIdToken({
+                idToken: tokenData.id_token,
+                audience: SHOP_GOOGLE_CLIENT_ID
+            });
+            const payload = ticket.getPayload();
+            const email = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+            if (typeof payload?.sub !== 'string' || payload.email_verified !== true || !isValidEmail(email) ||
+                typeof payload.nonce !== 'string' ||
+                !timingSafeHashEquals(challenges[0].nonce_hash, hashShopGoogleValue(payload.nonce))) {
+                throw new Error('Google identity or nonce verification failed.');
+            }
+
+            const { rowCount } = await client.query(
+                `UPDATE public.google_login_challenges
+                 SET consumed_at = NOW()
+                 WHERE challenge_id_hash = $1
+                   AND consumed_at IS NULL
+                   AND expires_at > NOW()`,
+                [hashShopGoogleValue(state.challengeId)]
+            );
+            if (rowCount !== 1) throw new Error('Google OAuth challenge was already consumed.');
+
+            const tempToken = crypto.randomBytes(32).toString('hex');
+            await client.query(
+                `INSERT INTO google_temp_tokens (token, email, full_name, expires_at)
+                 VALUES ($1, $2, $3, $4)`,
+                [
+                    tempToken,
+                    email,
+                    typeof payload.name === 'string' ? payload.name : email.split('@')[0],
+                    new Date(Date.now() + 5 * 60 * 1000)
+                ]
+            );
+            await client.query('COMMIT');
+            transactionOpen = false;
+
+            const returnUrl = new URL('/auth.html', state.returnOrigin);
+            returnUrl.hash = new URLSearchParams({
+                google_ticket: tempToken,
+                remember_me: state.rememberMe ? '1' : '0'
+            }).toString();
+            return res.redirect(302, returnUrl.href);
+        } catch (error) {
+            if (client && transactionOpen) {
+                try {
+                    await client.query('ROLLBACK');
+                } catch (rollbackError) {
+                    console.error('Shop Google OAuth rollback error:', rollbackError.message);
+                }
+            }
+            console.error('Shop Google OAuth callback error:', error.message);
+            return redirectShopGoogleAuthError(res, state.returnOrigin, 'GoogleAuthFailed');
+        } finally {
+            if (client) client.release();
+        }
+    }
+
     const { code } = req.query;
     if (!code) return res.redirect(`${FRONTEND_URL}?error=GoogleAuthFailed`);
 
@@ -10515,8 +11213,10 @@ app.get('/api/auth/google/callback', async (req, res) => {
 
 app.post('/api/user/google-me', async (req, res) => {
     try {
-        const { token } = req.body || {};
-        if (!token) return res.status(400).json({ success: false, error: 'Thiếu token' });
+        const { token, rememberMe } = req.body || {};
+        if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
+            return res.status(400).json({ success: false, error: 'Token Google không hợp lệ.' });
+        }
         
         const { rows: tempRows } = await pool.query(
             'SELECT * FROM google_temp_tokens WHERE token = $1 AND expires_at > NOW()',
@@ -10535,7 +11235,12 @@ app.post('/api/user/google-me', async (req, res) => {
             return res.status(401).json({ success: false, error: 'Token Google đã được sử dụng hoặc hết hạn' });
         }
 
-        const result = await createGoogleUserSession(pool, { email, fullName, picture });
+        const result = await createGoogleUserSession(pool, {
+            email,
+            fullName,
+            picture,
+            rememberMe: rememberMe === true
+        });
         return res.json(result);
     } catch (err) {
         console.error('Google login error:', err);
@@ -13389,7 +14094,7 @@ app.patch('/api/find-jobs/applications/:applicationId/select', requireUserSessio
     try {
         client = await pool.connect();
         await client.query('BEGIN');
-        const {rows} = await client.query(`SELECT a.id,a.job_id,a.status,j.author_username,j.status AS job_status
+        const {rows} = await client.query(`SELECT a.id,a.job_id,a.applicant_username,a.status,j.author_username,j.status AS job_status
             FROM public.find_job_applications a JOIN public.find_jobs j ON j.id=a.job_id WHERE a.id=$1 FOR UPDATE OF a,j`,[applicationId]);
         if (!rows.length || rows[0].author_username.toLowerCase() !== req.username.toLowerCase()) { await client.query('ROLLBACK'); return res.status(404).json({success:false,error:'Không tìm thấy ứng viên của tin này.'}); }
         const application = rows[0];
@@ -13397,6 +14102,12 @@ app.patch('/api/find-jobs/applications/:applicationId/select', requireUserSessio
         await client.query(`UPDATE public.find_job_applications SET status='selected',reviewed_at=NOW() WHERE id=$1`,[applicationId]);
         await client.query(`UPDATE public.find_job_applications SET status='rejected',reviewed_at=NOW() WHERE job_id=$1 AND id<>$2 AND status='pending'`,[application.job_id,applicationId]);
         await client.query(`UPDATE public.find_jobs SET status='hired',updated_at=NOW() WHERE id=$1`,[application.job_id]);
+        await awardCultivationReward(client, {
+            username: application.applicant_username,
+            points: 20,
+            eventType: 'job_selected',
+            eventKey: `find-job-selected:${applicationId}`
+        });
         await client.query('COMMIT');
         return res.json({success:true,data:{id:String(applicationId),jobId:String(application.job_id),status:'selected'}});
     } catch (error) {
@@ -13464,6 +14175,13 @@ app.patch('/api/admin/find-jobs/:jobId/review', requireAdminToken, async (req, r
             if (Number(rewardRows[0].approved_today) < 1) {
                 await client.query('UPDATE public.user_cultivation SET points=points+$1,updated_at=NOW() WHERE LOWER(username)=LOWER($2)',[TUVI_DAILY_REWARD,job.author_username]);
                 tuViAwarded = TUVI_DAILY_REWARD;
+                await client.query(
+                    `INSERT INTO public.user_cultivation_reward_events
+                         (username, event_type, event_key, points)
+                     VALUES ($1, 'job_approved', $2, $3)
+                     ON CONFLICT (event_key) DO NOTHING`,
+                    [job.author_username, `find-job-approved:${jobId}`, TUVI_DAILY_REWARD]
+                );
             }
         }
         await client.query(`UPDATE public.find_jobs SET status=$1,moderation_note=$2,reviewed_by=$3,reviewed_at=NOW(),
@@ -13985,7 +14703,7 @@ app.post('/api/forum/threads/:threadId/replies', requireUserSession, requireActi
     let bodyHtml;
     try { bodyHtml = sanitizeForumHtml(req.body && (req.body.bodyHtml || req.body.body)); }
     catch (error) { return res.status(400).json({ success: false, error: error.message }); }
-    if (stripHtml(bodyHtml).length < 3) return res.status(400).json({ success: false, error: 'Nội dung trả lời cần có ít nhất 3 ký tự.' });
+    if (stripHtml(bodyHtml).length < 30) return res.status(400).json({ success: false, error: 'Nội dung trả lời cần có ít nhất 30 ký tự.' });
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -14013,6 +14731,23 @@ app.post('/api/forum/threads/:threadId/replies', requireUserSession, requireActi
              VALUES ($1, $2, $3) RETURNING id, thread_id, body_html, author_username, created_at`,
             [threadId, bodyHtml, req.username]
         );
+        const replyRewardCount = await client.query(
+            `SELECT COUNT(*)::int AS count
+             FROM public.user_cultivation_reward_events
+             WHERE LOWER(username) = LOWER($1)
+               AND event_type = 'forum_reply'
+               AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+            [req.username]
+        );
+        let replyTuViAwarded = 0;
+        if (Number(replyRewardCount.rows[0].count) < 10) {
+            replyTuViAwarded = await awardCultivationReward(client, {
+                username: req.username,
+                points: 3,
+                eventType: 'forum_reply',
+                eventKey: `forum-reply:${rows[0].id}`
+            });
+        }
         await client.query('UPDATE public.forum_threads SET last_activity_at = NOW(), updated_at = NOW() WHERE id = $1', [threadId]);
         await createForumNotification(client, {
             recipient: thread.author_username, actor: req.username, threadId, replyId: rows[0].id,
@@ -14036,7 +14771,7 @@ app.post('/api/forum/threads/:threadId/replies', requireUserSession, requireActi
             id: String(row.id), threadId: String(row.thread_id), body: row.body_html,
             authorId: `user:${String(row.author_username).toLowerCase()}`, authorUsername: row.author_username,
             authorName: row.full_name || row.author_username, avatar: row.avatar_url || '',
-            tuViFrame: getSocialTuViFrame(row),
+            tuViFrame: getSocialTuViFrame(row), tuViAwarded: replyTuViAwarded,
             createdAt: new Date(row.created_at).getTime(), likesCount: 0, likedByMe: false
         } });
     } catch (error) {
@@ -14120,12 +14855,49 @@ app.post('/api/forum/reactions', requireUserSession, requireActiveUser, forumWri
             [targetType, targetId, req.username]
         );
         const likedByMe = existing.rowCount === 0;
+        let reactionTuViAwarded = 0;
         if (likedByMe) {
             await client.query(
                 `INSERT INTO public.forum_reactions (target_type, target_id, username, emoji)
                  VALUES ($1, $2, $3, '👍') ON CONFLICT DO NOTHING`,
                 [targetType, targetId, req.username]
             );
+            let reactionAwardActor = 0;
+            const [actorCount, targetCount] = await Promise.all([
+                client.query(
+                    `SELECT COUNT(*)::int AS count
+                     FROM public.user_cultivation_reward_events
+                     WHERE LOWER(username) = LOWER($1)
+                       AND event_type = 'forum_reaction_given'
+                       AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+                    [req.username]
+                ),
+                client.query(
+                    `SELECT COUNT(*)::int AS count
+                     FROM public.user_cultivation_reward_events
+                     WHERE LOWER(username) = LOWER($1)
+                       AND event_type = 'forum_reaction_received'
+                       AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+                    [target.author_username]
+                )
+            ]);
+            if (Number(actorCount.rows[0].count) < 5) {
+                reactionAwardActor = await awardCultivationReward(client, {
+                    username: req.username,
+                    points: 1,
+                    eventType: 'forum_reaction_given',
+                    eventKey: `forum-reaction-given:${req.username}:${targetType}:${targetId}`
+                });
+                reactionTuViAwarded = reactionAwardActor;
+            }
+            if (Number(targetCount.rows[0].count) < 30) {
+                reactionAwardTarget = await awardCultivationReward(client, {
+                    username: target.author_username,
+                    points: 1,
+                    eventType: 'forum_reaction_received',
+                    eventKey: `forum-reaction-received:${target.author_username}:${targetType}:${targetId}`
+                });
+            }
             await createForumNotification(client, {
                 recipient: target.author_username, actor: req.username, threadId: target.thread_id,
                 replyId: targetType === 'reply' ? targetId : null, type: 'reaction',
@@ -14137,7 +14909,7 @@ app.post('/api/forum/reactions', requireUserSession, requireActiveUser, forumWri
             [targetType, targetId]
         );
         await client.query('COMMIT');
-        return res.json({ success: true, data: { targetType, targetId: String(targetId), likedByMe, likesCount: Number(countRows[0].count) || 0 } });
+        return res.json({ success: true, data: { targetType, targetId: String(targetId), likedByMe, likesCount: Number(countRows[0].count) || 0, tuViAwarded: reactionTuViAwarded } });
     } catch (error) {
         await client.query('ROLLBACK').catch(() => {});
         return handleForumRouteError(res, error, 'thả cảm xúc forum');
@@ -14316,6 +15088,33 @@ app.patch('/api/admin/forum/threads/:threadId/review', requireAdminToken, async 
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề cần duyệt.' });
         }
+        let threadTuViAwarded = 0;
+        if (status === 'approved' && oldThread.rows[0].status !== 'approved') {
+            const approvedCount = await client.query(
+                `SELECT COUNT(*)::int AS count
+                 FROM public.user_cultivation_reward_events
+                 WHERE LOWER(username) = LOWER($1)
+                   AND event_type = 'forum_thread_approved'
+                   AND created_at >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`,
+                [rows[0].author_username]
+            );
+            if (Number(approvedCount.rows[0].count) < 2) {
+                threadTuViAwarded += await awardCultivationReward(client, {
+                    username: rows[0].author_username,
+                    points: 15,
+                    eventType: 'forum_thread_approved',
+                    eventKey: `forum-thread-approved:${threadId}`
+                });
+            }
+        }
+        if (isPinned === true && oldThread.rows[0].is_pinned !== true) {
+            threadTuViAwarded += await awardCultivationReward(client, {
+                username: rows[0].author_username,
+                points: 50,
+                eventType: 'forum_thread_pinned',
+                eventKey: `forum-thread-pinned:${threadId}`
+            });
+        }
         if (['approved', 'rejected', 'hidden'].includes(status)) {
             await createForumNotification(client, {
                 recipient: rows[0].author_username, actor: req.admin.username, threadId,
@@ -14328,7 +15127,7 @@ app.patch('/api/admin/forum/threads/:threadId/review', requireAdminToken, async 
             [threadId, status, note || null, req.admin.username]
         );
         await client.query('COMMIT');
-        return res.json({ success: true, data: { id: String(threadId), status, note, isPinned, isLocked } });
+        return res.json({ success: true, data: { id: String(threadId), status, note, isPinned, isLocked, tuViAwarded: threadTuViAwarded } });
     } catch (error) {
         await client.query('ROLLBACK').catch(() => {});
         return handleForumRouteError(res, error, 'duyệt chủ đề forum');
