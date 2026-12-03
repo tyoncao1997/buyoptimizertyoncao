@@ -698,8 +698,6 @@ const SEPAY_BANK_CODE = process.env.SEPAY_BANK_CODE;
 const SEPAY_ACCOUNT_HOLDER = process.env.SEPAY_ACCOUNT_HOLDER;
 const SEPAY_MERCHANT_ID = (process.env.SEPAY_MERCHANT_ID || '').trim();
 const SEPAY_MERCHANT_SECRET = (process.env.SEPAY_MERCHANT_SECRET || '').trim();
-const SEPAY_BRANCH_CODE = (process.env.SEPAY_BRANCH_CODE || '001').trim();
-const SEPAY_BRANCH_TERMINAL_CODE = (process.env.SEPAY_BRANCH_TERMINAL_CODE || '01').trim();
 const SEPAY_PG_IPN_SECRET = (process.env.SEPAY_PG_IPN_SECRET || '').trim();
 const SEPAY_SECRET_ENV = /^spsk_test_/i.test(SEPAY_MERCHANT_SECRET)
     ? 'sandbox'
@@ -12407,34 +12405,31 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             return url.toString();
         };
         console.info(`SePay checkout order created: ${orderCode}; callback origin: ${callbackOrigin}`);
+        // SePay's SDK signs allowed fields in insertion order.
         const checkoutFields = {
-            merchant: SEPAY_MERCHANT_ID,
-            payment_method: 'BANK_TRANSFER',
             operation: 'PURCHASE',
-            order_id: paymentCode,
-            order_description: `Nap tien vi ${users[0].username} (UID ${userId})`,
+            payment_method: 'BANK_TRANSFER',
+            order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
-            order_invoice_number: orderCode,
+            order_description: `Nap tien vi ${users[0].username} (UID ${userId})`,
             customer_id: userId,
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
-            trace_id: `${SEPAY_MERCHANT_ID}-${crypto.randomBytes(11).toString('hex').toUpperCase()}`,
-            branch_code: SEPAY_BRANCH_CODE,
-            branch_terminal_code: SEPAY_BRANCH_TERMINAL_CODE,
-            choose_payment_method: 0,
-            timestamp: Math.floor(Date.now() / 1000)
+            merchant: SEPAY_MERCHANT_ID
         };
-        const signedFields = SEPAY_CHECKOUT_SIGNATURE_FIELDS
-            .filter(field => checkoutFields[field] !== undefined);
+        const signedFieldAllowlist = new Set(SEPAY_CHECKOUT_SIGNATURE_FIELDS);
+        const signedFields = Object.entries(checkoutFields)
+            .filter(([field, value]) => signedFieldAllowlist.has(field) && value !== undefined)
+            .map(([field, value]) => `${field}=${value}`);
         const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
-            .update(signedFields.map(field => `${field}=${checkoutFields[field] ?? ''}`).join(','))
+            .update(signedFields.join(','))
             .digest('base64');
         checkoutFields.signature = signature;
         const checkoutUrl = SEPAY_CHECKOUT_ENV === 'sandbox'
-            ? 'https://pay-sandbox.sepay.vn/v1/checkout'
-            : 'https://pay.sepay.vn/v1/checkout';
+            ? 'https://pay-sandbox.sepay.vn/v1/checkout/init'
+            : 'https://pay.sepay.vn/v1/checkout/init';
         return res.json({
             success: true,
             orderCode,
@@ -12469,8 +12464,8 @@ app.get('/api/sepay/checkout-status', requireUserSession, async (req, res) => {
         merchantSecretPrefix: secretPrefix,
         ipnSecretConfigured: Boolean(SEPAY_PG_IPN_SECRET),
         checkoutUrl: SEPAY_CHECKOUT_ENV === 'sandbox'
-            ? 'https://pay-sandbox.sepay.vn/v1/checkout'
-            : 'https://pay.sepay.vn/v1/checkout',
+            ? 'https://pay-sandbox.sepay.vn/v1/checkout/init'
+            : 'https://pay.sepay.vn/v1/checkout/init',
         frontendUrl: FRONTEND_URL
     });
 });
