@@ -11459,8 +11459,8 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             .digest('base64');
         checkoutFields.signature = signature;
         const checkoutUrl = SEPAY_CHECKOUT_ENV === 'sandbox'
-            ? 'https://sandbox.pay.sepay.vn/v1/init'
-            : 'https://pay.sepay.vn/v1/init';
+            ? 'https://pay-sandbox.sepay.vn/v1/checkout/init'
+            : 'https://pay.sepay.vn/v1/checkout/init';
         return res.json({
             success: true,
             orderCode,
