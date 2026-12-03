@@ -699,7 +699,13 @@ const SEPAY_ACCOUNT_HOLDER = process.env.SEPAY_ACCOUNT_HOLDER;
 const SEPAY_MERCHANT_ID = (process.env.SEPAY_MERCHANT_ID || '').trim();
 const SEPAY_MERCHANT_SECRET = (process.env.SEPAY_MERCHANT_SECRET || '').trim();
 const SEPAY_PG_IPN_SECRET = (process.env.SEPAY_PG_IPN_SECRET || '').trim();
-const SEPAY_CHECKOUT_ENV = (process.env.SEPAY_CHECKOUT_ENV || 'production').trim().toLowerCase();
+const SEPAY_SECRET_ENV = /^spsk_test_/i.test(SEPAY_MERCHANT_SECRET)
+    ? 'sandbox'
+    : /^spsk_live_/i.test(SEPAY_MERCHANT_SECRET)
+        ? 'production'
+        : '';
+const SEPAY_CHECKOUT_ENV_SETTING = (process.env.SEPAY_CHECKOUT_ENV || '').trim().toLowerCase();
+const SEPAY_CHECKOUT_ENV = SEPAY_SECRET_ENV || SEPAY_CHECKOUT_ENV_SETTING || 'production';
 const SEPAY_CHECKOUT_CONFIGURED = Boolean(
     SEPAY_MERCHANT_ID &&
     SEPAY_MERCHANT_SECRET &&
@@ -11411,16 +11417,12 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
                 error: 'SePay Checkout chưa được cấu hình. Hãy kiểm tra SEPAY_MERCHANT_ID, SEPAY_MERCHANT_SECRET, SEPAY_PG_IPN_SECRET và SEPAY_CHECKOUT_ENV trên máy chủ.'
             });
         }
-        if (SEPAY_CHECKOUT_ENV === 'production' && /^spsk_test_/i.test(SEPAY_MERCHANT_SECRET)) {
+        if (SEPAY_CHECKOUT_ENV_SETTING &&
+            SEPAY_SECRET_ENV &&
+            SEPAY_CHECKOUT_ENV_SETTING !== SEPAY_SECRET_ENV) {
             return res.status(503).json({
                 success: false,
-                error: 'Đang dùng Secret Key Sandbox trong môi trường Production. Hãy cập nhật Secret Key LIVE spsk_live_... trên Render.'
-            });
-        }
-        if (SEPAY_CHECKOUT_ENV === 'sandbox' && /^spsk_live_/i.test(SEPAY_MERCHANT_SECRET)) {
-            return res.status(503).json({
-                success: false,
-                error: 'Đang dùng Secret Key Production trong môi trường Sandbox. Hãy cập nhật Secret Key Test spsk_test_... trên Render.'
+                error: `Biến SEPAY_CHECKOUT_ENV=${SEPAY_CHECKOUT_ENV_SETTING} không khớp với Secret Key đang dùng (${SEPAY_SECRET_ENV}). Cập nhật đúng hai giá trị hoặc xoá SEPAY_CHECKOUT_ENV để tự nhận diện.`
             });
         }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
@@ -11450,7 +11452,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
             order_invoice_number: orderCode,
-            order_amount: String(amount),
+            order_amount: amount,
             currency: 'VND',
             order_description: orderDescription,
             success_url: callbackUrl('success'),
