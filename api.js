@@ -11643,6 +11643,118 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
     }
 });
 
+const SEPAY_ORDER_DETAIL_CACHE_MS = 10000;
+const sepayOrderDetailCache = new Map();
+const sepayOrderDetailRequests = new Map();
+
+async function fetchSePayOrderDetail(orderCode) {
+    const now = Date.now();
+    for (const [cachedCode, cached] of sepayOrderDetailCache) {
+        if (cached.expiresAt <= now) sepayOrderDetailCache.delete(cachedCode);
+    }
+
+    const cached = sepayOrderDetailCache.get(orderCode);
+    if (cached && cached.expiresAt > now) return cached.data;
+    const inFlight = sepayOrderDetailRequests.get(orderCode);
+    if (inFlight) return inFlight;
+
+    const apiOrigin = SEPAY_CHECKOUT_ENV === 'sandbox'
+        ? 'https://pgapi-sandbox.sepay.vn'
+        : 'https://pgapi.sepay.vn';
+    const url = `${apiOrigin}/v1/order/detail/${encodeURIComponent(orderCode)}`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const request = (async () => {
+        try {
+            const response = await fetch(url, {
+                method: 'GET',
+                headers: {
+                    Authorization: `Basic ${Buffer.from(`${SEPAY_MERCHANT_ID}:${SEPAY_MERCHANT_SECRET}`).toString('base64')}`,
+                    Accept: 'application/json'
+                },
+                cache: 'no-store',
+                signal: controller.signal
+            });
+            if (!response.ok) {
+                throw new Error(`SePay order detail API returned HTTP ${response.status}.`);
+            }
+            let body;
+            try {
+                body = await response.json();
+            } catch {
+                throw new Error('SePay order detail API returned invalid JSON.');
+            }
+            if (!body || !body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
+                throw new Error('SePay order detail API returned an invalid order.');
+            }
+            return {
+                id: body.data.id || null,
+                order_id: body.data.order_id || null,
+                order_invoice_number: body.data.order_invoice_number || null,
+                order_status: body.data.order_status || null,
+                order_amount: body.data.order_amount,
+                order_currency: body.data.order_currency || null
+            };
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    })();
+    sepayOrderDetailRequests.set(orderCode, request);
+    try {
+        const data = await request;
+        sepayOrderDetailCache.set(orderCode, {
+            data,
+            expiresAt: Date.now() + SEPAY_ORDER_DETAIL_CACHE_MS
+        });
+        return data;
+    } finally {
+        if (sepayOrderDetailRequests.get(orderCode) === request) {
+            sepayOrderDetailRequests.delete(orderCode);
+        }
+    }
+}
+
+async function reconcilePendingSepayIntent(intent) {
+    const orderCode = String(intent.order_code || '').trim().toUpperCase();
+    const providerOrder = await fetchSePayOrderDetail(orderCode);
+    const providerInvoice = String(providerOrder.order_invoice_number || '').trim().toUpperCase();
+    if (providerInvoice !== orderCode) {
+        throw new Error('SePay order detail invoice does not match the pending intent.');
+    }
+    if (String(providerOrder.order_status || '').trim().toUpperCase() !== 'CAPTURED') return;
+
+    const amount = Number(providerOrder.order_amount);
+    const currency = String(providerOrder.order_currency || '').trim().toUpperCase();
+    if (!Number.isSafeInteger(amount) || amount <= 0 ||
+        amount !== Number(intent.amount) || currency !== 'VND') {
+        await pool.query(
+            "UPDATE payment_intents SET status = 'review' WHERE id = $1 AND status = 'pending'",
+            [intent.id]
+        );
+        console.warn(`SePay order detail requires review: order=${orderCode} invalid amount or currency.`);
+        return;
+    }
+
+    const providerOrderId = String(providerOrder.id || providerOrder.order_id || orderCode).trim();
+    const result = await applyWalletDeposit({
+        orderCode,
+        transactionId: `sepay-order-detail:${providerOrderId}`,
+        amount,
+        payload: {
+            source: 'sepay-order-detail',
+            order: {
+                id: providerOrder.id || null,
+                order_id: providerOrder.order_id || null,
+                order_invoice_number: providerInvoice,
+                order_status: 'CAPTURED',
+                order_amount: providerOrder.order_amount,
+                order_currency: currency
+            }
+        }
+    });
+    console.info(`SePay order detail reconciliation: order=${orderCode} status=${result.status}`);
+}
+
 app.get('/api/user/deposit-intents', requireUserSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
@@ -11666,8 +11778,8 @@ app.get('/api/user/deposit-intents', requireUserSession, async (req, res) => {
 app.get('/api/user/deposit-intents/:orderCode', requireUserSession, async (req, res) => {
     try {
         const orderCode = String(req.params.orderCode || '').trim().toUpperCase();
-        const { rows } = await pool.query(
-            `SELECT order_code, amount,
+        let { rows } = await pool.query(
+            `SELECT id, order_code, amount, status AS stored_status,
                     CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                     expires_at, paid_at
              FROM payment_intents
@@ -11675,7 +11787,28 @@ app.get('/api/user/deposit-intents/:orderCode', requireUserSession, async (req, 
             [orderCode, req.username]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy lệnh nạp.' });
-        return res.json({ success: true, deposit: rows[0] });
+
+        const intent = rows[0];
+        let providerCheck = 'not-needed';
+        if (intent.stored_status === 'pending' && SEPAY_CHECKOUT_CONFIGURED) {
+            providerCheck = 'checked';
+            try {
+                await reconcilePendingSepayIntent(intent);
+                ({ rows } = await pool.query(
+                    `SELECT id, order_code, amount, status AS stored_status,
+                            CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
+                            expires_at, paid_at
+                     FROM payment_intents
+                     WHERE gateway = 'sepay' AND order_code = $1 AND LOWER(username) = LOWER($2)`,
+                    [orderCode, req.username]
+                ));
+            } catch (error) {
+                providerCheck = 'unavailable';
+                console.error(`SePay order detail reconciliation failed for ${orderCode}:`, error.message);
+            }
+        }
+        delete rows[0].stored_status;
+        return res.json({ success: true, deposit: rows[0], providerCheck });
     } catch (error) {
         console.error('Deposit status error:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tải trạng thái lệnh nạp.' });
