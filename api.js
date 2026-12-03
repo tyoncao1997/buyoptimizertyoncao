@@ -11488,7 +11488,20 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
              RETURNING expires_at`,
             [orderCode, req.username, amount]
         );
-        const callbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin')) || FRONTEND_URL;
+        const requestedCallbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin'));
+        const requestedCallbackUrl = requestedCallbackOrigin
+            ? new URL(requestedCallbackOrigin)
+            : null;
+        const frontendCallbackUrl = new URL(FRONTEND_URL);
+        const callbackOrigin = requestedCallbackUrl && requestedCallbackUrl.protocol === 'https:'
+            ? requestedCallbackUrl.origin
+            : frontendCallbackUrl.origin;
+        if (new URL(callbackOrigin).protocol !== 'https:') {
+            throw new Error('SePay checkout callbacks must use an HTTPS frontend origin.');
+        }
+        if (requestedCallbackOrigin && (!requestedCallbackUrl || requestedCallbackUrl.protocol !== 'https:')) {
+            console.warn('SePay Checkout: using the configured HTTPS frontend callback because the request origin is not HTTPS.');
+        }
         const callbackUrl = paymentStatus => {
             const url = new URL('/user/deposit.html', callbackOrigin);
             url.searchParams.set('sepay_order', orderCode);
