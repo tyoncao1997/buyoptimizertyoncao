@@ -458,18 +458,13 @@ bot.on('text', async (ctx, next) => {
     }
 });
 function setupTelegramWebhook(app) {
-  if (!BOT_TOKEN || !ADMIN_ID) {
-    console.warn('⚠️ Bỏ qua setup webhook (thiếu token/admin)');
+  if (!TELEGRAM_ENABLED || !ADMIN_ID) {
+    console.warn('⚠️ Bỏ qua setup webhook (thiếu cấu hình bot, webhook secret hoặc admin)');
     return;
   }
-  const url = `${API_BASE}/api/telegram/webhook`;
-  bot.telegram.setWebhook(url, {
-    secret_token: TELEGRAM_WEBHOOK_SECRET,
-    allowed_updates: ['message', 'callback_query']
-  })
-  .then(() => console.log(`✅ [Telegram] Webhook đã được thiết lập: ${url}`))
-  .catch(err => console.error('❌ [Telegram] Lỗi set webhook:', err.message));
-  app.use(bot.webhookCallback('/api/telegram/webhook'));
+  app.use(bot.webhookCallback('/api/telegram/webhook', {
+    secretToken: TELEGRAM_WEBHOOK_SECRET
+  }));
 }
 
 module.exports = {
@@ -1074,7 +1069,7 @@ async function registerTelegramWebhook(baseUrl) {
         await telegramApiCall('setWebhook', {
             url: `${baseUrl}/api/telegram/webhook`,
             secret_token: TELEGRAM_WEBHOOK_SECRET,
-            allowed_updates: ['message'],
+            allowed_updates: ['message', 'callback_query'],
             drop_pending_updates: false
         });
         console.log(`✅ Đã đăng ký Telegram Webhook`);
@@ -1212,8 +1207,16 @@ async function initSePayPaymentIndexes() {
     if (!pool) return;
     try {
         await pool.query(
+            `ALTER TABLE public.payment_events
+             ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+        );
+        await pool.query(
             `CREATE UNIQUE INDEX IF NOT EXISTS payment_events_gateway_transaction_uidx
              ON public.payment_events (gateway, provider_transaction_id)`
+        );
+        await pool.query(
+            `CREATE INDEX IF NOT EXISTS payment_events_created_at_idx
+             ON public.payment_events (created_at)`
         );
         await pool.query(
             `CREATE UNIQUE INDEX IF NOT EXISTS payment_intents_gateway_order_code_uidx
@@ -1885,35 +1888,40 @@ async function cleanupExpiredKeys() {
     }
     if (pool) {
         try {
-            const now = Date.now();
-            const expireBefore24h = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-            const expireBefore18Months = new Date(now - 18 * 30 * 24 * 60 * 60 * 1000).toISOString();
-            const { rowCount: pendingCount } = await pool.query(
-                `DELETE FROM orders WHERE status = 'pending' AND created_at < $1`,
-                [expireBefore24h]
+            const { rowCount: orderCount } = await pool.query(
+                `DELETE FROM public.orders
+                 WHERE status IN (
+                     'pending', 'underpaid', 'cancelled', 'rejected', 'expired',
+                     'paid', 'completed', 'refunded'
+                 )
+                   AND created_at < NOW() - INTERVAL '5 years'`
             );
-            if (pendingCount > 0) {
-                console.log(`🧹 Đã XÓA ${pendingCount} đơn pending quá 24h.`);
-                deletedCount += pendingCount;
+            if (orderCount > 0) {
+                console.log(`🧹 Đã xóa ${orderCount} đơn cũ quá 5 năm.`);
+                deletedCount += orderCount;
             }
-            const { rowCount: cancelCount } = await pool.query(
-                `DELETE FROM orders WHERE status IN ('cancelled', 'rejected') AND created_at < $1`,
-                [expireBefore24h]
+
+            const { rowCount: sepayEventCount } = await pool.query(
+                `DELETE FROM public.payment_events
+                 WHERE gateway = 'sepay'
+                   AND created_at < NOW() - INTERVAL '5 years'`
             );
-            if (cancelCount > 0) {
-                console.log(`🧹 Đã XÓA ${cancelCount} đơn bị từ chối quá 24h.`);
-                deletedCount += cancelCount;
+            if (sepayEventCount > 0) {
+                console.log(`🧹 Đã xóa ${sepayEventCount} sự kiện SePay cũ quá 5 năm.`);
+                deletedCount += sepayEventCount;
             }
-            const { rowCount: archiveCount } = await pool.query(
-                `DELETE FROM orders WHERE status IN ('paid', 'completed', 'refunded') AND created_at < $1`,
-                [expireBefore18Months]
+
+            const { rowCount: sepayIntentCount } = await pool.query(
+                `DELETE FROM public.payment_intents
+                 WHERE gateway = 'sepay'
+                   AND created_at < NOW() - INTERVAL '5 years'`
             );
-            if (archiveCount > 0) {
-                console.log(`🧹 Đã XÓA ${archiveCount} đơn cũ quá 18 tháng.`);
-                deletedCount += archiveCount;
+            if (sepayIntentCount > 0) {
+                console.log(`🧹 Đã xóa ${sepayIntentCount} lệnh nạp SePay cũ quá 5 năm.`);
+                deletedCount += sepayIntentCount;
             }
         } catch (err) {
-            console.error('❌ Lỗi dọn dẹp orders:', err.message);
+            console.error('❌ Lỗi dọn dẹp orders/payment intents:', err.message);
         }
     }
 
@@ -13320,7 +13328,7 @@ app.post('/api/admin/cleanup-now', requireAdminToken, async (req, res) => {
         const result = await cleanupExpiredKeys();
         res.json({
             success: true,
-            message: `Đã xóa ${result.deletedCount} key hết hạn.`
+            message: `Đã dọn ${result.deletedCount} bản ghi quá thời hạn lưu trữ.`
         });
     } catch {
         res.status(500).json({ success: false, error: 'Lỗi server' });
@@ -16555,7 +16563,7 @@ async function startServer() {
         console.log(`🏦 Bank: ${SEPAY_BANK_CODE} - ${SEPAY_BANK_ACCOUNT}\n`);
 
         if (TELEGRAM_ENABLED) {
-            const baseUrl = process.env.BASE_URL || `http://localhost:${PORT}`;
+            const baseUrl = (process.env.BASE_URL || API_BASE).replace(/\/+$/, '');
             if (baseUrl.startsWith('https://')) {
                 await registerTelegramWebhook(baseUrl);
             } else {
