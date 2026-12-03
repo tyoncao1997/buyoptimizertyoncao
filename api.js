@@ -2262,6 +2262,7 @@ const CORS_ALLOWED_ORIGINS = [
     'https://buyoptimizertc.infinityfreeapp.com',
     'https://tcgmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
+    'https://tyoncaommotesting.vercel.app',
     'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
     'http://localhost:3000',
@@ -11508,6 +11509,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             url.searchParams.set('payment', paymentStatus);
             return url.toString();
         };
+        console.info(`SePay checkout order created: ${orderCode}; callback origin: ${callbackOrigin}`);
         const checkoutFields = {
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
@@ -11573,6 +11575,7 @@ app.get('/api/sepay/checkout-status', requireUserSession, async (req, res) => {
 
 app.post('/api/sepay-payment-ipn', async (req, res) => {
     if (!SEPAY_PG_IPN_SECRET) {
+        console.error('SePay Checkout IPN rejected: SEPAY_PG_IPN_SECRET is not configured.');
         return res.status(503).json({ success: false, error: 'SePay Checkout IPN chưa được cấu hình.' });
     }
     if (!safeCompareToken(String(req.get('X-Secret-Key') || ''), SEPAY_PG_IPN_SECRET)) {
@@ -11583,26 +11586,42 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
     try {
         const payload = req.body;
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            console.warn('SePay Checkout IPN rejected: request body is not a JSON object.');
             return res.status(400).json({ success: false, error: 'Dữ liệu IPN không hợp lệ.' });
         }
-        if (payload.notification_type !== 'ORDER_PAID') {
+        const notificationType = String(payload.notification_type || '').trim().toUpperCase();
+        if (notificationType !== 'ORDER_PAID') {
+            console.info(`SePay Checkout IPN ignored: notification=${notificationType || 'missing'}`);
             return res.status(200).json({ success: true, message: 'Ignored notification' });
         }
 
         const order = payload.order;
         const transaction = payload.transaction;
+        if (!order || typeof order !== 'object' || Array.isArray(order) ||
+            !transaction || typeof transaction !== 'object' || Array.isArray(transaction)) {
+            console.warn('SePay Checkout IPN rejected: missing order or transaction object.');
+            return res.status(400).json({ success: false, error: 'Dữ liệu giao dịch IPN không đầy đủ.' });
+        }
         const orderCode = String(order && order.order_invoice_number || '').trim().toUpperCase();
         const transactionId = String(transaction && (transaction.transaction_id || transaction.id) || '').trim();
         const orderAmount = Number(order && order.order_amount);
         const transactionAmount = Number(transaction && transaction.transaction_amount);
-        if (!/^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode) ||
-            !transactionId || transactionId.length > 200 ||
-            !Number.isSafeInteger(orderAmount) || !Number.isSafeInteger(transactionAmount) ||
-            orderAmount <= 0 || transactionAmount !== orderAmount ||
-            String(order.order_currency || '').toUpperCase() !== 'VND' ||
-            String(transaction.transaction_currency || '').toUpperCase() !== 'VND' ||
-            String(order.order_status || '').toUpperCase() !== 'CAPTURED' ||
-            String(transaction.transaction_status || '').toUpperCase() !== 'APPROVED') {
+        const invalidFields = [];
+        if (!/^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode)) invalidFields.push('order_invoice_number');
+        if (!transactionId || transactionId.length > 200) invalidFields.push('transaction_id');
+        if (!Number.isSafeInteger(orderAmount) || orderAmount <= 0) invalidFields.push('order_amount');
+        if (!Number.isSafeInteger(transactionAmount) || transactionAmount !== orderAmount) invalidFields.push('transaction_amount');
+        const orderCurrency = String(order.order_currency || transaction.transaction_currency || '').trim().toUpperCase();
+        if (orderCurrency !== 'VND') invalidFields.push('order_currency');
+        const transactionCurrency = String(transaction.transaction_currency || orderCurrency || '').trim().toUpperCase();
+        if (transactionCurrency !== 'VND') invalidFields.push('transaction_currency');
+        if (String(order.order_status || '').trim().toUpperCase() !== 'CAPTURED') invalidFields.push('order_status');
+        if (String(transaction.transaction_status || '').trim().toUpperCase() !== 'APPROVED') invalidFields.push('transaction_status');
+        if (invalidFields.length) {
+            const loggedOrderCode = /^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode)
+                ? orderCode
+                : 'invalid';
+            console.warn(`SePay Checkout IPN rejected: order=${loggedOrderCode} invalid=${invalidFields.join(',')}`);
             return res.status(400).json({ success: false, error: 'Thông tin giao dịch IPN không hợp lệ.' });
         }
 
@@ -11614,6 +11633,8 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         });
         if (result.status !== 'credited' && result.status !== 'duplicate') {
             console.warn(`SePay Checkout IPN for ${orderCode} was not credited: ${result.status}`);
+        } else {
+            console.info(`SePay Checkout IPN processed: order=${orderCode} status=${result.status}`);
         }
         return res.status(200).json({ success: true, status: result.status });
     } catch (error) {
