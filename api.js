@@ -1206,6 +1206,24 @@ async function initDB() {
     }
 }
 
+async function initSePayPaymentIndexes() {
+    if (!pool) return;
+    try {
+        await pool.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS payment_events_gateway_transaction_uidx
+             ON public.payment_events (gateway, provider_transaction_id)`
+        );
+        await pool.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS payment_intents_gateway_order_code_uidx
+             ON public.payment_intents (gateway, order_code)`
+        );
+        console.log('✅ SePay idempotency indexes are ready.');
+    } catch (error) {
+        console.error('❌ Không thể khởi tạo index chống cộng trùng SePay:', error.message);
+        throw error;
+    }
+}
+
 function normalizeAdminIp(value) {
     const candidate = String(value || '').trim().toLowerCase();
     if (net.isIP(candidate) === 0) return null;
@@ -5984,13 +6002,20 @@ async function applyWalletDeposit({ orderCode, transactionId, amount, payload })
             [orderCode]
         );
         const intent = intents[0];
-        if (!intent || intent.status !== 'pending') {
+        if (!intent) {
             await client.query("UPDATE payment_events SET status = 'unmatched' WHERE gateway = 'sepay' AND provider_transaction_id = $1", [transactionId]);
             await client.query('COMMIT');
             return { status: 'unmatched' };
         }
-        if (new Date(intent.expires_at).getTime() <= Date.now()) {
-            await client.query("UPDATE payment_intents SET status = 'expired' WHERE id = $1", [intent.id]);
+        if (intent.status === 'paid') {
+            await client.query(
+                "UPDATE payment_events SET status = 'duplicate', username = $1 WHERE gateway = 'sepay' AND provider_transaction_id = $2",
+                [intent.username, transactionId]
+            );
+            await client.query('COMMIT');
+            return { status: 'duplicate' };
+        }
+        if (intent.status !== 'pending') {
             await client.query("UPDATE payment_events SET status = 'unmatched' WHERE gateway = 'sepay' AND provider_transaction_id = $1", [transactionId]);
             await client.query('COMMIT');
             return { status: 'unmatched' };
@@ -11463,11 +11488,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
              RETURNING expires_at`,
             [orderCode, req.username, amount]
         );
-        const requestedCallbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin'));
-        const callbackOrigin = requestedCallbackOrigin &&
-            new URL(requestedCallbackOrigin).protocol === 'https:'
-            ? requestedCallbackOrigin
-            : FRONTEND_URL;
+        const callbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin')) || FRONTEND_URL;
         const callbackUrl = paymentStatus => {
             const url = new URL('/user/deposit.html', callbackOrigin);
             url.searchParams.set('sepay_order', orderCode);
@@ -11542,6 +11563,7 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         return res.status(503).json({ success: false, error: 'SePay Checkout IPN chưa được cấu hình.' });
     }
     if (!safeCompareToken(String(req.get('X-Secret-Key') || ''), SEPAY_PG_IPN_SECRET)) {
+        console.warn('SePay Checkout IPN rejected: X-Secret-Key does not match the configured IPN secret.');
         return res.status(401).json({ success: false, error: 'Thông tin xác thực IPN không hợp lệ.' });
     }
 
@@ -11565,6 +11587,7 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
             !Number.isSafeInteger(orderAmount) || !Number.isSafeInteger(transactionAmount) ||
             orderAmount <= 0 || transactionAmount !== orderAmount ||
             String(order.order_currency || '').toUpperCase() !== 'VND' ||
+            String(transaction.transaction_currency || '').toUpperCase() !== 'VND' ||
             String(order.order_status || '').toUpperCase() !== 'CAPTURED' ||
             String(transaction.transaction_status || '').toUpperCase() !== 'APPROVED') {
             return res.status(400).json({ success: false, error: 'Thông tin giao dịch IPN không hợp lệ.' });
@@ -15367,6 +15390,7 @@ app.use((err, req, res, next) => {
 
 async function startServer() {
     await initDB();
+    await initSePayPaymentIndexes();
     await initAdminDashboardTables();
     await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
