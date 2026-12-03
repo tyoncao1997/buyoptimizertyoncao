@@ -11411,6 +11411,18 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
                 error: 'SePay Checkout chưa được cấu hình. Hãy kiểm tra SEPAY_MERCHANT_ID, SEPAY_MERCHANT_SECRET, SEPAY_PG_IPN_SECRET và SEPAY_CHECKOUT_ENV trên máy chủ.'
             });
         }
+        if (SEPAY_CHECKOUT_ENV === 'production' && /^spsk_test_/i.test(SEPAY_MERCHANT_SECRET)) {
+            return res.status(503).json({
+                success: false,
+                error: 'Đang dùng Secret Key Sandbox trong môi trường Production. Hãy cập nhật Secret Key LIVE spsk_live_... trên Render.'
+            });
+        }
+        if (SEPAY_CHECKOUT_ENV === 'sandbox' && /^spsk_live_/i.test(SEPAY_MERCHANT_SECRET)) {
+            return res.status(503).json({
+                success: false,
+                error: 'Đang dùng Secret Key Production trong môi trường Sandbox. Hãy cập nhật Secret Key Test spsk_test_... trên Render.'
+            });
+        }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
         const dbUser = await getUserByUsername(req.username);
         const accountUid = dbUser && dbUser.id != null
@@ -11438,10 +11450,9 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
             order_invoice_number: orderCode,
-            order_amount: amount,
+            order_amount: String(amount),
             currency: 'VND',
             order_description: orderDescription,
-            customer_id: accountUid || customerLabel,
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
