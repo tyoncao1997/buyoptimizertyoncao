@@ -490,7 +490,7 @@ const BAND_DURATION_MS = BAND_DURATION_DAYS * 24 * 60 * 60 * 1000;
 const BCRYPT_ROUNDS = 10;
 const PORT = process.env.PORT || 3000;
 const KHOAHOC_URL = process.env.KHOAHOC_URL || 'https://caoquangtuan.net';
-const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://buyoptimizertc.infinityfreeapp.com').trim().replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://tyoncaommo.vn').trim().replace(/\/+$/, '');
 
 const KEY_EXPIRE_HOURS = 24;
 const KEY_EXPIRE_MS = KEY_EXPIRE_HOURS * 60 * 60 * 1000;
@@ -692,16 +692,27 @@ if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN || !JWT_SECRET) {
    SECTION 7: PAYMENT GATEWAYS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const SEPAY_WEBHOOK_SECRET = process.env.SEPAY_WEBHOOK_SECRET;
+const SEPAY_WEBHOOK_SECRET = (process.env.SEPAY_WEBHOOK_SECRET || '').trim();
 const SEPAY_BANK_ACCOUNT = process.env.SEPAY_BANK_ACCOUNT;
 const SEPAY_BANK_CODE = process.env.SEPAY_BANK_CODE;
 const SEPAY_ACCOUNT_HOLDER = process.env.SEPAY_ACCOUNT_HOLDER;
-const SEPAY_CONFIGURED = Boolean(
+const SEPAY_MERCHANT_ID = (process.env.SEPAY_MERCHANT_ID || '').trim();
+const SEPAY_MERCHANT_SECRET = (process.env.SEPAY_MERCHANT_SECRET || '').trim();
+const SEPAY_PG_IPN_SECRET = (process.env.SEPAY_PG_IPN_SECRET || '').trim();
+const SEPAY_CHECKOUT_ENV = (process.env.SEPAY_CHECKOUT_ENV || 'production').trim().toLowerCase();
+const SEPAY_CHECKOUT_CONFIGURED = Boolean(
+    SEPAY_MERCHANT_ID &&
+    SEPAY_MERCHANT_SECRET &&
+    SEPAY_PG_IPN_SECRET &&
+    ['sandbox', 'production'].includes(SEPAY_CHECKOUT_ENV)
+);
+const SEPAY_BANK_WEBHOOK_CONFIGURED = Boolean(
     SEPAY_WEBHOOK_SECRET &&
     /^[A-Z0-9]{2,20}$/i.test(SEPAY_BANK_CODE || '') &&
     /^\d{6,20}$/.test(SEPAY_BANK_ACCOUNT || '') &&
     SEPAY_ACCOUNT_HOLDER
 );
+const SEPAY_CONFIGURED = SEPAY_CHECKOUT_CONFIGURED;
 
 if (!SEPAY_WEBHOOK_SECRET) {
     console.warn('SePay webhook disabled until SEPAY_WEBHOOK_SECRET is configured.');
@@ -1848,8 +1859,7 @@ const emailTemplates = {
               <div style="display:inline-block; padding:10px 22px; border:1px solid rgba(212,175,55,0.5); border-radius:50px; margin-bottom:20px;">
                 <span style="color:#d4af37; font-size:11px; letter-spacing:3px; font-weight:600; text-transform:uppercase;">Premium Membership</span>
               </div>
-              <h1 style="margin:0; color:#ffffff; font-size:26px; font-weight:300; letter-spacing:4px; text-transform:uppercase;">TyonCao</h1>
-              <p style="margin:8px 0 0; color:#d4af37; font-size:13px; letter-spacing:6px; font-weight:500; text-transform:uppercase;">Global Optimizer</p>
+              <h1 style="margin:0; color:#ffffff; font-size:26px; font-weight:300; letter-spacing:4px; text-transform:uppercase;">TYONCAOMMO.VN</h1>
               <div style="width:60px; height:2px; background:linear-gradient(90deg, transparent, #d4af37, transparent); margin:24px auto 0;"></div>
             </td>
           </tr>
@@ -1858,7 +1868,7 @@ const emailTemplates = {
               <p style="margin:0 0 8px; color:#0e7490; font-size:12px; letter-spacing:2px; font-weight:600; text-transform:uppercase;">Kính gửi Quý khách</p>
               <h2 style="margin:0 0 24px; color:#0f172a; font-size:24px; font-weight:600; line-height:1.3;">${fullName}</h2>
               <p style="margin:0 0 18px; color:#475569; font-size:15px; line-height:1.8;">
-                Thay mặt <strong style="color:#0f172a;">TyonCao Global Optimizer</strong>, chúng tôi trân trọng gửi đến Quý khách lời chào mừng nồng nhiệt nhất.
+                Thay mặt <strong style="color:#0f172a;">TYONCAOMMO.VN</strong>, chúng tôi trân trọng gửi đến Quý khách lời chào mừng nồng nhiệt nhất.
               </p>
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:28px 0;">
                 <tr>
@@ -1879,7 +1889,7 @@ const emailTemplates = {
           </tr>
           <tr>
             <td style="background-color:#0f172a; padding:32px 40px; text-align:center;">
-              <p style="margin:0; color:#d4af37; font-size:12px; letter-spacing:3px; font-weight:600; text-transform:uppercase;">TyonCao Global Optimizer</p>
+              <p style="margin:0; color:#d4af37; font-size:12px; letter-spacing:3px; font-weight:600; text-transform:uppercase;">TYONCAOMMO.VN</p>
             </td>
           </tr>
         </table>
@@ -1911,8 +1921,7 @@ const emailTemplates = {
               <div style="display:inline-block; padding:9px 26px; background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.45); border-radius:50px; margin-bottom:20px;">
                 <span style="color:#ffffff; font-size:11px; letter-spacing:4px; font-weight:700; text-transform:uppercase;">✦ CHÚC MỪNG THĂNG HẠNG ✦</span>
               </div>
-              <h1 style="margin:0; color:#ffffff; font-size:22px; font-weight:300; letter-spacing:7px; text-transform:uppercase;">TYONCAO</h1>
-              <p style="margin:6px 0 0; color:#ffffff; font-size:11px; letter-spacing:9px; font-weight:500; text-transform:uppercase; opacity:0.9;">Global Optimizer</p>
+              <h1 style="margin:0; color:#ffffff; font-size:22px; font-weight:300; letter-spacing:7px; text-transform:uppercase;">TYONCAOMMO.VN</h1>
             </td>
           </tr>
           <tr>
@@ -1959,7 +1968,7 @@ const emailTemplates = {
           </tr>
           <tr>
             <td style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%); padding:32px 40px; text-align:center;">
-              <p style="margin:0; color:${tierColor}; font-size:11px; letter-spacing:4px; font-weight:700; text-transform:uppercase;">TyonCao Global Optimizer</p>
+              <p style="margin:0; color:${tierColor}; font-size:11px; letter-spacing:4px; font-weight:700; text-transform:uppercase;">TYONCAOMMO.VN</p>
             </td>
           </tr>
         </table>
@@ -1981,7 +1990,7 @@ const emailTemplates = {
                 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width: 600px; width: 100%; background: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);">
                     <tr>
                         <td style="background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #3b82f6 100%); padding: 40px 30px; text-align: center;">
-                            <h1 style="margin: 0; font-size: 22px; font-weight: 700; color: #ffffff; letter-spacing: 1.5px; text-transform: uppercase;">TYONCAO</h1>
+                            <h1 style="margin: 0; font-size: 22px; font-weight: 700; color: #ffffff; letter-spacing: 1.5px; text-transform: uppercase;">TYONCAOMMO.VN</h1>
                         </td>
                     </tr>
                     <tr>
@@ -1994,7 +2003,7 @@ const emailTemplates = {
                     </tr>
                     <tr>
                         <td style="background: #f8fafc; padding: 24px 40px; border-top: 1px solid #e2e8f0; text-align: center;">
-                            <p style="margin: 0; font-size: 12px; color: #94a3b8;">© ${new Date().getFullYear()} TyonCao Global Optimizer</p>
+                            <p style="margin: 0; font-size: 12px; color: #94a3b8;">© ${new Date().getFullYear()} TYONCAOMMO.VN</p>
                         </td>
                     </tr>
                 </table>
@@ -2031,7 +2040,7 @@ const emailTemplates = {
           </div>
           <p style="margin:20px 0 0;color:#64748b;font-size:12px;">Nếu bạn không yêu cầu thao tác này, hãy bỏ qua email này.</p>
         </td></tr>
-        <tr><td style="padding:18px 24px;border-top:1px solid #e2e8f0;text-align:center;color:#94a3b8;font-size:11px;">© ${new Date().getFullYear()} TyonCao Global Optimizer</td></tr>
+        <tr><td style="padding:18px 24px;border-top:1px solid #e2e8f0;text-align:center;color:#94a3b8;font-size:11px;">© ${new Date().getFullYear()} TYONCAOMMO.VN</td></tr>
       </table>
     </td></tr>
   </table>
@@ -2046,12 +2055,12 @@ const emailTemplates = {
 <body style="margin:0; padding:0; background:#eef2f7; font-family: 'Segoe UI', Arial, sans-serif;">
   <div style="max-width:620px; margin:0 auto; padding:32px 16px;">
     <div style="text-align:center; padding:8px 0 28px;">
-      <h1 style="margin:14px 0 4px; font-size:19px; font-weight:800; letter-spacing:2px; color:#1e3a5f;">TYONCAO GLOBAL OPTIMIZER</h1>
+      <h1 style="margin:14px 0 4px; font-size:19px; font-weight:800; letter-spacing:2px; color:#1e3a5f;">TYONCAOMMO.VN</h1>
     </div>
     <div style="background:#ffffff; border-radius:18px; overflow:hidden; box-shadow:0 10px 40px rgba(15,23,42,0.08); border:1px solid #e2e8f0;">
       <div style="background:linear-gradient(135deg,#0f2744 0%,#1e3a5f 50%,#2c5282 100%); padding:32px 24px; text-align:center;">
         <h2 style="margin:0 0 6px; color:#ffffff; font-size:21px; font-weight:700;">GIAO DỊCH THÀNH CÔNG</h2>
-        <p style="margin:0; color:#cbd5e1; font-size:13px;">Cảm ơn Quý khách đã tin tưởng TyonCao Shop</p>
+        <p style="margin:0; color:#cbd5e1; font-size:13px;">Cảm ơn Quý khách đã tin tưởng TYONCAOMMO.VN</p>
       </div>
       <div style="padding:28px 24px;">
         <div style="background:#f8fafc; border:1px dashed #cbd5e1; border-radius:12px; padding:14px 18px; text-align:center; margin-bottom:24px;">
@@ -2235,7 +2244,7 @@ app.use((req, res, next) => {
     return next();
 });
 
-app.post('/api/sepay-webhook', express.raw({ type: 'application/json' }), handleSePayWebhook);
+app.post(['/api/sepay-webhook', '/'], express.raw({ type: 'application/json' }), handleSePayWebhook);
 
 app.use(express.json({ limit: '50mb' }));
 setupTelegramWebhook(app);
@@ -6029,7 +6038,7 @@ async function handleSePayWebhook(req, res) {
         if (!safeCompareToken(signature, expected)) return res.status(401).json({ success: false, error: 'Chữ ký webhook không hợp lệ.' });
 
         const data = JSON.parse(rawBody);
-        if (String(data.transferType || '').toLowerCase() !== 'in') return res.status(200).json({ success: true, message: 'Ignored' });
+        if (String(data.transferType || '').toLowerCase() !== 'in') return res.status(200).json({ success: true });
         const amount = Number(data.transferAmount);
         const transactionId = String(data.id || data.transactionId || data.referenceCode || '').trim();
         const content = `${data.code || ''} ${data.content || data.description || ''}`.toUpperCase().replace(/\s+/g, ' ').trim();
@@ -6040,10 +6049,13 @@ async function handleSePayWebhook(req, res) {
         const depositMatch = content.match(/\bNAP[A-Z0-9]{10,32}\b/);
         if (depositMatch) {
             const result = await applyWalletDeposit({ orderCode: depositMatch[0], transactionId, amount, payload: data });
-            return res.status(200).json({ success: true, message: result.status });
+            if (result.status !== 'credited' && result.status !== 'duplicate') {
+                console.warn(`SePay bank webhook for ${depositMatch[0]} was not credited: ${result.status}`);
+            }
+            return res.status(200).json({ success: true });
         }
         const orderMatch = content.match(/TYON[A-Z0-9]{6,}/);
-        if (!orderMatch) return res.status(200).json({ success: true, message: 'No matching order' });
+        if (!orderMatch) return res.status(200).json({ success: true });
 
         const client = await pool.connect();
         let notifyOrder = null;
@@ -6057,7 +6069,7 @@ async function handleSePayWebhook(req, res) {
             );
             if (!inserted.length) {
                 await client.query('COMMIT');
-                return res.status(200).json({ success: true, message: 'Duplicate transaction' });
+                return res.status(200).json({ success: true });
             }
             const { rows } = await client.query(
                 "SELECT * FROM orders WHERE status IN ('pending', 'underpaid') AND UPPER(REPLACE(order_code, ' ', '')) = $1 FOR UPDATE",
@@ -6067,7 +6079,7 @@ async function handleSePayWebhook(req, res) {
             if (!order) {
                 await client.query("UPDATE payment_events SET status = 'unmatched' WHERE gateway = 'sepay' AND provider_transaction_id = $1", [transactionId]);
                 await client.query('COMMIT');
-                return res.status(200).json({ success: true, message: 'No matching order' });
+                return res.status(200).json({ success: true });
             }
             const received = Number(order.paid_amount || 0) + amount;
             const status = received >= Number(order.amount) ? 'paid' : 'underpaid';
@@ -6482,10 +6494,10 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, async
 
         const mailSent = await sendEmailImmediate(
             emailKey,
-            '[TyonCao] Mã xác minh đăng ký tài khoản của bạn',
+            '[TYONCAOMMO.VN] Mã xác minh đăng ký tài khoản của bạn',
             `<div style="font-family:sans-serif;padding:40px 20px;background:#f6f8fa;">
                 <div style="max-width:600px;margin:0 auto;background:#fff;padding:32px;border-radius:8px;">
-                    <h2 style="color:#24292f;margin:0 0 16px;">[TyonCao] Vui lòng xác minh đăng ký</h2>
+                    <h2 style="color:#24292f;margin:0 0 16px;">[TYONCAOMMO.VN] Vui lòng xác minh đăng ký</h2>
                     <p style="color:#24292f;font-size:14px;">Mã xác minh của bạn:</p>
                     <div style="background:#f6f8fa;padding:24px;text-align:center;border-radius:6px;margin:24px 0;">
                         <div style="font-family:monospace;font-size:42px;font-weight:700;color:#0969da;letter-spacing:6px;">${otp}</div>
@@ -6734,7 +6746,7 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
 
         createUserNotification({
             username: usernameTrim,
-            title: 'Chào mừng bạn đến với TyonCao',
+            title: 'Chào mừng bạn đến với TYONCAOMMO.VN',
             contentHtml: `<p>Xin chào ${escapeHtml(fullNameTrim)}. Tài khoản của bạn đã được tạo thành công.</p>`,
             contentText: `Xin chào ${fullNameTrim}. Tài khoản của bạn đã được tạo thành công.`,
             type: 'system',
@@ -6806,7 +6818,7 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
 
         const emailSent = await sendEmailImmediate(
             record.email,
-            'Hướng dẫn đặt lại mật khẩu - TyonCao Global Optimizer',
+            'Hướng dẫn đặt lại mật khẩu - TYONCAOMMO.VN',
             emailTemplates.forgotPassword(user.full_name, resetUrl.href, token),
             'password-reset'
         );
@@ -11391,8 +11403,11 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         if (!Number.isSafeInteger(amount) || amount < 10000 || amount > 50000000) {
             return res.status(400).json({ success: false, error: 'Số tiền phải từ 10.000đ đến 50.000.000đ.' });
         }
-        if (!SEPAY_CONFIGURED) {
-            return res.status(503).json({ success: false, error: 'Thông tin tài khoản SePay chưa được cấu hình đầy đủ.' });
+        if (!SEPAY_CHECKOUT_CONFIGURED) {
+            return res.status(503).json({
+                success: false,
+                error: 'SePay Checkout chưa được cấu hình. Hãy kiểm tra SEPAY_MERCHANT_ID, SEPAY_MERCHANT_SECRET, SEPAY_PG_IPN_SECRET và SEPAY_CHECKOUT_ENV trên máy chủ.'
+            });
         }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
         const { rows } = await pool.query(
@@ -11401,18 +11416,111 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
              RETURNING expires_at`,
             [orderCode, req.username, amount]
         );
-        const qrUrl = `https://img.vietqr.io/image/${encodeURIComponent(SEPAY_BANK_CODE)}-${encodeURIComponent(SEPAY_BANK_ACCOUNT)}-qr_only.png?amount=${amount}&addInfo=${encodeURIComponent(orderCode)}&accountName=${encodeURIComponent(SEPAY_ACCOUNT_HOLDER)}`;
+        const callbackUrl = paymentStatus => {
+            const url = new URL('/user/deposit.html', FRONTEND_URL);
+            url.searchParams.set('sepay_order', orderCode);
+            url.searchParams.set('payment', paymentStatus);
+            return url.toString();
+        };
+        const checkoutFields = {
+            operation: 'PURCHASE',
+            payment_method: 'BANK_TRANSFER',
+            order_invoice_number: orderCode,
+            order_amount: amount,
+            currency: 'VND',
+            order_description: 'Nap tien vao vi Tyon',
+            success_url: callbackUrl('success'),
+            error_url: callbackUrl('error'),
+            cancel_url: callbackUrl('cancel'),
+            merchant: SEPAY_MERCHANT_ID
+        };
+        const signedFields = Object.keys(checkoutFields).filter(field => [
+            'merchant',
+            'env',
+            'operation',
+            'payment_method',
+            'order_amount',
+            'currency',
+            'order_invoice_number',
+            'order_description',
+            'customer_id',
+            'agreement_id',
+            'agreement_name',
+            'agreement_type',
+            'agreement_payment_frequency',
+            'agreement_amount_per_payment',
+            'success_url',
+            'error_url',
+            'cancel_url',
+            'order_id'
+        ].includes(field) && checkoutFields[field] !== undefined);
+        const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
+            .update(signedFields.map(field => `${field}=${checkoutFields[field] ?? ''}`).join(','))
+            .digest('base64');
+        checkoutFields.signature = signature;
+        const checkoutUrl = SEPAY_CHECKOUT_ENV === 'sandbox'
+            ? 'https://sandbox.pay.sepay.vn/v1/init'
+            : 'https://pay.sepay.vn/v1/init';
         return res.json({
             success: true,
             orderCode,
             amount,
-            qrUrl,
+            checkoutUrl,
+            checkoutFields,
             expiresAt: rows[0].expires_at,
-            bankInfo: { bankCode: SEPAY_BANK_CODE, accountNumber: SEPAY_BANK_ACCOUNT, accountHolder: SEPAY_ACCOUNT_HOLDER }
         });
     } catch (error) {
         console.error('SePay create order error:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tạo lệnh nạp SePay.' });
+    }
+});
+
+app.post('/api/sepay-payment-ipn', async (req, res) => {
+    if (!SEPAY_PG_IPN_SECRET) {
+        return res.status(503).json({ success: false, error: 'SePay Checkout IPN chưa được cấu hình.' });
+    }
+    if (!safeCompareToken(String(req.get('X-Secret-Key') || ''), SEPAY_PG_IPN_SECRET)) {
+        return res.status(401).json({ success: false, error: 'Thông tin xác thực IPN không hợp lệ.' });
+    }
+
+    try {
+        const payload = req.body;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            return res.status(400).json({ success: false, error: 'Dữ liệu IPN không hợp lệ.' });
+        }
+        if (payload.notification_type !== 'ORDER_PAID') {
+            return res.status(200).json({ success: true, message: 'Ignored notification' });
+        }
+
+        const order = payload.order;
+        const transaction = payload.transaction;
+        const orderCode = String(order && order.order_invoice_number || '').trim().toUpperCase();
+        const transactionId = String(transaction && (transaction.transaction_id || transaction.id) || '').trim();
+        const orderAmount = Number(order && order.order_amount);
+        const transactionAmount = Number(transaction && transaction.transaction_amount);
+        if (!/^NAP[A-F0-9]{16}$/.test(orderCode) ||
+            !transactionId || transactionId.length > 200 ||
+            !Number.isSafeInteger(orderAmount) || !Number.isSafeInteger(transactionAmount) ||
+            orderAmount <= 0 || transactionAmount !== orderAmount ||
+            String(order.order_currency || '').toUpperCase() !== 'VND' ||
+            String(order.order_status || '').toUpperCase() !== 'CAPTURED' ||
+            String(transaction.transaction_status || '').toUpperCase() !== 'APPROVED') {
+            return res.status(400).json({ success: false, error: 'Thông tin giao dịch IPN không hợp lệ.' });
+        }
+
+        const result = await applyWalletDeposit({
+            orderCode,
+            transactionId,
+            amount: transactionAmount,
+            payload
+        });
+        if (result.status !== 'credited' && result.status !== 'duplicate') {
+            console.warn(`SePay Checkout IPN for ${orderCode} was not credited: ${result.status}`);
+        }
+        return res.status(200).json({ success: true, status: result.status });
+    } catch (error) {
+        console.error('SePay Checkout IPN error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể xử lý thông báo thanh toán SePay.' });
     }
 });
 
@@ -12163,7 +12271,8 @@ app.get('/api/health', globalLimiter, async (req, res) => {
         uptime: process.uptime(),
         storage: USE_GIST ? 'github-gist' : 'local-file',
         emailConfigured: !!(process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN),
-        sepayConfigured: SEPAY_CONFIGURED,
+        sepayConfigured: SEPAY_CHECKOUT_CONFIGURED,
+        sepayBankWebhookConfigured: SEPAY_BANK_WEBHOOK_CONFIGURED,
         googleConfigured: !!GOOGLE_CLIENT_ID,
         totalUsers, totalKeys, pendingKeys, confirmedKeys, totalFeedbacks,
         totalOrders: orderStats.total,
@@ -12648,7 +12757,7 @@ app.get('/api/unsubscribe', async (req, res) => {
 .box{background:#fff;padding:40px;border-radius:14px;box-shadow:0 4px 24px rgba(0,0,0,0.08);text-align:center;max-width:440px;}
 h1{color:#0f172a;font-size:22px;margin:0 0 12px;}p{color:#64748b;line-height:1.6;margin:0;}</style></head>
 <body><div class="box"><h1>✅ Đã hủy nhận thông báo</h1>
-<p>Email <strong>${escapeHtml(email)}</strong> sẽ không nhận thêm thông báo từ TyonCao.</p></div></body></html>`);
+<p>Email <strong>${escapeHtml(email)}</strong> sẽ không nhận thêm thông báo từ TYONCAOMMO.VN.</p></div></body></html>`);
     } catch (err) {
         console.error('Unsubscribe error:', err);
         res.status(500).send('<h1>Lỗi server</h1>');
@@ -15224,7 +15333,8 @@ async function startServer() {
         console.log(`📨 Telegram Bot: ${TELEGRAM_ENABLED ? '✅ Đã cấu hình' : '❌ CHƯA'}`);
         console.log(`☁️  Storage Keys/Feedbacks: ${USE_GIST ? 'GitHub Gist' : 'LOCAL FILE'}`);
         console.log(`🗄️  Storage Users/Orders/Sessions: Supabase`);
-        console.log(`💳 SePay: ${SEPAY_CONFIGURED ? '✅ Đã cấu hình' : '❌ CHƯA'}`);
+        console.log(`💳 SePay Checkout: ${SEPAY_CHECKOUT_CONFIGURED ? '✅ Đã cấu hình' : '❌ CHƯA'}`);
+        console.log(`🔔 SePay Bank Webhook (legacy QR): ${SEPAY_BANK_WEBHOOK_CONFIGURED ? '✅ Đã cấu hình' : '❌ CHƯA'}`);
         console.log(`🔑 Google OAuth: ${GOOGLE_CLIENT_ID ? '✅ Đã cấu hình' : '❌ CHƯA'}`);
         console.log(`🚫 Band System: ✅ BẬT (7 ngày + kháng cáo)`);
         console.log(`🌐 Frontend URL: ${FRONTEND_URL}`);
