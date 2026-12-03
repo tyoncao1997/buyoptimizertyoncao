@@ -732,6 +732,8 @@ const SEPAY_CHECKOUT_SIGNATURE_FIELDS = [
     'cancel_url',
     'order_id'
 ];
+const SEPAY_ORDER_CODE_PATTERN = /^(?:NAP[A-F0-9]{16}|SEP\d+T\d{13}|SEP\d+TI\d{12})$/;
+const SEPAY_PAYMENT_CODE_PATTERN = /^PAY[A-F0-9]{17}$/;
 const SEPAY_BANK_WEBHOOK_CONFIGURED = Boolean(
     SEPAY_WEBHOOK_SECRET &&
     /^[A-Z0-9]{2,20}$/i.test(SEPAY_BANK_CODE || '') &&
@@ -1220,6 +1222,15 @@ async function initSePayPaymentIndexes() {
         await pool.query(
             `ALTER TABLE public.payment_intents
              ADD COLUMN IF NOT EXISTS reconciliation_checked_at TIMESTAMPTZ`
+        );
+        await pool.query(
+            `ALTER TABLE public.payment_intents
+             ADD COLUMN IF NOT EXISTS payment_code TEXT`
+        );
+        await pool.query(
+            `CREATE UNIQUE INDEX IF NOT EXISTS payment_intents_gateway_payment_code_uidx
+             ON public.payment_intents (gateway, payment_code)
+             WHERE payment_code IS NOT NULL`
         );
         await pool.query(
             `CREATE INDEX IF NOT EXISTS payment_intents_sepay_reconciliation_idx
@@ -6901,7 +6912,18 @@ async function applyWalletDeposit({ orderCode, transactionId, amount, payload })
             await client.query('COMMIT');
             return { status: 'duplicate' };
         }
-        history.push({ amount, method: 'sepay', content: orderCode, transactionId, at: new Date().toISOString() });
+        const paymentCode = String(
+            intent.payment_code || payload && payload.order && payload.order.order_id || ''
+        ).trim().toUpperCase();
+        const depositReference = SEPAY_PAYMENT_CODE_PATTERN.test(paymentCode) ? paymentCode : orderCode;
+        history.push({
+            amount,
+            method: 'sepay',
+            content: depositReference,
+            orderCode,
+            transactionId,
+            at: new Date().toISOString()
+        });
         await client.query('UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3', [amount, JSON.stringify(history), user.username]);
         await client.query("UPDATE payment_intents SET status = 'paid', provider_transaction_id = $1, paid_at = NOW(), raw_payload = $2::jsonb WHERE id = $3", [transactionId, JSON.stringify(payload), intent.id]);
         await client.query("UPDATE payment_events SET status = 'credited', username = $1 WHERE gateway = 'sepay' AND provider_transaction_id = $2", [user.username, transactionId]);
@@ -12338,13 +12360,25 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         if (!/^\d+$/.test(userId)) {
             throw new Error('Invalid numeric user ID for SePay order.');
         }
-        const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
-        const { rows } = await pool.query(
-            `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
-             VALUES ('sepay', $1, $2, $3, 'pending', NOW() + INTERVAL '30 minutes')
-             RETURNING expires_at`,
-            [orderCode, req.username, amount]
-        );
+        let paymentCode;
+        let orderCode;
+        let expiresAt;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            paymentCode = `PAY${crypto.randomBytes(9).toString('hex').toUpperCase().slice(0, 17)}`;
+            orderCode = `SEP${userId}T${Date.now() + attempt}`;
+            const { rows } = await pool.query(
+                `INSERT INTO payment_intents (gateway, order_code, payment_code, username, amount, status, expires_at)
+                 VALUES ('sepay', $1, $2, $3, $4, 'pending', NOW() + INTERVAL '30 minutes')
+                 ON CONFLICT DO NOTHING
+                 RETURNING expires_at`,
+                [orderCode, paymentCode, req.username, amount]
+            );
+            if (rows.length) {
+                expiresAt = rows[0].expires_at;
+                break;
+            }
+        }
+        if (!expiresAt) throw new Error('Unable to allocate a unique SePay order code.');
         const requestedCallbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin'));
         const requestedCallbackUrl = requestedCallbackOrigin
             ? new URL(requestedCallbackOrigin)
@@ -12366,6 +12400,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         const callbackUrl = paymentStatus => {
             const url = new URL('/user/deposit.html', callbackOrigin);
             url.searchParams.set('sepay_order', orderCode);
+            url.searchParams.set('sepay_payment_code', paymentCode);
             url.searchParams.set('payment', paymentStatus);
             return url.toString();
         };
@@ -12373,20 +12408,19 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         const checkoutFields = {
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
+            order_id: paymentCode,
             order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
             order_description: `Nap tien vi ${users[0].username} (UID ${userId})`,
+            customer_id: userId,
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
             merchant: SEPAY_MERCHANT_ID
         };
-        const signedFields = Object.keys(checkoutFields)
-            .filter(field =>
-                SEPAY_CHECKOUT_SIGNATURE_FIELDS.includes(field) &&
-                checkoutFields[field] !== undefined
-            );
+        const signedFields = SEPAY_CHECKOUT_SIGNATURE_FIELDS
+            .filter(field => checkoutFields[field] !== undefined);
         const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
             .update(signedFields.map(field => `${field}=${checkoutFields[field] ?? ''}`).join(','))
             .digest('base64');
@@ -12397,10 +12431,11 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         return res.json({
             success: true,
             orderCode,
+            paymentCode,
             amount,
             checkoutUrl,
             checkoutFields,
-            expiresAt: rows[0].expires_at,
+            expiresAt,
         });
     } catch (error) {
         console.error('SePay create order error:', error.message);
@@ -12467,7 +12502,7 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         const orderAmount = Number(order && order.order_amount);
         const transactionAmount = Number(transaction && transaction.transaction_amount);
         const invalidFields = [];
-        if (!/^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode)) invalidFields.push('order_invoice_number');
+        if (!SEPAY_ORDER_CODE_PATTERN.test(orderCode)) invalidFields.push('order_invoice_number');
         if (!transactionId || transactionId.length > 200) invalidFields.push('transaction_id');
         if (!Number.isSafeInteger(orderAmount) || orderAmount <= 0) invalidFields.push('order_amount');
         if (!Number.isSafeInteger(transactionAmount) || transactionAmount !== orderAmount) invalidFields.push('transaction_amount');
@@ -12478,7 +12513,7 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         if (String(order.order_status || '').trim().toUpperCase() !== 'CAPTURED') invalidFields.push('order_status');
         if (String(transaction.transaction_status || '').trim().toUpperCase() !== 'APPROVED') invalidFields.push('transaction_status');
         if (invalidFields.length) {
-            const loggedOrderCode = /^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode)
+            const loggedOrderCode = SEPAY_ORDER_CODE_PATTERN.test(orderCode)
                 ? orderCode
                 : 'invalid';
             console.warn(`SePay Checkout IPN rejected: order=${loggedOrderCode} invalid=${invalidFields.join(',')}`);
@@ -12674,7 +12709,7 @@ async function runSepayReconciliationSweep() {
 app.get('/api/user/deposit-intents', requireUserSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT order_code, amount, created_at,
+            `SELECT order_code, payment_code, amount, created_at,
                     CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                     expires_at, paid_at
              FROM payment_intents
@@ -12695,7 +12730,7 @@ app.get('/api/user/deposit-intents/:orderCode', requireUserSession, async (req, 
     try {
         const orderCode = String(req.params.orderCode || '').trim().toUpperCase();
         let { rows } = await pool.query(
-            `SELECT id, order_code, amount, status AS stored_status,
+            `SELECT id, order_code, payment_code, amount, status AS stored_status,
                     CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                     expires_at, paid_at
              FROM payment_intents
@@ -12711,7 +12746,7 @@ app.get('/api/user/deposit-intents/:orderCode', requireUserSession, async (req, 
             try {
                 await reconcilePendingSepayIntent(intent);
                 ({ rows } = await pool.query(
-                    `SELECT id, order_code, amount, status AS stored_status,
+                    `SELECT id, order_code, payment_code, amount, status AS stored_status,
                             CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                             expires_at, paid_at
                      FROM payment_intents
