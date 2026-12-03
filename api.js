@@ -11456,7 +11456,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         if (!/^\d+$/.test(userId)) {
             throw new Error('Invalid numeric user ID for SePay order.');
         }
-        const orderCode = `SEP${userId}TI${crypto.randomInt(0, 1000000000000).toString().padStart(12, '0')}`;
+        const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
         const transferCode = `PAY${crypto.randomBytes(9).toString('hex').toUpperCase()}`;
         const { rows } = await pool.query(
             `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
