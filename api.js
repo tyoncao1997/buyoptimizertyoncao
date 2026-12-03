@@ -10332,6 +10332,8 @@ app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
             success: true,
             user: {
                 username: dbUser.username,
+                id: dbUser.id,
+                uid: dbUser.id,
                 avatar: dbUser.avatar_url || '',
                 balance: Number(dbUser.balance) || 0,
                 fullName: dbUser.full_name || '',
@@ -11410,6 +11412,16 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             });
         }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+        const dbUser = await getUserByUsername(req.username);
+        const accountUid = dbUser && dbUser.id != null
+            ? String(dbUser.id).trim()
+            : '';
+        const customerLabel = dbUser && dbUser.username
+            ? String(dbUser.username).trim()
+            : String(req.username).trim();
+        const orderDescription = accountUid
+            ? `Nạp tiền ví ${customerLabel} (UID ${accountUid})`
+            : `Nạp tiền ví ${customerLabel}`;
         const { rows } = await pool.query(
             `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
              VALUES ('sepay', $1, $2, $3, 'pending', NOW() + INTERVAL '30 minutes')
@@ -11428,13 +11440,14 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
-            order_description: 'Nap tien vao vi Tyon',
+            order_description: orderDescription,
+            customer_id: accountUid || customerLabel,
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
             merchant: SEPAY_MERCHANT_ID
         };
-        const signedFields = Object.keys(checkoutFields).filter(field => [
+        const signedFields = [
             'merchant',
             'env',
             'operation',
@@ -11453,7 +11466,7 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             'error_url',
             'cancel_url',
             'order_id'
-        ].includes(field) && checkoutFields[field] !== undefined);
+        ].filter(field => checkoutFields[field] !== undefined);
         const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
             .update(signedFields.map(field => `${field}=${checkoutFields[field] ?? ''}`).join(','))
             .digest('base64');
