@@ -11484,9 +11484,9 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             cancel_url: callbackUrl('cancel'),
             merchant: SEPAY_MERCHANT_ID
         };
-        const signedFields = SEPAY_CHECKOUT_SIGNATURE_FIELDS
+        const signedFields = Object.keys(checkoutFields)
             .filter(field =>
-                Object.prototype.hasOwnProperty.call(checkoutFields, field) &&
+                SEPAY_CHECKOUT_SIGNATURE_FIELDS.includes(field) &&
                 checkoutFields[field] !== undefined
             );
         const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
