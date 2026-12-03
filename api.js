@@ -12399,8 +12399,6 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         }
         const callbackUrl = paymentStatus => {
             const url = new URL('/user/deposit.html', callbackOrigin);
-            url.searchParams.set('sepay_order', orderCode);
-            url.searchParams.set('sepay_payment_code', paymentCode);
             url.searchParams.set('payment', paymentStatus);
             return url.toString();
         };
