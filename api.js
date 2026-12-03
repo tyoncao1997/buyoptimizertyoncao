@@ -712,6 +712,26 @@ const SEPAY_CHECKOUT_CONFIGURED = Boolean(
     SEPAY_PG_IPN_SECRET &&
     ['sandbox', 'production'].includes(SEPAY_CHECKOUT_ENV)
 );
+const SEPAY_CHECKOUT_SIGNATURE_FIELDS = [
+    'merchant',
+    'env',
+    'operation',
+    'payment_method',
+    'order_amount',
+    'currency',
+    'order_invoice_number',
+    'order_description',
+    'customer_id',
+    'agreement_id',
+    'agreement_name',
+    'agreement_type',
+    'agreement_payment_frequency',
+    'agreement_amount_per_payment',
+    'success_url',
+    'error_url',
+    'cancel_url',
+    'order_id'
+];
 const SEPAY_BANK_WEBHOOK_CONFIGURED = Boolean(
     SEPAY_WEBHOOK_SECRET &&
     /^[A-Z0-9]{2,20}$/i.test(SEPAY_BANK_CODE || '') &&
@@ -11426,16 +11446,6 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             });
         }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
-        const dbUser = await getUserByUsername(req.username);
-        const accountUid = dbUser && dbUser.id != null
-            ? String(dbUser.id).trim()
-            : '';
-        const customerLabel = dbUser && dbUser.username
-            ? String(dbUser.username).trim()
-            : String(req.username).trim();
-        const orderDescription = accountUid
-            ? `Nạp tiền ví ${customerLabel} (UID ${accountUid})`
-            : `Nạp tiền ví ${customerLabel}`;
         const { rows } = await pool.query(
             `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
              VALUES ('sepay', $1, $2, $3, 'pending', NOW() + INTERVAL '30 minutes')
@@ -11454,32 +11464,14 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
-            order_description: orderDescription,
+            order_description: 'Nap tien vao vi Tyon',
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
             merchant: SEPAY_MERCHANT_ID
         };
-        const signedFields = [
-            'merchant',
-            'env',
-            'operation',
-            'payment_method',
-            'order_amount',
-            'currency',
-            'order_invoice_number',
-            'order_description',
-            'customer_id',
-            'agreement_id',
-            'agreement_name',
-            'agreement_type',
-            'agreement_payment_frequency',
-            'agreement_amount_per_payment',
-            'success_url',
-            'error_url',
-            'cancel_url',
-            'order_id'
-        ].filter(field => checkoutFields[field] !== undefined);
+        const signedFields = SEPAY_CHECKOUT_SIGNATURE_FIELDS
+            .filter(field => checkoutFields[field] !== undefined);
         const signature = crypto.createHmac('sha256', SEPAY_MERCHANT_SECRET)
             .update(signedFields.map(field => `${field}=${checkoutFields[field] ?? ''}`).join(','))
             .digest('base64');
@@ -11499,6 +11491,31 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         console.error('SePay create order error:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tạo lệnh nạp SePay.' });
     }
+});
+
+app.get('/api/sepay/checkout-status', requireUserSession, async (req, res) => {
+    const secretPrefix = SEPAY_MERCHANT_SECRET
+        ? SEPAY_MERCHANT_SECRET.startsWith('spsk_live_')
+            ? 'spsk_live_*'
+            : SEPAY_MERCHANT_SECRET.startsWith('spsk_test_')
+                ? 'spsk_test_*'
+                : 'unknown'
+        : 'missing';
+    return res.json({
+        success: true,
+        configured: SEPAY_CHECKOUT_CONFIGURED,
+        environment: SEPAY_CHECKOUT_ENV,
+        environmentSetting: SEPAY_CHECKOUT_ENV_SETTING || null,
+        environmentFromSecret: SEPAY_SECRET_ENV || null,
+        merchantIdConfigured: Boolean(SEPAY_MERCHANT_ID),
+        merchantIdPrefix: SEPAY_MERCHANT_ID ? `${SEPAY_MERCHANT_ID.slice(0, 8)}*` : null,
+        merchantSecretPrefix: secretPrefix,
+        ipnSecretConfigured: Boolean(SEPAY_PG_IPN_SECRET),
+        checkoutUrl: SEPAY_CHECKOUT_ENV === 'sandbox'
+            ? 'https://pay-sandbox.sepay.vn/v1/checkout/init'
+            : 'https://pay.sepay.vn/v1/checkout/init',
+        frontendUrl: FRONTEND_URL
+    });
 });
 
 app.post('/api/sepay-payment-ipn', async (req, res) => {
