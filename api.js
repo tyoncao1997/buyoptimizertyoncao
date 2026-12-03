@@ -11464,8 +11464,9 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
              RETURNING expires_at`,
             [orderCode, req.username, amount]
         );
+        const callbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin')) || FRONTEND_URL;
         const callbackUrl = paymentStatus => {
-            const url = new URL('/user/deposit.html', FRONTEND_URL);
+            const url = new URL('/user/deposit.html', callbackOrigin);
             url.searchParams.set('sepay_order', orderCode);
             url.searchParams.set('payment', paymentStatus);
             return url.toString();
