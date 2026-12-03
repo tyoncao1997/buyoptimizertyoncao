@@ -11457,14 +11457,17 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
             throw new Error('Invalid numeric user ID for SePay order.');
         }
         const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
-        const transferCode = `PAY${crypto.randomBytes(9).toString('hex').toUpperCase()}`;
         const { rows } = await pool.query(
             `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
              VALUES ('sepay', $1, $2, $3, 'pending', NOW() + INTERVAL '30 minutes')
              RETURNING expires_at`,
             [orderCode, req.username, amount]
         );
-        const callbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin')) || FRONTEND_URL;
+        const requestedCallbackOrigin = getAllowedShopGoogleReturnOrigin(req.get('Origin'));
+        const callbackOrigin = requestedCallbackOrigin &&
+            new URL(requestedCallbackOrigin).protocol === 'https:'
+            ? requestedCallbackOrigin
+            : FRONTEND_URL;
         const callbackUrl = paymentStatus => {
             const url = new URL('/user/deposit.html', callbackOrigin);
             url.searchParams.set('sepay_order', orderCode);
@@ -11474,7 +11477,6 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         const checkoutFields = {
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
-            order_id: transferCode,
             order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
