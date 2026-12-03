@@ -11445,7 +11445,19 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
                 error: `Biến SEPAY_CHECKOUT_ENV=${SEPAY_CHECKOUT_ENV_SETTING} không khớp với Secret Key đang dùng (${SEPAY_SECRET_ENV}). Cập nhật đúng hai giá trị hoặc xoá SEPAY_CHECKOUT_ENV để tự nhận diện.`
             });
         }
-        const orderCode = `NAP${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+        const { rows: users } = await pool.query(
+            'SELECT id, username FROM users WHERE LOWER(username) = LOWER($1)',
+            [req.username]
+        );
+        if (!users.length) {
+            return res.status(404).json({ success: false, error: 'Không tìm thấy người dùng.' });
+        }
+        const userId = String(users[0].id);
+        if (!/^\d+$/.test(userId)) {
+            throw new Error('Invalid numeric user ID for SePay order.');
+        }
+        const orderCode = `SEP${userId}TI${crypto.randomInt(0, 1000000000000).toString().padStart(12, '0')}`;
+        const transferCode = `PAY${crypto.randomBytes(9).toString('hex').toUpperCase()}`;
         const { rows } = await pool.query(
             `INSERT INTO payment_intents (gateway, order_code, username, amount, status, expires_at)
              VALUES ('sepay', $1, $2, $3, 'pending', NOW() + INTERVAL '30 minutes')
@@ -11461,10 +11473,11 @@ app.post('/api/sepay-create-order', requireUserSession, requireActiveUser, async
         const checkoutFields = {
             operation: 'PURCHASE',
             payment_method: 'BANK_TRANSFER',
+            order_id: transferCode,
             order_invoice_number: orderCode,
             order_amount: amount,
             currency: 'VND',
-            order_description: 'Nap tien vao vi Tyon',
+            order_description: `Nap tien vi ${users[0].username} (UID ${userId})`,
             success_url: callbackUrl('success'),
             error_url: callbackUrl('error'),
             cancel_url: callbackUrl('cancel'),
@@ -11544,7 +11557,7 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         const transactionId = String(transaction && (transaction.transaction_id || transaction.id) || '').trim();
         const orderAmount = Number(order && order.order_amount);
         const transactionAmount = Number(transaction && transaction.transaction_amount);
-        if (!/^NAP[A-F0-9]{16}$/.test(orderCode) ||
+        if (!/^(?:NAP[A-F0-9]{16}|SEP\d+TI\d{12})$/.test(orderCode) ||
             !transactionId || transactionId.length > 200 ||
             !Number.isSafeInteger(orderAmount) || !Number.isSafeInteger(transactionAmount) ||
             orderAmount <= 0 || transactionAmount !== orderAmount ||
