@@ -497,7 +497,8 @@ const SHOP_GOOGLE_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
-const REGISTRATION_DAILY_ACCOUNT_LIMIT = 5;
+const REGISTRATION_ACCOUNT_LIMIT = 5;
+const REGISTRATION_IP_LOCK_MESSAGE = 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.';
 const PASSWORD_RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 const TG_OTP_TTL_MS = 5 * 60 * 1000;
@@ -1254,6 +1255,50 @@ function normalizeAdminIp(value) {
     return mappedIpv4 && net.isIP(mappedIpv4[1]) === 4 ? mappedIpv4[1] : candidate;
 }
 
+function parseIpCidrs(value, settingName) {
+    return String(value || '').split(',').map(entry => entry.trim()).filter(Boolean).map(entry => {
+        const parts = entry.split('/');
+        const address = normalizeAdminIp(parts[0]);
+        const family = address && net.isIP(address);
+        const maxPrefix = family === 4 ? 32 : family === 6 ? 128 : -1;
+        const prefix = parts.length === 1 ? maxPrefix : Number(parts[1]);
+        if (parts.length > 2 || maxPrefix < 0 || !Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
+            throw new Error(`Giá trị ${settingName} không hợp lệ: ${entry}`);
+        }
+        return { address, prefix, family };
+    });
+}
+
+function createIpBlockList(cidrs) {
+    const blockList = new net.BlockList();
+    cidrs.forEach(({ address, prefix, family }) => {
+        blockList.addSubnet(address, prefix, family === 4 ? 'ipv4' : 'ipv6');
+    });
+    return blockList;
+}
+
+function ipMatchesBlockList(value, blockList) {
+    const address = normalizeAdminIp(value);
+    if (!address) return false;
+    return blockList.check(address, net.isIP(address) === 4 ? 'ipv4' : 'ipv6');
+}
+
+const CLOUDFLARE_IP_CIDRS = parseIpCidrs(process.env.CLOUDFLARE_IP_CIDRS, 'CLOUDFLARE_IP_CIDRS');
+const TRUSTED_PROXY_CIDRS = [
+    ...parseIpCidrs(process.env.TRUSTED_PROXY_CIDRS, 'TRUSTED_PROXY_CIDRS'),
+    ...CLOUDFLARE_IP_CIDRS
+];
+const trustedProxyIpBlockList = createIpBlockList(TRUSTED_PROXY_CIDRS);
+const cloudflareIpBlockList = createIpBlockList(CLOUDFLARE_IP_CIDRS);
+
+function getClientIp(req) {
+    const cloudflareClientIp = normalizeAdminIp(req.get('CF-Connecting-IP'));
+    const trustedCloudflareHop = ipMatchesBlockList(req.socket.remoteAddress, cloudflareIpBlockList) ||
+        (Array.isArray(req.ips) && req.ips.some(address => ipMatchesBlockList(address, cloudflareIpBlockList)));
+    if (cloudflareClientIp && trustedCloudflareHop) return cloudflareClientIp;
+    return normalizeAdminIp(req.ip);
+}
+
 async function refreshAdminIpBlockSet() {
     const { rows } = await pool.query(
         'SELECT ip_address FROM public.admin_ip_blocks WHERE active = TRUE'
@@ -1367,13 +1412,44 @@ async function initRegistrationIpLimits() {
                 ip_hash VARCHAR(64) PRIMARY KEY,
                 registration_date DATE NOT NULL DEFAULT CURRENT_DATE,
                 daily_registrations SMALLINT NOT NULL DEFAULT 0,
-                locked_at TIMESTAMPTZ
+                locked_at TIMESTAMPTZ,
+                successful_registrations SMALLINT NOT NULL DEFAULT 0,
+                registration_window_started_at TIMESTAMPTZ,
+                blocked_until TIMESTAMPTZ
             )
         `);
         await pool.query(`
-            DELETE FROM registration_ip_limits
-            WHERE locked_at IS NULL AND registration_date < CURRENT_DATE
+            ALTER TABLE registration_ip_limits
+                ADD COLUMN IF NOT EXISTS successful_registrations SMALLINT NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS registration_window_started_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS blocked_until TIMESTAMPTZ
         `);
+        await pool.query(`
+            UPDATE registration_ip_limits
+            SET blocked_until = locked_at + INTERVAL '7 days'
+            WHERE locked_at IS NOT NULL AND blocked_until IS NULL
+        `);
+        await pool.query(`
+            UPDATE registration_ip_limits
+            SET successful_registrations = LEAST(daily_registrations, $1),
+                registration_window_started_at = NOW()
+            WHERE successful_registrations = 0
+              AND registration_window_started_at IS NULL
+              AND registration_date = CURRENT_DATE
+              AND daily_registrations > 0
+        `, [REGISTRATION_ACCOUNT_LIMIT - 1]);
+        await pool.query(`
+            DELETE FROM registration_ip_limits
+            WHERE (blocked_until IS NULL OR blocked_until <= NOW())
+              AND COALESCE(registration_window_started_at, registration_date::timestamptz)
+                    < NOW() - INTERVAL '7 days'
+        `);
+        if (TRUSTED_PROXY_CIDRS.length === 0) {
+            console.warn('⚠️ Chưa cấu hình TRUSTED_PROXY_CIDRS/CLOUDFLARE_IP_CIDRS — bỏ qua mọi forwarded IP header.');
+        }
+        if (CLOUDFLARE_IP_CIDRS.length === 0) {
+            console.warn('⚠️ Chưa cấu hình CLOUDFLARE_IP_CIDRS — CF-Connecting-IP sẽ không được tin cậy.');
+        }
     } catch (error) {
         console.error('❌ Không thể khởi tạo giới hạn đăng ký theo IP:', error.message);
         throw error;
@@ -2276,7 +2352,7 @@ const emailTemplates = {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const app = express();
-app.set('trust proxy', 1);
+app.set('trust proxy', address => ipMatchesBlockList(address, trustedProxyIpBlockList));
 const activeAdminIpBlocks = new Set();
 
 app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
@@ -2321,32 +2397,21 @@ const registrationOtpLimiter = rateLimit({
     message: {
         success: false,
         code: 'REGISTRATION_IP_LIMIT',
-        error: 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.'
-    }
-});
-const registrationAccountLimiter = rateLimit({
-    windowMs: 60 * 60 * 1000,
-    max: 5,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: {
-        success: false,
-        code: 'REGISTRATION_IP_LIMIT',
-        error: 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.'
+        error: REGISTRATION_IP_LOCK_MESSAGE
     }
 });
 async function checkRegistrationIpLock(req, res, next) {
     try {
-        const ipHash = hashRegistrationIp(req.ip);
+        const ipHash = hashRegistrationIp(getClientIp(req));
         const { rowCount } = await pool.query(
-            'SELECT 1 FROM registration_ip_limits WHERE ip_hash = $1 AND locked_at IS NOT NULL',
+            'SELECT 1 FROM registration_ip_limits WHERE ip_hash = $1 AND blocked_until > NOW()',
             [ipHash]
         );
         if (rowCount > 0) {
             return res.status(403).json({
                 success: false,
-                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
-                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
+                code: 'REGISTRATION_IP_LOCKED',
+                error: REGISTRATION_IP_LOCK_MESSAGE
             });
         }
         return next();
@@ -2412,7 +2477,7 @@ app.use(cors({
 }));
 
 app.use((req, res, next) => {
-    const requestIp = normalizeAdminIp(req.ip);
+    const requestIp = getClientIp(req);
     if (requestIp && activeAdminIpBlocks.has(requestIp)) {
         return res.status(403).json({ success: false, error: 'Địa chỉ IP này đã bị chặn bởi quản trị viên.' });
     }
@@ -2666,7 +2731,7 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
         const { username, password } = req.body;
         if (!username || !password) return res.status(400).json({ error: 'Thiếu thông tin đăng nhập' });
         if (!verifyAdmin(username, password)) {
-            console.log(`🚫 [Login Failed] IP=${req.ip}`);
+            console.log(`🚫 [Login Failed] IP=${getClientIp(req)}`);
             return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
         }
         const token = await issueAdminToken(
@@ -2697,7 +2762,7 @@ app.post('/api/admin/logout', requireAdminToken, async (req, res) => {
         }
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'session_revoked',
             'admin_session',
             req.admin.jti,
@@ -3070,7 +3135,7 @@ app.post('/api/admin/accounting/expenses', requireAdminToken, async (req, res) =
         );
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'financial_entry_created',
             'admin_financial_entry',
             String(rows[0].id),
@@ -3115,7 +3180,7 @@ app.put('/api/admin/accounting/expenses/:id', requireAdminToken, async (req, res
         }
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'financial_entry_updated',
             'admin_financial_entry',
             String(id),
@@ -3152,7 +3217,7 @@ app.delete('/api/admin/accounting/expenses/:id', requireAdminToken, async (req, 
         }
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'financial_entry_deleted',
             'admin_financial_entry',
             String(id),
@@ -5153,7 +5218,7 @@ app.post('/api/admin/resources/tiktok', requireAdminToken, async (req, res) => {
         const resource = serializeTikTokChannelResource(rows[0]);
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             id === null ? 'resource_created' : 'resource_updated',
             'tiktok_channel',
             resource.id,
@@ -5231,7 +5296,7 @@ app.post('/api/admin/resources/ai-agent', requireAdminToken, async (req, res) =>
         const resource = rows[0];
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             existing.length ? 'resource_updated' : 'resource_created',
             'ai_agent_category',
             id,
@@ -5333,7 +5398,7 @@ app.post('/api/admin/resources/press', requireAdminToken, async (req, res) => {
         resource.displayOrder = Number(resource.displayOrder);
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             id === null ? 'resource_created' : 'resource_updated',
             'press_publication',
             resource.id,
@@ -5862,7 +5927,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
     try {
         const archived = req.query.archived === 'true';
         const status = String(req.query.status || 'all').trim().toLowerCase();
-        const allowedStatuses = new Set(['all', 'pending', 'underpaid', 'paid', 'completed', 'cancelled', 'rejected', 'expired']);
+        const allowedStatuses = new Set(['all', 'pending', 'underpaid', 'paid', 'processing', 'completed', 'cancelled', 'rejected', 'expired']);
         if (!allowedStatuses.has(status)) {
             return res.status(400).json({ success: false, error: 'Trạng thái đơn hàng không hợp lệ.' });
         }
@@ -5878,7 +5943,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
         )`;
         const values = [archived];
         const filters = ['(archive.order_code IS NOT NULL) = $1'];
-        if (['all', 'paid', 'completed'].includes(status)) {
+        if (['all', 'paid', 'processing', 'completed'].includes(status)) {
             filters.push(
                 "order_row.status NOT IN ('pending', 'underpaid')",
                 'COALESCE(order_row.paid_amount, 0) >= order_row.amount'
@@ -6099,7 +6164,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
         }
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_telegram_sent',
             'order',
             orderCode,
@@ -6234,7 +6299,7 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_created_pending',
             'order',
             orderCode,
@@ -6309,7 +6374,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, as
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_archived',
             'order',
             orderCode,
@@ -6357,7 +6422,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, as
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_restored',
             'order',
             orderCode,
@@ -6454,7 +6519,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_payment_confirmed',
             'order',
             orderCode,
@@ -6526,6 +6591,90 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     }
 });
 
+app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
+    let client;
+    try {
+        const { pin, orderCode } = req.body || {};
+        if (typeof orderCode !== 'string' || !orderCode.trim()) {
+            return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
+        }
+        if (!verifyPin(pin)) {
+            return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+        }
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
+            [orderCode]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
+        }
+
+        const order = rows[0];
+        if (!['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase())) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, error: 'Chỉ áp dụng trạng thái này cho đơn tối ưu hóa.' });
+        }
+        if (order.status !== 'paid') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, error: 'Chỉ có thể nhận xử lý đơn tối ưu hóa đã thanh toán.' });
+        }
+
+        const now = new Date().toISOString();
+        const note = [
+            order.note || '',
+            `Admin ${req.admin.username} đã nhận xử lý lúc ${new Date(now).toLocaleString('vi-VN')}`
+        ].filter(Boolean).join(' | ');
+        await client.query(
+            `UPDATE orders SET status = 'processing', note = $1 WHERE order_code = $2`,
+            [note, orderCode]
+        );
+        await client.query('COMMIT');
+
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            getClientIp(req),
+            'order_processing',
+            'order',
+            orderCode,
+            { previousStatus: order.status }
+        );
+        const orderUsername = order.customer_username || order.username;
+        if (orderUsername) {
+            const processingNotice = `Đơn tối ưu hóa ${orderCode} đang được admin xử lý.`;
+            createUserNotification({
+                username: orderUsername,
+                title: 'Đơn hàng đang được xử lý',
+                contentHtml: `<p>${escapeHtml(processingNotice)}</p>`,
+                contentText: processingNotice,
+                type: 'order',
+                targetUrl: '/user/orders.html'
+            }).catch(error => console.error('Không thể tạo thông báo đang xử lý đơn:', error.message));
+        }
+
+        return res.json({
+            success: true,
+            message: `Đã chuyển đơn ${orderCode} sang đang xử lý.`,
+            auditWarning
+        });
+    } catch (error) {
+        if (client) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('Không thể rollback cập nhật trạng thái đơn:', rollbackError.message);
+            }
+        }
+        console.error('Lỗi chuyển đơn tối ưu hóa sang đang xử lý:', error);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật trạng thái đơn hàng.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
     let client;
     try {
@@ -6539,9 +6688,18 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
         }
-        if (rows[0].status !== 'paid') {
+        const isOptimizerOrder = ['basic', 'advanced', 'pro'].includes(String(rows[0].plan || '').toLowerCase());
+        const canComplete = isOptimizerOrder
+            ? rows[0].status === 'processing'
+            : rows[0].status === 'paid';
+        if (!canComplete) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: 'Chỉ có thể hoàn tất đơn đã thanh toán' });
+            return res.status(400).json({
+                success: false,
+                error: isOptimizerOrder
+                    ? 'Hãy chuyển đơn tối ưu hóa sang đang xử lý trước khi hoàn tất.'
+                    : 'Chỉ có thể hoàn tất đơn đã thanh toán.'
+            });
         }
 
         const note = (rows[0].note || '') + ` | Admin ${req.admin.username} đã hoàn tất dịch vụ.`;
@@ -6552,7 +6710,7 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
         await client.query('COMMIT');
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'order_completed',
             'order',
             orderCode,
@@ -6659,7 +6817,7 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             await recordAdminActivity(
                 client,
                 req.admin.username,
-                req.ip,
+                getClientIp(req),
                 'order_rejected',
                 'order',
                 orderCode,
@@ -6772,7 +6930,7 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             await recordAdminActivity(
                 client,
                 req.admin.username,
-                req.ip,
+                getClientIp(req),
                 'order_refunded',
                 'order',
                 orderCode,
@@ -6837,7 +6995,7 @@ app.post('/api/admin/toggle-user-status', requireAdminToken, async (req, res) =>
 
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'user_status_changed',
             'user',
             username,
@@ -7125,7 +7283,7 @@ app.post('/api/admin/security/ips', requireAdminToken, async (req, res) => {
     const pin = req.body.pin;
     if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
     if (!ipAddress) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
-    if (ipAddress === normalizeAdminIp(req.ip)) {
+    if (ipAddress === getClientIp(req)) {
         return res.status(400).json({ success: false, error: 'Không thể chặn IP đang dùng cho phiên quản trị này.' });
     }
 
@@ -7144,7 +7302,7 @@ app.post('/api/admin/security/ips', requireAdminToken, async (req, res) => {
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'ip_blocked',
             'ip',
             ipAddress,
@@ -7195,7 +7353,7 @@ app.post('/api/admin/security/ips/unblock', requireAdminToken, async (req, res) 
         await recordAdminActivity(
             client,
             req.admin.username,
-            req.ip,
+            getClientIp(req),
             'ip_unblocked',
             'ip',
             ipAddress,
@@ -7276,7 +7434,7 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
 
             const auditWarning = await recordAdminActivityAfterChange(
                 req.admin.username,
-                req.ip,
+                getClientIp(req),
                 'kyc_approved',
                 'user',
                 username,
@@ -7303,7 +7461,7 @@ app.post('/api/admin/approve-kyc', requireAdminToken, async (req, res) => {
             if (rowCount === 0) return res.status(404).json({ success: false, error: `Không tìm thấy user "${username}"` });
             const auditWarning = await recordAdminActivityAfterChange(
                 req.admin.username,
-                req.ip,
+                getClientIp(req),
                 'kyc_rejected',
                 'user',
                 username,
@@ -7366,7 +7524,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
                 transactionId: 'ADMIN_' + Date.now(),
                 at: new Date().toISOString(),
                 addedBy: req.admin.username,
-                ip: req.ip
+                ip: getClientIp(req)
             });
 
             await client.query(
@@ -7477,7 +7635,7 @@ app.post('/api/send-register-otp', (req, res, next) => {
     app._router.handle(req, res, next);
 });
 
-app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, async (req, res) => {
+app.post('/api/register', checkRegistrationIpLock, async (req, res) => {
     let client;
     let transactionOpen = false;
     try {
@@ -7541,23 +7699,35 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
         await client.query('BEGIN');
         transactionOpen = true;
 
-        const registrationIpHash = hashRegistrationIp(req.ip);
+        const registrationIpHash = hashRegistrationIp(getClientIp(req));
         await client.query(
-            `INSERT INTO registration_ip_limits (ip_hash, registration_date, daily_registrations)
-             VALUES ($1, CURRENT_DATE, 0)
+            `INSERT INTO registration_ip_limits
+                 (ip_hash, registration_date, daily_registrations, successful_registrations, registration_window_started_at)
+             VALUES ($1, CURRENT_DATE, 0, 0, NOW())
              ON CONFLICT (ip_hash) DO NOTHING`,
             [registrationIpHash]
         );
         await client.query(
             `UPDATE registration_ip_limits
-             SET registration_date = CURRENT_DATE, daily_registrations = 0
+             SET successful_registrations = 0,
+                 registration_window_started_at = NOW(),
+                 locked_at = NULL,
+                 blocked_until = NULL
+             WHERE ip_hash = $1 AND blocked_until IS NOT NULL AND blocked_until <= NOW()`,
+            [registrationIpHash]
+        );
+        await client.query(
+            `UPDATE registration_ip_limits
+                 SET successful_registrations = 0,
+                 registration_window_started_at = NOW()
              WHERE ip_hash = $1
-               AND registration_date < CURRENT_DATE
-               AND locked_at IS NULL`,
+               AND blocked_until IS NULL
+               AND (registration_window_started_at IS NULL
+                        OR registration_window_started_at <= NOW() - INTERVAL '1 hour')`,
             [registrationIpHash]
         );
         const { rows: ipLimitRows } = await client.query(
-            `SELECT daily_registrations, locked_at
+            `SELECT successful_registrations, blocked_until
              FROM registration_ip_limits
              WHERE ip_hash = $1
              FOR UPDATE`,
@@ -7565,28 +7735,13 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
         );
         const ipLimit = ipLimitRows[0];
         if (!ipLimit) throw new Error('Không thể khóa bản ghi giới hạn đăng ký theo IP.');
-        if (ipLimit.locked_at) {
+        if (ipLimit.blocked_until && new Date(ipLimit.blocked_until).getTime() > Date.now()) {
             await client.query('ROLLBACK');
             transactionOpen = false;
             return res.status(403).json({
                 success: false,
-                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
-                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
-            });
-        }
-        if (ipLimit.daily_registrations >= REGISTRATION_DAILY_ACCOUNT_LIMIT) {
-            await client.query(
-                `UPDATE registration_ip_limits
-                 SET locked_at = COALESCE(locked_at, NOW())
-                 WHERE ip_hash = $1`,
-                [registrationIpHash]
-            );
-            await client.query('COMMIT');
-            transactionOpen = false;
-            return res.status(403).json({
-                success: false,
-                code: 'REGISTRATION_IP_PERMANENTLY_LOCKED',
-                error: 'IP này đã bị khóa đăng ký do tạo đủ 5 tài khoản trong ngày. Vui lòng liên hệ hỗ trợ.'
+                code: 'REGISTRATION_IP_LOCKED',
+                error: REGISTRATION_IP_LOCK_MESSAGE
             });
         }
 
@@ -7598,6 +7753,24 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
             await client.query('ROLLBACK');
             transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Username hoặc Email đã tồn tại' });
+        }
+
+        if (ipLimit.successful_registrations >= REGISTRATION_ACCOUNT_LIMIT - 1) {
+            await client.query(
+                `UPDATE registration_ip_limits
+                 SET locked_at = NOW(),
+                     blocked_until = NOW() + INTERVAL '7 days',
+                     successful_registrations = $2
+                 WHERE ip_hash = $1`,
+                [registrationIpHash, REGISTRATION_ACCOUNT_LIMIT]
+            );
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return res.status(403).json({
+                success: false,
+                code: 'REGISTRATION_IP_LOCKED',
+                error: REGISTRATION_IP_LOCK_MESSAGE
+            });
         }
 
         const hashedPassword = await bcrypt.hash(password, BCRYPT_ROUNDS);
@@ -7659,20 +7832,15 @@ app.post('/api/register', checkRegistrationIpLock, registrationAccountLimiter, a
         );
         const { rowCount: updatedIpLimitCount } = await client.query(
             `UPDATE registration_ip_limits
-             SET daily_registrations = CASE
+             SET successful_registrations = successful_registrations + 1,
+                 registration_window_started_at = COALESCE(registration_window_started_at, NOW()),
+                 daily_registrations = CASE
                      WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1
                      ELSE 1
                  END,
-                 registration_date = CURRENT_DATE,
-                 locked_at = CASE
-                     WHEN (CASE
-                         WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1
-                         ELSE 1
-                     END) >= $2 THEN NOW()
-                     ELSE locked_at
-                 END
-             WHERE ip_hash = $1 AND locked_at IS NULL`,
-            [registrationIpHash, REGISTRATION_DAILY_ACCOUNT_LIMIT]
+                 registration_date = CURRENT_DATE
+             WHERE ip_hash = $1 AND blocked_until IS NULL`,
+            [registrationIpHash]
         );
         if (updatedIpLimitCount !== 1) {
             throw new Error('Không cập nhật được số lượt đăng ký theo IP.');
@@ -10266,7 +10434,7 @@ app.post('/api/admin/automxh/products', requireAdminToken, async (req, res) => {
             );
         const product = rows[0];
         const auditWarning = await recordAdminActivityAfterChange(
-            req.admin.username, req.ip, id ? 'resource_updated' : 'resource_created',
+            req.admin.username, getClientIp(req), id ? 'resource_updated' : 'resource_created',
             'automxh_api_product', String(product.id),
             { slug: product.slug, name: product.name, isActive: product.is_active }
         );
@@ -10329,7 +10497,7 @@ app.post('/api/admin/automxh/variants', requireAdminToken, async (req, res) => {
         }
         const variant = rows[0];
         const auditWarning = await recordAdminActivityAfterChange(
-            req.admin.username, req.ip, id ? 'resource_updated' : 'resource_created',
+            req.admin.username, getClientIp(req), id ? 'resource_updated' : 'resource_created',
             'automxh_api_variant', String(variant.id),
             { productId, name: variant.name, priceVnd, isActive: variant.is_active }
         );
@@ -10487,7 +10655,7 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
         await client.query('COMMIT');
         transactionOpen = false;
         const auditWarning = await recordAdminActivityAfterChange(
-            req.admin.username, req.ip, `automxh_order_${nextStatus}`,
+            req.admin.username, getClientIp(req), `automxh_order_${nextStatus}`,
             'automxh_api_order', orderId,
             { username: order.username, amount: Number(order.amount), refunded: nextStatus === 'rejected' }
         );
