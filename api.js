@@ -9127,6 +9127,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
     const startKey = String(req.body && req.body.startKey || '').trim().toLowerCase();
     let client;
     let telegramOffer = null;
+    let claimStage = 'employee-membership-check';
     try {
         // Verify membership before opening a DB transaction; Telegram API latency
         // should never hold a transaction open while an employee claims an order.
@@ -9135,16 +9136,21 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
             return res.status(403).json({ success: false, error: 'Telegram ID không thuộc thành viên group nhân viên.' });
         }
 
-        client = await pool.connect();
-        await client.query('BEGIN');
         if (startKey) {
+            claimStage = 'telegram-offer-validation';
             telegramOffer = await loadTelegramOrderOffer(startKey);
             if (!telegramOffer || telegramOffer.orderType !== 'order' || telegramOffer.orderId !== orderCode) {
-                await client.query('ROLLBACK');
                 return res.status(403).json({ success: false, error: 'Liên kết nhận đơn không khớp với mã đơn.' });
             }
         }
+
+        claimStage = 'database-connect';
+        client = await pool.connect();
+        claimStage = 'transaction-begin';
+        await client.query('BEGIN');
+        claimStage = 'employee-lock';
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [employee.username.toLowerCase()]);
+        claimStage = 'order-lock';
         const { rows: orders } = await client.query(
             `SELECT order_code, plan, plan_name, amount, paid_amount, status,
                     customer_name, customer_username, customer_phone, remote_tool, remote_id, remote_pass,
@@ -9157,6 +9163,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
         }
         const order = orders[0];
+        claimStage = 'order-state-validation';
         if (order.status === 'processing' && String(order.assigned_employee_telegram_id || '') === telegramId) {
             await client.query('COMMIT');
             return res.json({ success: true, message: 'Đơn đã được giao cho bạn.', data: { order: {
@@ -9189,6 +9196,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
                 error: 'Bạn cần hoàn thành đơn đang xử lý trước khi nhận đơn mới.'
             });
         }
+        claimStage = 'order-assignment-update';
         const { rows: updated } = await client.query(
             `UPDATE public.orders SET status = 'processing', assigned_employee = $1,
                     assigned_employee_telegram_id = $2,
@@ -9203,6 +9211,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
         }
         const buyer = order.customer_username || '';
         if (buyer) {
+            claimStage = 'buyer-notification';
             const notice = `Đơn ${orderCode} đã được nhân viên ${employee.username} tiếp nhận và đang xử lý.`;
             await client.query('SAVEPOINT employee_claim_notification');
             try {
@@ -9221,6 +9230,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
                 console.warn(`[TG] Đã khóa đơn ${orderCode} nhưng không thể tạo thông báo cho khách:`, notificationError.message);
             }
         }
+        claimStage = 'claim-audit';
         await client.query('SAVEPOINT employee_claim_audit');
         try {
             await recordAdminActivity(client, `employee:${employee.username}`, null,
@@ -9232,6 +9242,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
             await client.query('RELEASE SAVEPOINT employee_claim_audit');
             console.warn(`[TG] Đã khóa đơn ${orderCode} nhưng không thể ghi nhật ký nhận đơn:`, auditError.message);
         }
+        claimStage = 'transaction-commit';
         await client.query('COMMIT');
         return res.json({ success: true, message: 'Đơn đã được tiếp nhận.', data: { order: {
             orderCode, plan: order.plan, planName: order.plan_name, amount: Number(order.amount),
@@ -9241,14 +9252,21 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
         }, groupMessage: telegramOffer } });
     } catch (error) {
         if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        const errorReference = crypto.randomBytes(4).toString('hex').toUpperCase();
         console.error('Nhân viên tiếp nhận đơn thất bại:', {
+            errorReference,
+            claimStage,
             orderCode,
             telegramId,
             error: error.message,
             code: error.code,
             stack: error.stack
         });
-        return res.status(500).json({ success: false, error: 'Không thể tiếp nhận đơn lúc này.' });
+        return res.status(500).json({
+            success: false,
+            code: 'EMPLOYEE_CLAIM_FAILED',
+            error: `Không thể tiếp nhận đơn lúc này. Mã lỗi: ${errorReference}.`
+        });
     } finally {
         if (client) client.release();
     }
