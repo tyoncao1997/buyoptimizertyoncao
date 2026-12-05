@@ -9128,13 +9128,15 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
     let client;
     let telegramOffer = null;
     try {
+        // Verify membership before opening a DB transaction; Telegram API latency
+        // should never hold a transaction open while an employee claims an order.
+        const employee = await getTelegramEmployee(pool, telegramId);
+        if (!employee) {
+            return res.status(403).json({ success: false, error: 'Telegram ID không thuộc thành viên group nhân viên.' });
+        }
+
         client = await pool.connect();
         await client.query('BEGIN');
-        const employee = await getTelegramEmployee(client, telegramId);
-        if (!employee) {
-            await client.query('ROLLBACK');
-            return res.status(403).json({ success: false, error: 'Telegram ID không còn quyền nhân viên.' });
-        }
         if (startKey) {
             telegramOffer = await loadTelegramOrderOffer(startKey);
             if (!telegramOffer || telegramOffer.orderType !== 'order' || telegramOffer.orderId !== orderCode) {
