@@ -552,6 +552,21 @@ function employeeOrderInlineKeyboard(order, startKey, detailsHidden = false) {
   return { inline_keyboard: rows };
 }
 
+bot.start(async ctx => {
+  if (ctx.chat.type !== 'private') {
+    return ctx.reply('Hãy mở chat riêng với bot để nhận thông tin đơn sau khi bấm Tiếp nhận trong group.');
+  }
+  if (isAdmin(ctx.from.id)) {
+    return ctx.reply('✅ Bot đã nhận diện Admin. Dùng /admin hoặc /help để xem chức năng.');
+  }
+  if (!ctx.state.employee) return;
+  return ctx.reply(
+    '✅ Bot đã nhận diện bạn là thành viên group nhân viên.\n' +
+    'Nút Tiếp nhận nằm trên thông báo đơn trong group; sau khi bấm, chi tiết và nút hoàn tất sẽ gửi vào DM này.\n' +
+    'Dùng /help để xem các lệnh nhân viên.'
+  );
+});
+
 bot.help(async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
     if (!ctx.state.employee) {
