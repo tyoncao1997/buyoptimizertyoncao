@@ -208,6 +208,20 @@ function escapeTelegramHtmlPreservingMarkup(value) {
   ).join('');
 }
 
+function isTelegramOrderDetailLine(line) {
+  return /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(String(line || ''));
+}
+
+function hiddenTelegramOrderDetailLine(line, parseMarkup = false) {
+  const text = String(line || '');
+  const separator = text.indexOf(':');
+  const label = separator >= 0 ? text.slice(0, separator + 1) : '🔒';
+  const safeLabel = parseMarkup
+    ? escapeTelegramHtmlPreservingMarkup(label)
+    : escapeTelegramHtml(label);
+  return `${safeLabel} <tg-spoiler>•••••• (đã ẩn)</tg-spoiler>`;
+}
+
 function telegramContactKeyboard() {
   return {
     inline_keyboard: [[{
@@ -222,18 +236,19 @@ function renderTelegramOrderText(messageText, { detailsHidden = false, statusLab
     const renderedLine = statusLabel && line.startsWith('📌 Trạng thái:')
       ? `📌 Trạng thái: ${statusLabel}`
       : line;
+    if (detailsHidden && isTelegramOrderDetailLine(renderedLine)) {
+      return hiddenTelegramOrderDetailLine(renderedLine, parseMarkup);
+    }
     const safeLine = parseMarkup
       ? escapeTelegramHtmlPreservingMarkup(renderedLine)
       : escapeTelegramHtml(renderedLine);
-    return detailsHidden && /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(renderedLine)
-      ? `<tg-spoiler>${safeLine}</tg-spoiler>`
-      : safeLine;
+    return safeLine;
   }).join('\n');
 }
 
 function hideTelegramOrderDetails(messageText) {
   return String(messageText || '').split('\n').map(line =>
-    /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(line) ? `<tg-spoiler>${line}</tg-spoiler>` : line
+    isTelegramOrderDetailLine(line) ? hiddenTelegramOrderDetailLine(line, true) : line
   ).join('\n');
 }
 
@@ -1145,6 +1160,7 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
     if (!employee || orderType !== 'ord' || !startKey || ctx.chat.type !== 'private') {
       return ctx.answerCbQuery('Mở đơn từ tin nhắn riêng của bot để tiếp nhận.');
     }
+    let claimWasAccepted = false;
     try {
       const result = await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/claim`, {
         telegramId: String(ctx.from.id),
@@ -1154,6 +1170,7 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
         if (result && result.code === 'ACTIVE_EMPLOYEE_ORDER') return ctx.answerCbQuery();
         return ctx.answerCbQuery(String(result && result.error || 'Không thể tiếp nhận đơn.').slice(0, 180));
       }
+      claimWasAccepted = true;
       const privateText = renderTelegramOrderText(messageText, {
         detailsHidden: false,
         statusLabel: `✅ Đã tiếp nhận · @${employee.username} đang xử lý`
@@ -1187,7 +1204,9 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
       return ctx.answerCbQuery('Đã tiếp nhận đơn.');
     } catch (error) {
       console.error(`[TG] Nhân viên tiếp nhận đơn ${orderId} qua DM thất bại:`, error.message);
-      return ctx.answerCbQuery('Không thể tiếp nhận đơn lúc này.');
+      return ctx.answerCbQuery(claimWasAccepted
+        ? 'Đơn đã được nhận, nhưng không cập nhật được tin nhắn. Dùng /orders để kiểm tra.'
+        : 'Không thể tiếp nhận đơn lúc này.');
     }
   }
 
@@ -9114,6 +9133,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
     const telegramId = String(req.body && req.body.telegramId || '').trim();
     const startKey = String(req.body && req.body.startKey || '').trim().toLowerCase();
     let client;
+    let telegramOffer = null;
     try {
         client = await pool.connect();
         await client.query('BEGIN');
@@ -9123,8 +9143,8 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
             return res.status(403).json({ success: false, error: 'Telegram ID không còn quyền nhân viên.' });
         }
         if (startKey) {
-            const offer = await loadTelegramOrderOffer(startKey);
-            if (!offer || offer.orderType !== 'order' || offer.orderId !== orderCode) {
+            telegramOffer = await loadTelegramOrderOffer(startKey);
+            if (!telegramOffer || telegramOffer.orderType !== 'order' || telegramOffer.orderId !== orderCode) {
                 await client.query('ROLLBACK');
                 return res.status(403).json({ success: false, error: 'Liên kết nhận đơn không khớp với mã đơn.' });
             }
@@ -9149,7 +9169,7 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
                 paidAmount: Number(order.paid_amount), status: order.status, customerName: order.customer_name,
                 customerUsername: order.customer_username, customerPhone: order.customer_phone,
                 remoteTool: order.remote_tool, remoteId: order.remote_id, remotePass: order.remote_pass
-            }, groupMessage: startKey ? await loadTelegramOrderOffer(startKey) : null } });
+            }, groupMessage: telegramOffer } });
         }
         if (order.status !== 'paid' || Number(order.paid_amount || 0) < Number(order.amount || 0)) {
             await client.query('ROLLBACK');
@@ -9207,10 +9227,16 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
             paidAmount: Number(order.paid_amount), status: 'processing', customerName: order.customer_name,
             customerUsername: order.customer_username, customerPhone: order.customer_phone,
             remoteTool: order.remote_tool, remoteId: order.remote_id, remotePass: order.remote_pass
-        }, groupMessage: startKey ? await loadTelegramOrderOffer(startKey) : null } });
+        }, groupMessage: telegramOffer } });
     } catch (error) {
         if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
-        console.error('Nhân viên tiếp nhận đơn thất bại:', error.message);
+        console.error('Nhân viên tiếp nhận đơn thất bại:', {
+            orderCode,
+            telegramId,
+            error: error.message,
+            code: error.code,
+            stack: error.stack
+        });
         return res.status(500).json({ success: false, error: 'Không thể tiếp nhận đơn lúc này.' });
     } finally {
         if (client) client.release();
