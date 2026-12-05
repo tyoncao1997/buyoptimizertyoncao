@@ -3720,38 +3720,236 @@ app.get('/api/order-status/:orderCode', async (req, res) => {
 
 app.get('/api/user/orders', requireUserSession, async (req, res) => {
     try {
-        const requestedLimit = Number.parseInt(req.query.limit, 10);
-        const limit = Number.isFinite(requestedLimit)
-            ? Math.min(Math.max(requestedLimit, 1), 120)
-            : 120;
+        res.set('Cache-Control', 'no-store');
+        const maxOrderHistory = 120;
         const orderType = String(req.query.type || '');
+        const loadAllOrders = String(req.query.all || '').toLowerCase() === 'true';
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const limit = loadAllOrders
+            ? maxOrderHistory
+            : Number.isFinite(requestedLimit)
+                ? Math.min(Math.max(requestedLimit, 1), maxOrderHistory)
+                : maxOrderHistory;
         const planFilter = orderType === 'optimizer'
             ? "AND plan IN ('basic', 'advanced', 'pro')"
             : '';
-        const { rows } = await pool.query(
-            `SELECT order_code, plan, plan_name, amount, status, created_at,
-                    customer_phone, remote_tool, remote_id
-             FROM orders
-             WHERE LOWER(customer_username) = LOWER($1)
-             ${planFilter}
-             ORDER BY created_at DESC
-             LIMIT $2`,
-            [req.username, limit]
-        );
+        if (orderType === 'optimizer') {
+            const { rows } = await pool.query(
+                `SELECT order_code, plan, plan_name, amount, status, created_at,
+                        customer_phone, remote_tool, remote_id
+                 FROM orders
+                 WHERE LOWER(customer_username) = LOWER($1)
+                 ${planFilter}
+                 ORDER BY created_at DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            );
+            return res.json({
+                success: true,
+                data: rows.map(order => ({
+                    orderCode: order.order_code,
+                    plan: order.plan,
+                    planName: order.plan_name,
+                    amount: Number(order.amount) || 0,
+                    status: order.status,
+                    createdAt: order.created_at,
+                    customerPhone: order.customer_phone || '',
+                    remoteTool: order.remote_tool || '',
+                    remoteId: order.remote_id || ''
+                }))
+            });
+        }
 
+        const [accountOrders, tiktokOrders, pressOrders, smmOrders, autoMxhOrders, userRows] = await Promise.all([
+            pool.query(
+                `WITH order_numbers AS (
+                    SELECT order_code,
+                           ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
+                    FROM public.orders
+                 )
+                 SELECT order_numbers.order_number, order_row.order_code, order_row.plan,
+                        order_row.plan_name, order_row.amount, order_row.status, order_row.created_at,
+                        order_row.customer_phone, order_row.remote_tool, order_row.remote_id
+                 FROM public.orders AS order_row
+                 LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
+                 WHERE LOWER(order_row.customer_username) = LOWER($1)
+                 ORDER BY order_row.created_at DESC, order_row.order_code DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            ),
+            pool.query(
+                `SELECT id, order_code, channel_title, category, followers, likes,
+                        price_vnd, status, refunded_at, created_at
+                 FROM public.tiktok_channel_orders
+                 WHERE LOWER(customer_username) = LOWER($1)
+                 ORDER BY created_at DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            ),
+            pool.query(
+                `SELECT id, order_code, publication_name, title, price_vnd,
+                        status, refunded_at, created_at
+                 FROM public.press_orders
+                 WHERE LOWER(customer_username) = LOWER($1)
+                 ORDER BY created_at DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            ),
+            pool.query(
+                `SELECT id, order_code, platform, service_name, target_url, quantity,
+                        charge_vnd, status, refunded_at, created_at
+                 FROM public.smm_orders
+                 WHERE LOWER(customer_username) = LOWER($1)
+                 ORDER BY created_at DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            ),
+            pool.query(
+                `SELECT id, product_name, variant_name, amount, status,
+                        refunded_at, created_at
+                 FROM public.automxh_api_orders
+                 WHERE LOWER(username) = LOWER($1)
+                 ORDER BY created_at DESC
+                 LIMIT $2`,
+                [req.username, limit]
+            ),
+            pool.query(
+                `SELECT purchase_history FROM public.users
+                 WHERE LOWER(username) = LOWER($1)
+                 LIMIT 1`,
+                [req.username]
+            )
+        ]);
+
+        const data = [];
+        const knownOrderCodes = new Set();
+        const autoMxhOrderIds = new Set(autoMxhOrders.rows.map(order => String(order.id)));
+        const addOrder = order => {
+            const code = String(order.orderCode || '').trim();
+            if (code) {
+                const normalizedCode = code.toLowerCase();
+                if (knownOrderCodes.has(normalizedCode)) return;
+                knownOrderCodes.add(normalizedCode);
+            }
+            data.push(order);
+        };
+
+        accountOrders.rows.forEach(order => addOrder({
+            orderCode: String(order.order_code || ''),
+            displayCode: String(order.order_number || order.order_code || ''),
+            plan: order.plan,
+            planName: order.plan_name,
+            amount: Number(order.amount) || 0,
+            status: order.status,
+            createdAt: order.created_at,
+            customerPhone: order.customer_phone || '',
+            remoteTool: order.remote_tool || '',
+            remoteId: order.remote_id || '',
+            type: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'optimizer' : 'order',
+            source: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'optimizer' : 'order',
+            category: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'Tối ưu hóa máy tính' : 'Dịch vụ'
+        }));
+
+        tiktokOrders.rows.forEach(order => addOrder({
+            orderCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
+            planName: order.channel_title || 'Kênh TikTok',
+            amount: Number(order.price_vnd) || 0,
+            status: order.refunded_at ? 'refunded' : order.status,
+            createdAt: order.created_at,
+            type: 'tiktok',
+            source: 'tiktok',
+            category: 'Kênh TikTok',
+            followers: Number(order.followers) || 0,
+            likes: Number(order.likes) || 0
+        }));
+
+        pressOrders.rows.forEach(order => addOrder({
+            orderCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
+            planName: [order.publication_name, order.title].filter(Boolean).join(' · ') || 'Dịch vụ lên báo',
+            amount: Number(order.price_vnd) || 0,
+            status: order.refunded_at ? 'refunded' : order.status,
+            createdAt: order.created_at,
+            type: 'press',
+            source: 'press',
+            category: 'Dịch vụ lên báo'
+        }));
+
+        smmOrders.rows.forEach(order => addOrder({
+            orderCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
+            planName: [order.platform, order.service_name].filter(Boolean).join(' · ') || 'Đơn tăng tương tác',
+            amount: Number(order.charge_vnd) || 0,
+            status: order.refunded_at ? 'refunded' : order.status,
+            createdAt: order.created_at,
+            type: 'smm',
+            source: 'smm',
+            category: 'Tăng tương tác',
+            quantity: Number(order.quantity) || 0,
+            targetUrl: order.target_url || ''
+        }));
+
+        autoMxhOrders.rows.forEach(order => addOrder({
+            orderCode: `AX-${order.id}`,
+            displayCode: String(order.id || ''),
+            planName: [order.product_name, order.variant_name].filter(Boolean).join(' — ') || 'Đơn API AutoMXH',
+            amount: Number(order.amount) || 0,
+            status: order.refunded_at ? 'refunded' : order.status,
+            createdAt: order.created_at,
+            type: 'automxh',
+            source: 'automxh',
+            category: 'Auto MXH'
+        }));
+
+        const purchaseHistory = userRows.length
+            ? safeParseJSON(userRows[0].purchase_history, [])
+            : [];
+        if (Array.isArray(purchaseHistory)) {
+            purchaseHistory.forEach((purchase, index) => {
+                if (!purchase || typeof purchase !== 'object') return;
+                const source = String(purchase.source || purchase.serviceType || '').toLowerCase();
+                const productId = String(purchase.productId || '').toLowerCase();
+                const linkedAutoMxhId = String(purchase.orderId || purchase.order_id || '');
+                if (linkedAutoMxhId && autoMxhOrderIds.has(linkedAutoMxhId)) return;
+
+                const orderCode = String(
+                    purchase.orderCode || purchase.order_code || purchase.purchaseId ||
+                    (linkedAutoMxhId && (source.includes('automxh') || productId.startsWith('automxh-')) ? `AX-${linkedAutoMxhId}` : '') ||
+                    `PUR-${index + 1}`
+                );
+                const isTyonShopPurchase = source.includes('tyon-shop') || source.includes('tyon_shop') || productId.startsWith('tyon-shop');
+                const hasProfessionalCodeFormat = /^[A-Z0-9]{2,4}-[A-Z0-9]{8}-[A-Z0-9]{6}$/i.test(orderCode);
+                const codeSeed = String(purchase.purchaseId || orderCode);
+                const codeHash = isTyonShopPurchase && !hasProfessionalCodeFormat
+                    ? crypto.createHash('sha256').update(`tyon-shop:${codeSeed}`).digest('hex').toUpperCase()
+                    : '';
+                const displayCode = codeHash
+                    ? `TC-${codeHash.slice(0, 8)}-${codeHash.slice(8, 14)}`
+                    : orderCode;
+                addOrder({
+                    orderCode,
+                    displayCode,
+                    planName: purchase.productName || purchase.planName || 'Mua hàng',
+                    amount: Number(purchase.price ?? purchase.amount ?? purchase.charge_vnd) || 0,
+                    status: purchase.status || 'completed',
+                    createdAt: purchase.purchasedAt || purchase.createdAt || purchase.created_at || null,
+                    type: source || 'purchase',
+                    source: source || 'purchase',
+                    category: source.includes('tyon-shop') ? 'TyonCao Shop' :
+                        (source.includes('automxh') || productId.startsWith('automxh-') ? 'Auto MXH' :
+                            (productId.includes('blue-tick') ? 'Tài khoản' : (purchase.category || 'Mua hàng')))
+                });
+            });
+        }
+
+        data.sort((left, right) => new Date(right.createdAt || 0).getTime() - new Date(left.createdAt || 0).getTime());
+        const latestOrders = data.slice(0, limit);
         return res.json({
             success: true,
-            data: rows.map(order => ({
-                orderCode: order.order_code,
-                plan: order.plan,
-                planName: order.plan_name,
-                amount: Number(order.amount) || 0,
-                status: order.status,
-                createdAt: order.created_at,
-                customerPhone: order.customer_phone || '',
-                remoteTool: order.remote_tool || '',
-                remoteId: order.remote_id || ''
-            }))
+            data: latestOrders,
+            total: latestOrders.length,
+            maxOrders: maxOrderHistory
         });
     } catch (err) {
         console.error('Lỗi lấy đơn hàng người dùng:', err.message);
@@ -6015,7 +6213,8 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
              LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = order_row.order_code
              WHERE ${whereClause}
              ORDER BY CASE
-                          WHEN order_row.status = 'paid' THEN 0
+                          WHEN order_row.status = 'processing' THEN 0
+                          WHEN order_row.status = 'paid' THEN 1
                           WHEN order_row.status = 'completed' THEN 2
                           ELSE 1
                       END ASC,
@@ -6594,12 +6793,9 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const { pin, orderCode } = req.body || {};
+        const { orderCode } = req.body || {};
         if (typeof orderCode !== 'string' || !orderCode.trim()) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
-        }
-        if (!verifyPin(pin)) {
-            return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
         }
 
         client = await pool.connect();
@@ -6678,8 +6874,10 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const { pin, orderCode } = req.body;
-        if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+        const { orderCode } = req.body || {};
+        if (typeof orderCode !== 'string' || !orderCode.trim()) {
+            return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
+        }
 
         client = await pool.connect();
         await client.query('BEGIN');
@@ -11425,6 +11623,7 @@ app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
     try {
         const requestedUsername = req.params.username.trim();
         if (requestedUsername.toLowerCase() === 'deposit-intents') return next();
+        res.set('Cache-Control', 'no-store');
         if (req.username.toLowerCase() !== requestedUsername.toLowerCase()) {
             return res.status(403).json({ success: false, error: 'Không có quyền truy cập' });
         }
@@ -12884,21 +13083,25 @@ async function runSepayReconciliationSweep() {
 
 app.get('/api/user/deposit-intents', requireUserSession, async (req, res) => {
     try {
+        res.set('Cache-Control', 'no-store');
+        const requestedLimit = Number(req.query.limit);
+        const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+            ? Math.min(requestedLimit, 80)
+            : 10;
         const { rows } = await pool.query(
             `SELECT order_code, payment_code, amount, created_at,
                     CASE WHEN status = 'pending' AND expires_at <= NOW() THEN 'expired' ELSE status END AS status,
                     expires_at, paid_at
              FROM payment_intents
              WHERE gateway = 'sepay' AND LOWER(username) = LOWER($1)
-               AND status IN ('pending', 'review')
              ORDER BY id DESC
-             LIMIT 10`,
-            [req.username]
+             LIMIT $2`,
+            [req.username, limit]
         );
         return res.json({ success: true, deposits: rows });
     } catch (error) {
         console.error('Deposit intents error:', error.message);
-        return res.status(500).json({ success: false, error: 'Không thể tải các lệnh nạp đang chờ.' });
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách lệnh nạp.' });
     }
 });
 
