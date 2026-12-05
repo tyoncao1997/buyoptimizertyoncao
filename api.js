@@ -4152,12 +4152,6 @@ app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false 
    SECTION 18: RATE LIMITERS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 200,
-    skip: (req) => req.path.startsWith('/api/admin/'),  
-    message: { error: 'Quá nhiều request. Vui lòng thử lại sau 15 phút.' }
-});
 const adminLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, max: 2400,
     message: { error: 'Quá nhiều request admin. Vui lòng thử lại sau.' }
@@ -4237,7 +4231,6 @@ const notificationLimiter = rateLimit({
 app.use('/api/order-status/', pollingLimiter);
 app.use('/api/user/notifications', notificationLimiter);
 app.use('/api/admin/', adminLimiter);
-app.use('/api/', globalLimiter);
 
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 19: CORS
@@ -9209,18 +9202,34 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
         const buyer = order.customer_username || '';
         if (buyer) {
             const notice = `Đơn ${orderCode} đã được nhân viên ${employee.username} tiếp nhận và đang xử lý.`;
-            await insertUserNotification(client, {
-                username: buyer,
-                title: 'Đơn hàng đang được xử lý',
-                contentHtml: `<p>${escapeHtml(notice)}</p>`,
-                contentText: notice,
-                type: 'order',
-                targetUrl: '/user/orders.html'
-            });
+            await client.query('SAVEPOINT employee_claim_notification');
+            try {
+                await insertUserNotification(client, {
+                    username: buyer,
+                    title: 'Đơn hàng đang được xử lý',
+                    contentHtml: `<p>${escapeHtml(notice)}</p>`,
+                    contentText: notice,
+                    type: 'order',
+                    targetUrl: '/user/orders.html'
+                });
+                await client.query('RELEASE SAVEPOINT employee_claim_notification');
+            } catch (notificationError) {
+                await client.query('ROLLBACK TO SAVEPOINT employee_claim_notification');
+                await client.query('RELEASE SAVEPOINT employee_claim_notification');
+                console.warn(`[TG] Đã khóa đơn ${orderCode} nhưng không thể tạo thông báo cho khách:`, notificationError.message);
+            }
         }
-        await recordAdminActivity(client, `employee:${employee.username}`, null,
-            'employee_order_claimed', 'order', orderCode,
-            { telegramId, amount: Number(order.amount) });
+        await client.query('SAVEPOINT employee_claim_audit');
+        try {
+            await recordAdminActivity(client, `employee:${employee.username}`, null,
+                'employee_order_claimed', 'order', orderCode,
+                { telegramId, amount: Number(order.amount) });
+            await client.query('RELEASE SAVEPOINT employee_claim_audit');
+        } catch (auditError) {
+            await client.query('ROLLBACK TO SAVEPOINT employee_claim_audit');
+            await client.query('RELEASE SAVEPOINT employee_claim_audit');
+            console.warn(`[TG] Đã khóa đơn ${orderCode} nhưng không thể ghi nhật ký nhận đơn:`, auditError.message);
+        }
         await client.query('COMMIT');
         return res.json({ success: true, message: 'Đơn đã được tiếp nhận.', data: { order: {
             orderCode, plan: order.plan, planName: order.plan_name, amount: Number(order.amount),
@@ -16864,7 +16873,7 @@ app.post('/api/admin/feedbacks', requireAdminToken, async (req, res) => {
    SECTION 37: HEALTH
    ═══════════════════════════════════════════════════════════════════════════ */
 
-app.get('/api/health', globalLimiter, async (req, res) => {
+app.get('/api/health', async (req, res) => {
     let orderStats = { total: 0, pending: 0, paid: 0, underpaid: 0 };
     let totalUsers = 0;
     let databaseHealthy = true;
@@ -20080,7 +20089,7 @@ async function startServer() {
         console.log(`╚══════════════════════════════════════════════════════════════╝`);
         console.log(`🌐 Server: http://localhost:${PORT}`);
         console.log(`🔐 JWT Security: BẬT`);
-        console.log(`🛡️  Rate Limit: BẬT`);
+        console.log(`🛡️  Rate Limit: giới hạn chung API đã tắt; giới hạn đăng nhập/OTP riêng vẫn bật`);
         console.log(`📧 Email (Gmail API): ${process.env.GMAIL_CLIENT_ID ? '✅ Online' : '❌ Fail'}`);
         console.log(`📨 Telegram Bot: ${TELEGRAM_ENABLED ? '✅ Online' : '❌ Fail'}`);
         console.log(`☁️  Storage Keys/Feedbacks: ${USE_GIST ? 'GitHub Gist' : 'LOCAL FILE'}`);
