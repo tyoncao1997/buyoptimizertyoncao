@@ -28,17 +28,22 @@ const { OAuth2Client } = require('google-auth-library');
 
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-const TELEGRAM_BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || '').trim();
-const TELEGRAM_ENABLED = !!(TELEGRAM_BOT_TOKEN && TELEGRAM_WEBHOOK_SECRET && TELEGRAM_BOT_USERNAME);
+const TELEGRAM_BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '');
+const TELEGRAM_ADMIN_IDS = new Set(
+    `${process.env.TELEGRAM_ADMIN_IDS || ''},${process.env.TELEGRAM_ADMIN_ID || ''}`
+        .split(',').map(value => value.trim()).filter(Boolean)
+);
+const TELEGRAM_ENABLED = !!(
+    TELEGRAM_BOT_TOKEN && TELEGRAM_WEBHOOK_SECRET && TELEGRAM_BOT_USERNAME && TELEGRAM_ADMIN_IDS.size
+);
 const { Telegraf } = require('telegraf');
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const ADMIN_ID  = process.env.TELEGRAM_ADMIN_ID;
+const BOT_TOKEN = TELEGRAM_BOT_TOKEN;
 const TELEGRAM_GROUP_ID = (process.env.TELEGRAM_GROUP_ID || '').trim();
-const ADMIN_PIN = process.env.ADMIN_PIN;
-const API_BASE  = process.env.API_BASE || `http://localhost:${process.env.PORT || 3000}`;
+const ADMIN_PIN = (process.env.ADMIN_PIN || '').trim();
+const API_BASE = (process.env.API_BASE || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, '');
 
-if (!BOT_TOKEN || !ADMIN_ID) {
+if (!BOT_TOKEN || !TELEGRAM_ADMIN_IDS.size) {
   console.warn('⚠️ Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_ADMIN_ID — bot tắt');
 }
 if (BOT_TOKEN && !TELEGRAM_GROUP_ID) {
@@ -46,17 +51,63 @@ if (BOT_TOKEN && !TELEGRAM_GROUP_ID) {
 }
 
 let bot;
+const telegramGroupMembershipCache = new Map();
+
+async function isTelegramGroupMember(telegramId) {
+    const userId = String(telegramId == null ? '' : telegramId).trim();
+    if (!userId || !TELEGRAM_GROUP_ID || !bot || !BOT_TOKEN) return false;
+    const now = Date.now();
+    const cached = telegramGroupMembershipCache.get(userId);
+    if (cached && cached.expiresAt > now) return cached.isMember;
+
+    try {
+        const member = await bot.telegram.getChatMember(TELEGRAM_GROUP_ID, userId);
+        const isMember = member.status === 'creator' || member.status === 'administrator' ||
+            member.status === 'member' || (member.status === 'restricted' && member.is_member === true);
+        telegramGroupMembershipCache.set(userId, {
+            isMember,
+            expiresAt: now + (isMember ? 30000 : 15000)
+        });
+        return isMember;
+    } catch (error) {
+        telegramGroupMembershipCache.set(userId, { isMember: false, expiresAt: now + 10000 });
+        console.warn('[TG] Không thể xác minh thành viên group; từ chối lệnh DM:', error.message);
+        return false;
+    }
+}
+
 if (BOT_TOKEN) {
     bot = new Telegraf(BOT_TOKEN);
     bot.use(async (ctx, next) => {
-    if (ctx.from && !isAdmin(ctx.from.id)) {
-        console.log(`🚫 Chặn người lạ: ${ctx.from.id}`);
-        if (ctx.callbackQuery) {
-            return ctx.answerCbQuery('⛔ Bạn không có quyền dùng bot này.').catch(() => {});
-        }
+    if (!ctx.from) return;
+    const chat = ctx.chat || (ctx.callbackQuery && ctx.callbackQuery.message && ctx.callbackQuery.message.chat);
+    if (chat && chat.type !== 'private') {
+        if (String(chat.id) !== String(TELEGRAM_GROUP_ID)) return;
+    } else if (!await isTelegramGroupMember(ctx.from.id)) {
+        // Deliberately do not reply, answer callback queries, or disclose bot commands to outsiders.
         return;
     }
-    return next();
+    if (isAdmin(ctx.from.id)) return next();
+    try {
+        const result = await callApi('/api/telegram/employee/lookup', {
+            telegramId: String(ctx.from.id)
+        });
+        if (result && result.success && result.data && result.data.employee) {
+            ctx.state.employee = result.data.employee;
+            return next();
+        }
+    } catch (error) {
+        console.error('[TG] Không thể xác minh quyền nhân viên:', error.message);
+    }
+    const text = String(ctx.message && ctx.message.text || '');
+    if (/^\/(start|help|id)(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(text)) return next();
+    if (ctx.callbackQuery) {
+        return ctx.answerCbQuery('⛔ Bot chỉ dành cho nhân viên được Admin cấp quyền.').catch(() => {});
+    }
+    if (ctx.chat && ctx.chat.type === 'private') {
+        return ctx.reply('⛔ Tài khoản Telegram này chưa được Admin cấp quyền nhân viên. Dùng /id để gửi ID Telegram cho Admin.').catch(() => {});
+    }
+    return;
 });
 
 } else {
@@ -70,7 +121,7 @@ if (BOT_TOKEN) {
 }
 
 const fmtMoney = n => new Intl.NumberFormat('vi-VN').format(n || 0) + 'đ';
-const isAdmin  = id => String(id) === String(ADMIN_ID);
+const isAdmin = id => TELEGRAM_ADMIN_IDS.has(String(id));
 
 async function callApi(endpoint, body = {}, method = 'POST') {
   const token = jwt.sign(
@@ -86,8 +137,19 @@ async function callApi(endpoint, body = {}, method = 'POST') {
     }
   };
   if (method !== 'GET') options.body = JSON.stringify(body);
-  const res = await fetch(`${API_BASE}${endpoint}`, options);
-  return res.json();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${API_BASE}${endpoint}`, { ...options, signal: controller.signal });
+    const result = await res.json();
+    if (!res.ok && result && !result.error) result.error = `API trả về lỗi HTTP ${res.status}.`;
+    return result;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('API quá thời gian chờ phản hồi.');
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 function escapeTelegramHtml(value) {
   return String(value == null ? '' : value)
@@ -96,18 +158,45 @@ function escapeTelegramHtml(value) {
     .replace(/>/g, '&gt;');
 }
 
-function orderInlineKeyboard(orderType, orderId, detailsHidden = false) {
+function renderTelegramOrderText(messageText, { detailsHidden = false, statusLabel = null } = {}) {
+  return String(messageText || '').split('\n').map(line => {
+    const renderedLine = statusLabel && line.startsWith('📌 Trạng thái:')
+      ? `📌 Trạng thái: ${statusLabel}`
+      : line;
+    const escapedLine = escapeTelegramHtml(renderedLine);
+    return detailsHidden && /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(renderedLine)
+      ? `<tg-spoiler>${escapedLine}</tg-spoiler>`
+      : escapedLine;
+  }).join('\n');
+}
+
+function hideTelegramOrderDetails(messageText) {
+  return String(messageText || '').split('\n').map(line =>
+    /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(line) ? `<tg-spoiler>${line}</tg-spoiler>` : line
+  ).join('\n');
+}
+
+function orderInlineKeyboard(orderType, orderId, detailsHidden = false, processing = false, terminal = false, employeeUrl = '') {
   const prefix = orderType === 'order' ? 'ord'
     : orderType === 'automxh' ? 'ax'
       : orderType === 'press' ? 'pr' : 'tk';
-  return {
-    inline_keyboard: [
-      [{ text: detailsHidden ? '👁 Hiện thông tin' : '🙈 Ẩn thông tin', callback_data: `${prefix}:${detailsHidden ? 'show' : 'hide'}:${orderId}` }],
-      [
+  const inlineKeyboard = [
+    [{ text: detailsHidden ? '👁 Hiện thông tin' : '🙈 Ẩn thông tin', callback_data: `${prefix}:${detailsHidden ? 'show' : 'hide'}:${orderId}` }]
+  ];
+  if (!terminal) {
+    if (!processing) inlineKeyboard.push([{ text: '✅ Tiếp nhận', callback_data: `${prefix}:receive:${orderId}` }]);
+    if (processing && employeeUrl) {
+      inlineKeyboard.push([{ text: '👤 Mở đơn riêng', url: employeeUrl }]);
+      inlineKeyboard.push([{ text: '✅ Done — Hoàn thành đơn', callback_data: `${prefix}:done:${orderId}` }]);
+    } else {
+      inlineKeyboard.push([
         { text: '❌ Hủy kèo', callback_data: `${prefix}:cancel:${orderId}` },
         { text: '✅ Done kèo', callback_data: `${prefix}:done:${orderId}` }
-      ]
-    ]
+      ]);
+    }
+  }
+  return {
+    inline_keyboard: inlineKeyboard
   };
 }
 
@@ -133,7 +222,10 @@ async function notifyAdminNewPaidOrder(order) {
     `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customerPhone || 'N/A')}`,
     `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
     `🎯 Gói: ${escapeTelegramHtml(order.planName || order.plan || 'N/A')}`,
-    '📌 Trạng thái: Đang chờ admin xử lý',
+    order.remoteTool ? `🖥 Công cụ hỗ trợ: ${escapeTelegramHtml(order.remoteTool)}` : '',
+    order.remoteId ? `🆔 ID truy cập: <code>${escapeTelegramHtml(order.remoteId)}</code>` : '',
+    order.remotePass ? `🔐 Mật khẩu truy cập: <code>${escapeTelegramHtml(order.remotePass)}</code>` : '',
+    '📌 Trạng thái: Chờ admin tiếp nhận',
     `⏰ ${new Date(order.paidAt || Date.now()).toLocaleString('vi-VN')}`
   ].filter(Boolean).join('\n');
 
@@ -145,9 +237,9 @@ async function notifyAdminNewPaidOrder(order) {
 
   let sentMessage;
   try {
-    sentMessage = await sendOrderNotificationToGroup(text, {
+    sentMessage = await sendOrderNotificationToGroup(hideTelegramOrderDetails(text), {
       parse_mode: 'HTML',
-      reply_markup: orderInlineKeyboard('order', order.orderCode)
+      reply_markup: orderInlineKeyboard('order', order.orderCode, true)
     });
   } catch (error) {
     try {
@@ -181,13 +273,13 @@ async function notifyAdminNewAutoMxhOrder(order) {
     `📦 Gói: ${escapeTelegramHtml(order.productName)} — ${escapeTelegramHtml(order.variantName)}`,
     `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
     `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
-    '📌 Trạng thái: Chờ xử lý · đã trừ ví',
+    '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
   try {
-    await sendOrderNotificationToGroup(text, {
+    await sendOrderNotificationToGroup(hideTelegramOrderDetails(text), {
       parse_mode: 'HTML',
-      reply_markup: orderInlineKeyboard('automxh', order.orderId)
+      reply_markup: orderInlineKeyboard('automxh', order.orderId, true)
     });
     console.log(`[TG] Đã báo nhóm đơn API AutoMXH #${order.orderId}`);
   } catch (error) {
@@ -207,13 +299,13 @@ async function notifyAdminNewTikTokOrder(order) {
     `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
     `📦 Kênh: ${escapeTelegramHtml(order.channelTitle)}`,
     `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
-    '📌 Trạng thái: Chờ xử lý · đã trừ ví',
+    '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
   try {
-    await sendOrderNotificationToGroup(text, {
+    await sendOrderNotificationToGroup(hideTelegramOrderDetails(text), {
       parse_mode: 'HTML',
-      reply_markup: orderInlineKeyboard('tiktok', order.id)
+      reply_markup: orderInlineKeyboard('tiktok', order.id, true)
     });
     console.log(`[TG] Đã báo nhóm đơn TikTok ${order.orderCode}`);
   } catch (error) {
@@ -221,27 +313,145 @@ async function notifyAdminNewTikTokOrder(order) {
   }
 }
 
+async function notifyAdminNewEmployeeWithdrawal(withdrawal, chatId = TELEGRAM_GROUP_ID) {
+  if (!BOT_TOKEN || !chatId) {
+    return { sent: false, error: 'Chưa cấu hình chat nhận thông báo Telegram.' };
+  }
+  const bank = withdrawal.bankDetails || {};
+  const caption = [
+    '💸 <b>YÊU CẦU RÚT HOA HỒNG MỚI</b>',
+    '',
+    `🧾 Mã yêu cầu: <code>${escapeTelegramHtml(withdrawal.withdrawalCode)}</code>`,
+    `👤 Nhân viên: <b>${escapeTelegramHtml(withdrawal.username)}</b>`,
+    `💰 Số tiền: <b>${fmtMoney(withdrawal.amount)}</b>`,
+    `🏦 Ngân hàng: ${escapeTelegramHtml(bank.bankName || '')}`,
+    `🔢 Số tài khoản: <code>${escapeTelegramHtml(bank.accountNumber || '')}</code>`,
+    `🪪 Chủ tài khoản: ${escapeTelegramHtml(bank.accountHolder || '')}`,
+    `📌 Trạng thái: ${withdrawal.status === 'processing'
+      ? `Đang xử lý bởi Admin ${escapeTelegramHtml(withdrawal.claimedByTelegramId || '')}`
+      : 'Chờ Admin tiếp nhận'}`,
+    'QR là hướng dẫn chuyển khoản; không xác nhận giao dịch đã thanh toán.'
+  ].join('\n');
+  const replyMarkup = withdrawal.status === 'processing'
+    ? { inline_keyboard: [[
+        { text: '📸 Gửi biên lai', callback_data: `wd:proof:${withdrawal.id}` },
+        { text: '✅ Hoàn tất', callback_data: `wd:complete:${withdrawal.id}` }
+      ], [{ text: '❌ Từ chối', callback_data: `wd:reject:${withdrawal.id}` }]] }
+    : { inline_keyboard: [[{
+        text: '✅ Tiếp nhận thanh toán',
+        callback_data: `wd:claim:${withdrawal.id}`
+      }]] };
+  try {
+    const message = await bot.telegram.sendPhoto(chatId, withdrawal.qrUrl, {
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup
+    });
+    return { sent: true, messageId: message.message_id };
+  } catch (error) {
+    console.error(`[TG] Gửi QR rút tiền ${withdrawal.withdrawalCode} thất bại:`, error.message);
+    try {
+      const message = await bot.telegram.sendMessage(
+        chatId,
+        `${caption}\n\nQR: ${escapeTelegramHtml(withdrawal.qrUrl)}`,
+        { parse_mode: 'HTML', reply_markup: replyMarkup }
+      );
+      return { sent: true, messageId: message.message_id, qrImageWarning: error.message };
+    } catch (fallbackError) {
+      console.error(`[TG] Gửi thông báo rút tiền ${withdrawal.withdrawalCode} thất bại:`, fallbackError.message);
+      return { sent: false, error: fallbackError.message };
+    }
+  }
+}
+
+const pendingActions = new Map();
+const pendingEmployeeFlows = new Map();
+const pendingWithdrawalProofs = new Map();
+const pendingWithdrawalRejections = new Map();
+
+async function getAssignedTelegramOrder(orderCode, telegramId) {
+  const result = await callApi('/api/telegram/employee/order-detail', { orderCode, telegramId });
+  if (!result || !result.success || !result.data || !result.data.order) {
+    throw new Error(result && result.error ? result.error : 'Không tìm thấy đơn được giao.');
+  }
+  return result.data.order;
+}
+
+function telegramEmployeeOrderText(order) {
+  return [
+    `📦 <b>ĐƠN ${escapeTelegramHtml(order.orderCode)}</b>`,
+    `Gói: ${escapeTelegramHtml(order.planName || order.plan || 'Dịch vụ')}`,
+    `Khách: ${escapeTelegramHtml(order.customerName || order.customerUsername || 'N/A')}`,
+    `Số tiền: <b>${fmtMoney(order.amount)}</b>`,
+    `Trạng thái: ${escapeTelegramHtml(order.status || 'processing')}`,
+    order.customerPhone ? `Liên hệ: ${escapeTelegramHtml(order.customerPhone)}` : '',
+    order.remoteTool ? `Công cụ: ${escapeTelegramHtml(order.remoteTool)}` : '',
+    order.remoteId ? `ID truy cập: <code>${escapeTelegramHtml(order.remoteId)}</code>` : '',
+    order.remotePass ? `Mật khẩu: <code>${escapeTelegramHtml(order.remotePass)}</code>` : ''
+  ].filter(Boolean).join('\n');
+}
+
 bot.start(async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
-    return ctx.reply('⛔ Bot này chỉ dành cho admin.');
+    const employee = ctx.state.employee;
+    if (!employee) {
+      return ctx.reply(`⛔ Chưa được cấp quyền nhân viên. Telegram ID của bạn: <code>${escapeTelegramHtml(ctx.from.id)}</code>\nGửi ID này cho Admin để được cấp quyền.`, { parse_mode: 'HTML' });
+    }
+    const orderMatch = String(ctx.startPayload || '').match(/^order_([A-Z0-9_-]{1,100})$/i);
+    if (orderMatch) {
+      try {
+        const order = await getAssignedTelegramOrder(orderMatch[1], ctx.from.id);
+        return ctx.reply(telegramEmployeeOrderText(order), {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{
+            text: '✅ DONE — HOÀN THÀNH ĐƠN',
+            callback_data: `ord:done:${order.orderCode}`
+          }]] }
+        });
+      } catch (error) {
+        return ctx.reply(error.message || 'Không thể mở đơn được giao.');
+      }
+    }
+    return ctx.reply(
+      `👋 Xin chào @${escapeTelegramHtml(employee.username)}!\n\n` +
+      'Lệnh nhân viên: /balance, /orders, /history, /withdraw, /help',
+      { parse_mode: 'HTML' }
+    );
   }
   await ctx.reply(
     '👑 <b>TYON Admin Bot</b>\n\n' +
     'Thông báo đơn đã thanh toán đủ được gửi vào nhóm Telegram.\n' +
-    'Dùng các nút trên thông báo để ẩn/hiện thông tin, hủy hoặc hoàn tất đơn; không gửi PIN trong nhóm.\n\n' +
+    'Dùng các nút trên thông báo để tiếp nhận, hoàn tất/hủy đơn hoặc ẩn/hiện thông tin; không gửi PIN trong nhóm.\n\n' +
     'Lệnh:\n' +
     '/pending — Xem đơn đang chờ\n' +
+    '/staff_add <telegram_id> <username> — Cấp quyền nhân viên\n' +
+    '/staff_remove <telegram_id> — Thu hồi quyền nhân viên\n' +
+    '/staff_list — Danh sách nhân viên Telegram\n' +
+    '/withdrawals — Yêu cầu rút tiền đang chờ\n' +
     '/help — Trợ giúp',
     { parse_mode: 'HTML' }
   );
 });
 
 bot.help(async (ctx) => {
-  if (!isAdmin(ctx.from.id)) return;
+  if (!isAdmin(ctx.from.id)) {
+    if (!ctx.state.employee) {
+      return ctx.reply(`Chưa được cấp quyền. Telegram ID: <code>${escapeTelegramHtml(ctx.from.id)}</code>`, { parse_mode: 'HTML' });
+    }
+    return ctx.reply(
+      '👤 <b>Lệnh nhân viên</b>\n' +
+      '/balance — Ví hoa hồng khả dụng/đang giữ/đã rút\n' +
+      '/orders — Đơn được giao\n' +
+      '/history — Lịch sử ví\n' +
+      '/withdraw — Tạo yêu cầu rút tiền\n' +
+      '/cancel — Hủy thao tác đang nhập',
+      { parse_mode: 'HTML' }
+    );
+  }
   await ctx.reply(
     '📖 <b>Hướng dẫn:</b>\n\n' +
-    '• Dùng nút trên thông báo để ẩn/hiện thông tin, hủy hoặc hoàn tất đơn\n' +
-    '• Chỉ tài khoản Telegram admin được phép thao tác\n' +
+    '• Dùng nút trên thông báo để tiếp nhận, hoàn tất/hủy đơn hoặc ẩn/hiện thông tin\n' +
+    '• Nhân viên chỉ xử lý các đơn đã được mình tiếp nhận\n' +
     '• Không gửi mã PIN trong nhóm chat\n\n' +
     '/pending — Xem đơn chờ xử lý',
     { parse_mode: 'HTML' }
@@ -249,7 +459,15 @@ bot.help(async (ctx) => {
 });
 
 bot.command('cancel', async (ctx) => {
-  if (!isAdmin(ctx.from.id)) return;
+  if (!isAdmin(ctx.from.id)) {
+    const hadEmployeeFlow = pendingEmployeeFlows.delete(ctx.from.id);
+    const hadRejectFlow = pendingWithdrawalRejections.delete(ctx.from.id);
+    const hadProofFlow = pendingWithdrawalProofs.delete(ctx.from.id);
+    const hadFlow = hadEmployeeFlow || hadRejectFlow || hadProofFlow;
+    if (hadFlow) return ctx.reply('✅ Đã hủy thao tác đang chờ.');
+    if (!ctx.state.employee) return;
+    return ctx.reply('ℹ️ Không có thao tác nào đang chờ.');
+  }
   if (pendingActions.has(ctx.from.id)) {
     pendingActions.delete(ctx.from.id);
     await ctx.reply('✅ Đã hủy thao tác đang chờ.');
@@ -262,17 +480,20 @@ bot.command('pending', async (ctx) => {
   if (!isAdmin(ctx.from.id)) return;
 
   try {
-    const data = await callApi('/api/admin/orders');
-    const pending = (data.orders || []).filter(o =>
-      o.status === 'paid' && Number(o.paidAmount) >= Number(o.amount)
+    const data = await callApi('/api/admin/dashboard/orders?status=paid&limit=50', {}, 'GET');
+    if (!data || !data.success || !Array.isArray(data.orders)) {
+      throw new Error(data && data.error ? data.error : 'API không trả về danh sách đơn hợp lệ.');
+    }
+    const pending = data.orders.filter(order =>
+      order.status === 'paid' && Number(order.paidAmount) >= Number(order.amount)
     );
 
     if (pending.length === 0) {
       return ctx.reply('✨ Không có đơn nào đang chờ xử lý.');
     }
 
-    const list = pending.slice(0, 15).map(o =>
-      `• <code>${o.orderCode}</code> — ${fmtMoney(o.amount)} — ${o.customerName || 'N/A'}`
+    const list = pending.slice(0, 10).map(o =>
+      `• <code>${escapeTelegramHtml(o.orderCode)}</code> — ${fmtMoney(o.amount)} — ${escapeTelegramHtml(String(o.customerName || 'N/A').replace(/\s+/g, ' ').slice(0, 80))}`
     ).join('\n');
 
     await ctx.reply(
@@ -284,29 +505,310 @@ bot.command('pending', async (ctx) => {
   }
 });
 
-const pendingActions = new Map();
+bot.command('id', async ctx => {
+  await ctx.reply(`Telegram ID: <code>${escapeTelegramHtml(ctx.from.id)}</code>`, { parse_mode: 'HTML' });
+});
 
-bot.action(/^(ord|ax|tk|pr):(hide|show|cancel|done):(.+)$/, async (ctx) => {
-  if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Bạn không có quyền.');
+bot.command('balance', async ctx => {
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /balance trong chat riêng với bot để bảo mật số dư.');
+  try {
+    const result = await callApi('/api/telegram/employee/wallet', { telegramId: String(ctx.from.id) });
+    if (!result.success) throw new Error(result.error || 'Không thể tải ví nhân viên.');
+    const wallet = result.data.wallet;
+    await ctx.reply(
+      `💼 <b>VÍ HOA HỒNG — @${escapeTelegramHtml(ctx.state.employee.username)}</b>\n\n` +
+      `Khả dụng: <b>${fmtMoney(wallet.available)}</b>\n` +
+      `Đang giữ: <b>${fmtMoney(wallet.reserved)}</b>\n` +
+      `Đã thanh toán: <b>${fmtMoney(wallet.paid)}</b>\n` +
+      `Hoa hồng phát sinh: <b>${fmtMoney(wallet.commissionEarned)}</b>\n` +
+      `Đã thu hồi/điều chỉnh: <b>${fmtMoney(wallet.commissionReversed)}</b>`,
+      { parse_mode: 'HTML' }
+    );
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải ví nhân viên.');
+  }
+});
+
+bot.command('orders', async ctx => {
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /orders trong chat riêng với bot để bảo mật thông tin khách hàng.');
+  try {
+    const result = await callApi('/api/telegram/employee/orders', { telegramId: String(ctx.from.id) });
+    if (!result.success || !Array.isArray(result.data && result.data.orders)) {
+      throw new Error(result.error || 'Không thể tải đơn được giao.');
+    }
+    if (!result.data.orders.length) return ctx.reply('Bạn chưa có đơn nào được tiếp nhận.');
+    const lines = result.data.orders.slice(0, 15).map(order =>
+      `• <code>${escapeTelegramHtml(order.orderCode)}</code> — ${fmtMoney(order.amount)} — ${escapeTelegramHtml(order.status)}`
+    );
+    await ctx.reply(`📦 <b>Đơn của bạn</b>\n\n${lines.join('\n')}`, { parse_mode: 'HTML' });
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải đơn được giao.');
+  }
+});
+
+bot.command('history', async ctx => {
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /history trong chat riêng với bot để bảo mật giao dịch.');
+  try {
+    const result = await callApi('/api/telegram/employee/wallet-history', { telegramId: String(ctx.from.id) });
+    if (!result.success || !Array.isArray(result.data && result.data.transactions)) {
+      throw new Error(result.error || 'Không thể tải lịch sử ví.');
+    }
+    if (!result.data.transactions.length) return ctx.reply('Ví chưa có giao dịch.');
+    const lines = result.data.transactions.slice(0, 12).map(item => {
+      const description = String(item.description || item.transactionType || '').replace(/\s+/g, ' ').slice(0, 120);
+      const changes = [
+        Number(item.availableDelta) ? `khả dụng ${Number(item.availableDelta) > 0 ? '+' : ''}${fmtMoney(item.availableDelta)}` : '',
+        Number(item.reservedDelta) ? `đang giữ ${Number(item.reservedDelta) > 0 ? '+' : ''}${fmtMoney(item.reservedDelta)}` : '',
+        Number(item.paidDelta) ? `đã rút ${Number(item.paidDelta) > 0 ? '+' : ''}${fmtMoney(item.paidDelta)}` : ''
+      ].filter(Boolean).join(' · ');
+      return `• ${escapeTelegramHtml(description)} — ${changes} — ${new Date(item.createdAt).toLocaleString('vi-VN')}`;
+    });
+    await ctx.reply(`📜 <b>Lịch sử ví</b>\n\n${lines.join('\n')}`, { parse_mode: 'HTML' });
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải lịch sử ví.');
+  }
+});
+
+bot.command('withdraw', async ctx => {
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (ctx.chat.type !== 'private') return ctx.reply('Hãy mở bot riêng rồi dùng /withdraw để nhập thông tin ngân hàng an toàn.');
+  try {
+    const result = await callApi('/api/telegram/employee/wallet', { telegramId: String(ctx.from.id) });
+    if (!result.success) throw new Error(result.error || 'Không thể tải số dư.');
+    const wallet = result.data.wallet;
+    if (wallet.available <= 0) return ctx.reply('Số dư khả dụng chưa đủ để rút. Dùng /balance để xem chi tiết.');
+    pendingEmployeeFlows.set(ctx.from.id, { step: 'amount' });
+    await ctx.reply(
+      `💸 Số dư khả dụng: <b>${fmtMoney(wallet.available)}</b>\n` +
+      `Số tiền rút tối thiểu: <b>${fmtMoney(result.data.withdrawalMinimum)}</b>\n\n` +
+      'Nhập số tiền muốn rút bằng số nguyên (VND).',
+      { parse_mode: 'HTML' }
+    );
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tạo yêu cầu rút tiền.');
+  }
+});
+
+bot.action(/^empbank:(\d{6})$/, async ctx => {
+  if (!ctx.state.employee) return ctx.answerCbQuery('⛔ Chưa được cấp quyền nhân viên.');
+  const flow = pendingEmployeeFlows.get(ctx.from.id);
+  const bank = getTelegramEmployeeBank(ctx.match[1]);
+  if (!flow || flow.step !== 'bank' || !bank) return ctx.answerCbQuery('Lựa chọn ngân hàng đã hết hạn. Hãy dùng /withdraw.');
+  flow.bankBin = bank.bin;
+  flow.bankName = bank.name;
+  flow.step = 'accountNumber';
+  pendingEmployeeFlows.set(ctx.from.id, flow);
+  await ctx.answerCbQuery(`${bank.name} đã chọn.`);
+  await ctx.reply(`Nhập số tài khoản ${bank.name} nhận tiền:`);
+});
+
+bot.command('staff_add', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const [, telegramId, username] = String(ctx.message.text || '').trim().split(/\s+/);
+  if (!telegramId || !username) return ctx.reply('Dùng: /staff_add <telegram_id> <username>');
+  try {
+    const result = await callApi('/api/admin/telegram/employees', {
+      telegramId,
+      username: username.replace(/^@/, '')
+    });
+    await ctx.reply(result.success
+      ? `✅ Đã cấp quyền nhân viên @${escapeTelegramHtml(result.data.employee.username)} (ID ${telegramId}).`
+      : result.error || 'Không thể cấp quyền nhân viên.');
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể cấp quyền nhân viên.');
+  }
+});
+
+bot.command('staff_remove', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const [, telegramId] = String(ctx.message.text || '').trim().split(/\s+/);
+  if (!telegramId) return ctx.reply('Dùng: /staff_remove <telegram_id>');
+  try {
+    const result = await callApi(`/api/admin/telegram/employees/${encodeURIComponent(telegramId)}/deactivate`, {});
+    await ctx.reply(result.success ? '✅ Đã thu hồi quyền nhân viên.' : result.error || 'Không tìm thấy nhân viên.');
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể thu hồi quyền.');
+  }
+});
+
+bot.command('staff_list', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  try {
+    const result = await callApi('/api/admin/telegram/employees', {}, 'GET');
+    const employees = result.data && result.data.employees;
+    if (!result.success || !Array.isArray(employees)) throw new Error(result.error || 'Không thể tải nhân viên.');
+    if (!employees.length) return ctx.reply('Chưa có nhân viên Telegram nào.');
+    const lines = employees.slice(0, 50).map(employee =>
+      `• @${escapeTelegramHtml(employee.username)} — <code>${escapeTelegramHtml(employee.telegramId)}</code> — ${employee.active ? 'hoạt động' : 'đã khóa'}`
+    );
+    await ctx.reply(`👥 <b>Nhân viên Telegram</b>\n\n${lines.join('\n')}`, { parse_mode: 'HTML' });
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải danh sách nhân viên.');
+  }
+});
+
+bot.command('wallet_adjust', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const parts = String(ctx.message.text || '').trim().split(/\s+/);
+  const username = String(parts[1] || '').replace(/^@/, '');
+  const amount = parts[2];
+  const reason = parts.slice(3).join(' ');
+  if (!username || !amount || reason.length < 5) {
+    return ctx.reply('Dùng: /wallet_adjust <username> <+/-số_tiền> <lý do tối thiểu 5 ký tự>');
+  }
+  try {
+    const result = await callApi(`/api/admin/telegram/employees/${encodeURIComponent(username)}/adjust`, {
+      telegramId: String(ctx.from.id),
+      amount,
+      reason,
+      pin: String(ADMIN_PIN || '')
+    });
+    if (!result.success) return ctx.reply(result.error || 'Không thể điều chỉnh ví.');
+    return ctx.reply(
+      `✅ Đã điều chỉnh ví @${escapeTelegramHtml(username)}. Số dư khả dụng mới: <b>${fmtMoney(result.data.wallet.available)}</b>.`,
+      { parse_mode: 'HTML' }
+    );
+  } catch (error) {
+    return ctx.reply(error.message || 'Không thể điều chỉnh ví.');
+  }
+});
+
+bot.command('commission_rate', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const [, rawRate] = String(ctx.message.text || '').trim().split(/\s+/);
+  if (!rawRate) {
+    try {
+      const current = await callApi('/api/admin/telegram/settings', {}, 'GET');
+      const rate = Number(current.data && current.data.settings && current.data.settings.commission_rate_bps &&
+        current.data.settings.commission_rate_bps.value) / 100;
+      return ctx.reply(`Tỷ lệ hiện tại: ${Number.isFinite(rate) ? rate : 20}%. Dùng /commission_rate <phần_trăm> để đổi cho đơn mới.`);
+    } catch (error) {
+      return ctx.reply('Dùng: /commission_rate <phần_trăm>, ví dụ /commission_rate 20');
+    }
+  }
+  const rate = Number(rawRate.replace('%', ''));
+  if (!Number.isFinite(rate) || rate <= 0 || rate > 100) return ctx.reply('Tỷ lệ phải lớn hơn 0% và không quá 100%.');
+  try {
+    const result = await callApi('/api/admin/telegram/settings', { commissionRateBps: Math.round(rate * 100) });
+    await ctx.reply(result.success ? `✅ Tỷ lệ hoa hồng cho đơn mới: ${rate}%` : result.error || 'Không cập nhật được cài đặt.');
+  } catch (error) {
+    await ctx.reply(error.message || 'Không cập nhật được cài đặt.');
+  }
+});
+
+bot.command('withdrawal_settings', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const [, minText, maxText, enabledText] = String(ctx.message.text || '').trim().split(/\s+/);
+  if (!minText) {
+    try {
+      const result = await callApi('/api/admin/telegram/settings', {}, 'GET');
+      const settings = result.data && result.data.settings || {};
+      return ctx.reply(
+        `Mức rút tối thiểu: ${fmtMoney(settings.withdrawal_minimum && settings.withdrawal_minimum.value || 100000)}\n` +
+        `Mức rút tối đa: ${Number(settings.withdrawal_maximum && settings.withdrawal_maximum.value || 0) > 0 ? fmtMoney(settings.withdrawal_maximum.value) : 'Không giới hạn'}\n` +
+        `Cho phép rút: ${settings.withdrawals_enabled && settings.withdrawals_enabled.value === false ? 'Tắt' : 'Bật'}\n` +
+        'Dùng: /withdrawal_settings <tối_thiểu> [tối_đa|0] [on|off]'
+      );
+    } catch (error) {
+      return ctx.reply('Dùng: /withdrawal_settings <tối_thiểu> [tối_đa|0] [on|off]');
+    }
+  }
+  const minimum = Number(minText);
+  const maximum = maxText == null ? undefined : Number(maxText);
+  const enabled = enabledText == null ? undefined : enabledText.toLowerCase() === 'on';
+  const result = await callApi('/api/admin/telegram/settings', {
+    withdrawalMinimum: minimum,
+    ...(maximum == null ? {} : { withdrawalMaximum: maximum }),
+    ...(enabled == null ? {} : { withdrawalsEnabled: enabled })
+  });
+  await ctx.reply(result.success ? '✅ Đã cập nhật giới hạn rút tiền.' : result.error || 'Không cập nhật được cài đặt.');
+});
+
+bot.command('employee_report', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  const [, username] = String(ctx.message.text || '').trim().split(/\s+/);
+  try {
+    const endpoint = username
+      ? `/api/admin/telegram/employee-report?username=${encodeURIComponent(username.replace(/^@/, ''))}`
+      : '/api/admin/telegram/employee-report';
+    const result = await callApi(endpoint, {}, 'GET');
+    if (!result.success || !result.data) throw new Error(result.error || 'Không thể tải báo cáo.');
+    const totals = result.data.totals;
+    const lines = result.data.employees.slice(0, 20).map(employee =>
+      `• @${escapeTelegramHtml(employee.username)}: phát sinh ${fmtMoney(employee.commissionTotal)}, khả dụng ${fmtMoney(employee.wallet.available)}, đang giữ ${fmtMoney(employee.wallet.reserved)}, đã rút ${fmtMoney(employee.wallet.paid)}`
+    );
+    await ctx.reply(
+      `📊 <b>BÁO CÁO HOA HỒNG NHÂN VIÊN</b>\n\n` +
+      `Hoa hồng phát sinh: <b>${fmtMoney(totals.commissionTotal)}</b>\n` +
+      `Khả dụng: <b>${fmtMoney(totals.available)}</b> · Đang giữ: <b>${fmtMoney(totals.reserved)}</b> · Đã rút: <b>${fmtMoney(totals.paid)}</b>\n` +
+      `Rút đang chờ: <b>${fmtMoney(totals.withdrawalsPending)}</b> · Đã thanh toán: <b>${fmtMoney(totals.withdrawalsCompleted)}</b>\n\n` +
+      (lines.length ? lines.join('\n') : 'Chưa có nhân viên.'),
+      { parse_mode: 'HTML' }
+    );
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải báo cáo nhân viên.');
+  }
+});
+
+bot.command('admin', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  await ctx.reply(
+    '🛠 <b>ADMIN CONTROL</b>\n' +
+    '/pending — Đơn đã thanh toán đang chờ\n' +
+    '/staff_add, /staff_remove, /staff_list — Quản lý nhân viên\n' +
+    '/wallet_adjust <username> <+/-amount> <reason> — Điều chỉnh số dư có audit/PIN\n' +
+    '/employee_report [username] — Báo cáo hoa hồng/ví\n' +
+    '/withdrawals — Xem và gửi lại QR rút tiền\n' +
+    '/commission_rate — Xem/đổi tỷ lệ cho đơn mới\n' +
+    '/withdrawal_settings — Xem/cấu hình mức rút',
+    { parse_mode: 'HTML' }
+  );
+});
+
+bot.command('withdrawals', async ctx => {
+  if (!isAdmin(ctx.from.id)) return;
+  try {
+    const result = await callApi('/api/admin/telegram/employee-withdrawals', {}, 'GET');
+    const withdrawals = result.data && result.data.withdrawals;
+    if (!result.success || !Array.isArray(withdrawals)) throw new Error(result.error || 'Không thể tải yêu cầu rút tiền.');
+    if (!withdrawals.length) return ctx.reply('Không có yêu cầu rút tiền đang chờ.');
+    for (const withdrawal of withdrawals.slice(0, 10)) {
+      await notifyAdminNewEmployeeWithdrawal(withdrawal, ctx.chat.id);
+    }
+    await ctx.reply(`Đã gửi ${Math.min(withdrawals.length, 10)} yêu cầu rút tiền đang chờ kèm QR vào chat này.`);
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể tải yêu cầu rút tiền.');
+  }
+});
+
+bot.action(/^(ord|ax|tk|pr):(hide|show|receive|cancel|done):(.+)$/, async (ctx) => {
+  const employee = ctx.state.employee;
+  const admin = isAdmin(ctx.from.id);
 
   const [, orderType, action, orderId] = ctx.match;
-  const messageText = ctx.callbackQuery.message && ctx.callbackQuery.message.text;
+  if (!admin && (!employee || orderType !== 'ord' || !['hide', 'show', 'receive', 'done'].includes(action))) {
+    return ctx.answerCbQuery('⛔ Nhân viên chỉ thao tác với đơn được giao cho mình.');
+  }
+  const telegramMessage = ctx.callbackQuery.message;
+  const messageText = telegramMessage && telegramMessage.text;
   if (!messageText) return ctx.answerCbQuery('Không tìm thấy nội dung đơn hàng.');
+
+  const normalizedOrderType = orderType === 'ord' ? 'order'
+    : orderType === 'ax' ? 'automxh'
+      : orderType === 'pr' ? 'press' : 'tiktok';
+  const detailsHidden = Boolean(telegramMessage.entities && telegramMessage.entities.some(entity => entity.type === 'spoiler'));
+  const processing = /📌 Trạng thái:.*(?:đã tiếp nhận|đang xử lý)/iu.test(messageText);
+  const terminal = /📌 Trạng thái:.*(?:hoàn thành|đăng bài|hủy|từ chối|hết hạn)/iu.test(messageText);
 
   if (action === 'hide' || action === 'show') {
     const hidden = action === 'hide';
-    const text = messageText.split('\n').map(line =>
-      hidden && /^(👤|📲|🔗)/u.test(line)
-        ? `<tg-spoiler>${escapeTelegramHtml(line)}</tg-spoiler>`
-        : escapeTelegramHtml(line)
-    ).join('\n');
     try {
-      const normalizedOrderType = orderType === 'ord' ? 'order'
-        : orderType === 'ax' ? 'automxh'
-          : orderType === 'pr' ? 'press' : 'tiktok';
-      await ctx.editMessageText(text, {
+      await ctx.editMessageText(renderTelegramOrderText(messageText, { detailsHidden: hidden }), {
         parse_mode: 'HTML',
-        reply_markup: orderInlineKeyboard(normalizedOrderType, orderId, hidden)
+        reply_markup: orderInlineKeyboard(normalizedOrderType, orderId, hidden, processing, terminal)
       });
       return ctx.answerCbQuery(hidden ? 'Đã ẩn thông tin khách hàng.' : 'Đã hiện thông tin khách hàng.');
     } catch (error) {
@@ -315,15 +817,95 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|cancel|done):(.+)$/, async (ctx) => {
     }
   }
 
+  if (action === 'receive') {
+    try {
+      let result;
+      if (orderType === 'ord') {
+        result = employee
+          ? await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/claim`, {
+              telegramId: String(ctx.from.id)
+            })
+          : await callApi('/api/admin/processing-order', { orderCode: orderId });
+      } else if (orderType === 'ax') {
+        result = await callApi(
+          `/api/admin/automxh/orders/${encodeURIComponent(orderId)}`,
+          { status: 'processing', pin: String(ADMIN_PIN || '') },
+          'PATCH'
+        );
+      } else if (orderType === 'pr') {
+        result = await callApi(
+          `/api/admin/press/orders/${encodeURIComponent(orderId)}`,
+          { status: 'processing' },
+          'PATCH'
+        );
+      } else {
+        result = await callApi(
+          `/api/admin/tiktok/orders/${encodeURIComponent(orderId)}`,
+          { status: 'processing' },
+          'PATCH'
+        );
+      }
+
+      if (!result || !result.success) {
+        const errorMessage = result && result.error ? String(result.error) : 'Không thể tiếp nhận đơn hàng.';
+        return ctx.answerCbQuery(errorMessage.slice(0, 180));
+      }
+
+      const receivedText = renderTelegramOrderText(messageText, {
+        detailsHidden,
+        statusLabel: employee
+          ? `✅ Đã tiếp nhận · @${employee.username} đang xử lý`
+          : '✅ Đã tiếp nhận, đang xử lý'
+      });
+      const employeeUrl = employee && TELEGRAM_BOT_USERNAME
+        ? `https://t.me/${TELEGRAM_BOT_USERNAME}?start=order_${encodeURIComponent(orderId)}`
+        : '';
+      await ctx.editMessageText(
+        receivedText,
+        {
+          parse_mode: 'HTML',
+          reply_markup: orderInlineKeyboard(normalizedOrderType, orderId, detailsHidden, true, false, employeeUrl)
+        }
+      );
+      if (employee) {
+        try {
+          const order = result.data && result.data.order;
+          await ctx.telegram.sendMessage(ctx.from.id, telegramEmployeeOrderText(order || {
+            orderCode: orderId,
+            status: 'processing'
+          }), {
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [[{
+              text: '✅ DONE — HOÀN THÀNH ĐƠN',
+              callback_data: `ord:done:${orderId}`
+            }]] }
+          });
+        } catch (messageError) {
+          console.warn(`[TG] Nhân viên ${employee.username} cần mở bot riêng để xem đơn ${orderId}:`, messageError.message);
+        }
+      }
+      return ctx.answerCbQuery(String(result.message || 'Đã tiếp nhận đơn để xử lý.').slice(0, 180));
+    } catch (error) {
+      console.error(`[TG] Không thể tiếp nhận đơn ${orderId}:`, error.message);
+      return ctx.answerCbQuery('Lỗi kết nối hoặc không thể tiếp nhận đơn.');
+    }
+  }
+
   const completed = action === 'done';
   const status = completed ? 'completed' : 'rejected';
   try {
     let result;
     if (orderType === 'ord') {
-      result = await callApi(
-        completed ? '/api/admin/complete-order' : '/api/admin/refund-order',
-        { orderCode: orderId, pin: String(ADMIN_PIN || '') }
-      );
+      result = employee
+        ? completed
+          ? await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/complete`, {
+              telegramId: String(ctx.from.id)
+            })
+          : { success: false, error: 'Nhân viên không được tự hủy hoặc hoàn tiền đơn.' }
+        : await callApi(
+            completed ? '/api/admin/complete-order' : '/api/admin/refund-order',
+            { orderCode: orderId, pin: String(ADMIN_PIN || '') }
+          );
     } else if (orderType === 'ax') {
       result = await callApi(
         `/api/admin/automxh/orders/${encodeURIComponent(orderId)}`,
@@ -349,12 +931,26 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|cancel|done):(.+)$/, async (ctx) => {
       return ctx.answerCbQuery(errorMessage.slice(0, 180));
     }
 
-    const updatedText = messageText
-      .split('\n')
-      .filter(line => !line.startsWith('📌 Trạng thái:'))
-      .concat(`📌 Trạng thái: ${orderType === 'pr' && completed ? 'Đã đăng bài' : completed ? 'Đã hoàn thành' : 'Đã hủy và hoàn tiền'}`)
-      .map(escapeTelegramHtml)
-      .join('\n');
+    const finalStatus = orderType === 'pr' && completed
+      ? 'Đã đăng bài'
+      : completed ? 'Đã hoàn thành' : 'Đã hủy và hoàn tiền';
+    let updatedText = renderTelegramOrderText(messageText, {
+      detailsHidden,
+      statusLabel: finalStatus
+    });
+    if (employee && result.data && result.data.commission) {
+      const commission = result.data.commission;
+      updatedText += `\n💵 Hoa hồng ${Number(commission.rateBps) / 100}%: <b>+${fmtMoney(commission.amount)}</b>`;
+      try {
+        await ctx.telegram.sendMessage(
+          ctx.from.id,
+          `✅ Đơn <code>${escapeTelegramHtml(orderId)}</code> đã hoàn thành. Hoa hồng +<b>${fmtMoney(commission.amount)}</b> đã vào ví khả dụng.`,
+          { parse_mode: 'HTML' }
+        );
+      } catch (messageError) {
+        console.warn(`[TG] Không thể gửi tin hoàn tất riêng cho ${employee.username}:`, messageError.message);
+      }
+    }
     await ctx.editMessageText(updatedText, {
       parse_mode: 'HTML',
       reply_markup: { inline_keyboard: [] }
@@ -364,6 +960,134 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|cancel|done):(.+)$/, async (ctx) => {
   } catch (error) {
     console.error(`[TG] Không thể cập nhật đơn ${orderId}:`, error.message);
     return ctx.answerCbQuery('Lỗi kết nối hoặc cập nhật đơn thất bại.');
+  }
+});
+
+async function editWithdrawalTelegramMessage(ctx, text, replyMarkup) {
+  const message = ctx.callbackQuery && ctx.callbackQuery.message;
+  if (message && Array.isArray(message.photo) && message.photo.length) {
+    return ctx.editMessageCaption(text, { parse_mode: 'HTML', reply_markup: replyMarkup });
+  }
+  return ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: replyMarkup });
+}
+
+bot.action(/^wd:(claim|proof|complete|reject):(\d{1,18})$/, async ctx => {
+  if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery('⛔ Chỉ Admin mới được xử lý yêu cầu rút tiền.');
+  const [, action, withdrawalId] = ctx.match;
+  const message = ctx.callbackQuery.message;
+  const originalText = message && (message.caption || message.text) || '';
+  try {
+    if (action === 'claim') {
+      const result = await callApi(`/api/admin/telegram/employee-withdrawals/${withdrawalId}/claim`, {
+        telegramId: String(ctx.from.id)
+      });
+      if (!result.success) return ctx.answerCbQuery(String(result.error || 'Không thể tiếp nhận yêu cầu.').slice(0, 180));
+      const updatedCaption = originalText.replace('Chờ Admin tiếp nhận', `Đang xử lý bởi Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id}`);
+      await editWithdrawalTelegramMessage(ctx, updatedCaption, {
+        inline_keyboard: [[
+          { text: '📸 Gửi ảnh biên lai', callback_data: `wd:proof:${withdrawalId}` },
+          { text: '✅ Hoàn tất thanh toán', callback_data: `wd:complete:${withdrawalId}` }
+        ], [{ text: '❌ Từ chối', callback_data: `wd:reject:${withdrawalId}` }]]
+      });
+      return ctx.answerCbQuery('Đã khóa yêu cầu cho bạn xử lý.');
+    }
+
+    if (action === 'proof') {
+      pendingWithdrawalProofs.set(ctx.from.id, {
+        withdrawalId,
+        chatId: message.chat.id,
+        messageId: message.message_id,
+        caption: originalText,
+        isPhoto: Array.isArray(message.photo) && message.photo.length > 0
+      });
+      try {
+        await ctx.telegram.sendMessage(
+          ctx.from.id,
+          `📸 Gửi ảnh biên lai chuyển khoản cho yêu cầu #<code>${withdrawalId}</code> vào khung chat riêng này.`,
+          { parse_mode: 'HTML' }
+        );
+      } catch (error) {
+        pendingWithdrawalProofs.delete(ctx.from.id);
+        return ctx.answerCbQuery('Hãy mở bot riêng bằng /start rồi thử lại.');
+      }
+      return ctx.answerCbQuery('Đã mở chat riêng để nhận ảnh biên lai.');
+    }
+
+    if (action === 'reject') {
+      pendingWithdrawalRejections.set(ctx.from.id, {
+        withdrawalId,
+        chatId: message.chat.id,
+        messageId: message.message_id,
+        caption: originalText,
+        isPhoto: Array.isArray(message.photo) && message.photo.length > 0
+      });
+      try {
+        await ctx.telegram.sendMessage(
+          ctx.from.id,
+          `Nhập lý do từ chối yêu cầu #${withdrawalId}. Số tiền sẽ được trả lại số dư khả dụng.`
+        );
+      } catch (error) {
+        pendingWithdrawalRejections.delete(ctx.from.id);
+        return ctx.answerCbQuery('Hãy mở bot riêng bằng /start rồi thử lại.');
+      }
+      return ctx.answerCbQuery('Đã mở chat riêng để nhập lý do từ chối.');
+    }
+
+    const result = await callApi(`/api/admin/telegram/employee-withdrawals/${withdrawalId}/complete`, {
+      telegramId: String(ctx.from.id)
+    });
+    if (!result.success) return ctx.answerCbQuery(String(result.error || 'Không thể hoàn tất thanh toán.').slice(0, 180));
+    const payout = result.data.withdrawal;
+    if (payout && payout.employeeTelegramId && payout.proofFileId) {
+      try {
+        await ctx.telegram.sendPhoto(payout.employeeTelegramId, payout.proofFileId, {
+          caption: `✅ Yêu cầu rút tiền <b>${escapeTelegramHtml(payout.withdrawalCode)}</b> đã được thanh toán.\nSố tiền: <b>${fmtMoney(payout.amount)}</b>`,
+          parse_mode: 'HTML'
+        });
+      } catch (notifyError) {
+        console.error('[TG] Không thể gửi biên lai cho nhân viên:', notifyError.message);
+      }
+    }
+    const completedCaption = originalText.replace(/Trạng thái:.*$/m, 'Trạng thái: ✅ Đã thanh toán');
+    await editWithdrawalTelegramMessage(ctx, completedCaption, { inline_keyboard: [] });
+    return ctx.answerCbQuery('Đã hoàn tất thanh toán và ghi sổ ví.');
+  } catch (error) {
+    console.error(`[TG] Xử lý yêu cầu rút ${withdrawalId} thất bại:`, error.message);
+    return ctx.answerCbQuery('Lỗi kết nối hoặc xử lý yêu cầu thất bại.');
+  }
+});
+
+bot.on('photo', async (ctx, next) => {
+  if (!isAdmin(ctx.from.id)) return next();
+  const proofFlow = pendingWithdrawalProofs.get(ctx.from.id);
+  if (!proofFlow) return next();
+  const photo = Array.isArray(ctx.message.photo) ? ctx.message.photo[ctx.message.photo.length - 1] : null;
+  if (!photo || !photo.file_id) return ctx.reply('Ảnh không hợp lệ. Hãy gửi lại ảnh biên lai.');
+  if (Number(photo.file_size) > 10 * 1024 * 1024) return ctx.reply('Ảnh biên lai phải nhỏ hơn 10 MB.');
+  try {
+    const result = await callApi(`/api/admin/telegram/employee-withdrawals/${proofFlow.withdrawalId}/proof`, {
+      telegramId: String(ctx.from.id),
+      fileId: photo.file_id
+    });
+    if (!result.success) return ctx.reply(result.error || 'Không thể lưu ảnh biên lai.');
+    pendingWithdrawalProofs.delete(ctx.from.id);
+    await ctx.reply(`✅ Đã lưu biên lai cho yêu cầu ${escapeTelegramHtml(result.data.withdrawalCode)}. Bây giờ Admin có thể nhấn Hoàn tất thanh toán trong group.`, { parse_mode: 'HTML' });
+    const updatedCaption = `${proofFlow.caption}\n\n📸 Biên lai đã được lưu.`;
+    await ctx.telegram.editMessageReplyMarkup(proofFlow.chatId, proofFlow.messageId, undefined, {
+      inline_keyboard: [[
+        { text: '✅ Hoàn tất thanh toán', callback_data: `wd:complete:${proofFlow.withdrawalId}` },
+        { text: '❌ Từ chối', callback_data: `wd:reject:${proofFlow.withdrawalId}` }
+      ]]
+    }).catch(error => console.warn('[TG] Không thể cập nhật nút biên lai group:', error.message));
+    if (proofFlow.isPhoto) {
+      await ctx.telegram.editMessageCaption(proofFlow.chatId, proofFlow.messageId, undefined, updatedCaption, { parse_mode: 'HTML' })
+        .catch(error => console.warn('[TG] Không thể cập nhật trạng thái biên lai group:', error.message));
+    } else {
+      await ctx.telegram.editMessageText(proofFlow.chatId, proofFlow.messageId, undefined, updatedCaption, { parse_mode: 'HTML' })
+        .catch(error => console.warn('[TG] Không thể cập nhật trạng thái biên lai group:', error.message));
+    }
+  } catch (error) {
+    await ctx.reply(error.message || 'Không thể lưu ảnh biên lai.');
   }
 });
 
@@ -417,48 +1141,135 @@ bot.action(/^tk:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
 // Admin bot text handler for order confirmation PINs.
 bot.on('text', async (ctx, next) => {
     const userId = ctx.from.id;
-    if (!isAdmin(userId)) return next();
+    const text = String(ctx.message.text || '').trim();
+    if (isAdmin(userId)) {
+        const pending = pendingActions.get(userId);
+        if (pending) {
+            pendingActions.delete(userId);
+            if (text !== String(ADMIN_PIN)) return ctx.reply('PIN không đúng. Đã hủy thao tác.');
+            try {
+                let data;
+                if (pending.orderType === 'automxh') {
+                    data = await callApi(
+                        `/api/admin/automxh/orders/${encodeURIComponent(pending.orderId)}`,
+                        { status: pending.action, pin: String(ADMIN_PIN) },
+                        'PATCH'
+                    );
+                } else if (pending.orderType === 'tiktok') {
+                    data = await callApi(
+                        `/api/admin/tiktok/orders/${encodeURIComponent(pending.orderId)}`,
+                        { status: pending.action },
+                        'PATCH'
+                    );
+                } else {
+                    const endpoint = pending.action === 'complete'
+                        ? '/api/admin/complete-order'
+                        : '/api/admin/reject-order';
+                    data = await callApi(endpoint, { orderCode: pending.orderCode, pin: String(ADMIN_PIN) });
+                }
+                if (data.success) {
+                    const orderId = pending.orderId || pending.orderCode;
+                    await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${escapeTelegramHtml(orderId)}</code>`, { parse_mode: 'HTML' });
+                } else {
+                    await ctx.reply(data.error || 'Lỗi xử lý');
+                }
+            } catch (error) {
+                await ctx.reply('Lỗi kết nối server: ' + error.message);
+            }
+            return;
+        }
 
-    const pending = pendingActions.get(userId);
-    if (!pending) return next();
-    pendingActions.delete(userId);
-
-    if ((ctx.message.text || '').trim() !== String(ADMIN_PIN)) {
-        return ctx.reply('PIN không đúng. Đã hủy thao tác.');
+        const rejection = pendingWithdrawalRejections.get(userId);
+        if (rejection) {
+            if (text.length < 5 || text.length > 1000) {
+                return ctx.reply('Lý do từ chối cần từ 5 đến 1.000 ký tự.');
+            }
+            try {
+                const result = await callApi(`/api/admin/telegram/employee-withdrawals/${rejection.withdrawalId}/reject`, {
+                    telegramId: String(userId),
+                    reason: text
+                });
+                if (!result.success) return ctx.reply(result.error || 'Không thể từ chối yêu cầu.');
+                pendingWithdrawalRejections.delete(userId);
+                const rejectedCaption = rejection.caption.replace(
+                    /📌 Trạng thái:.*$/m,
+                    '📌 Trạng thái: ❌ Đã từ chối · tiền đã trả về ví khả dụng.'
+                );
+                if (rejection.isPhoto) {
+                    await ctx.telegram.editMessageCaption(rejection.chatId, rejection.messageId, undefined, rejectedCaption, {
+                        parse_mode: 'HTML', reply_markup: { inline_keyboard: [] }
+                    });
+                } else {
+                    await ctx.telegram.editMessageText(rejection.chatId, rejection.messageId, undefined, rejectedCaption, {
+                        parse_mode: 'HTML', reply_markup: { inline_keyboard: [] }
+                    });
+                }
+                return ctx.reply(`✅ Đã từ chối yêu cầu ${escapeTelegramHtml(result.data.withdrawalCode)} và giải phóng tiền giữ.`, { parse_mode: 'HTML' });
+            } catch (error) {
+                return ctx.reply(error.message || 'Không thể từ chối yêu cầu.');
+            }
+        }
     }
 
-    try {
-        let data;
-        if (pending.orderType === 'automxh') {
-            data = await callApi(
-                `/api/admin/automxh/orders/${encodeURIComponent(pending.orderId)}`,
-                { status: pending.action, pin: String(ADMIN_PIN) },
-                'PATCH'
-            );
-        } else if (pending.orderType === 'tiktok') {
-            data = await callApi(
-                `/api/admin/tiktok/orders/${encodeURIComponent(pending.orderId)}`,
-                { status: pending.action },
-                'PATCH'
-            );
-        } else {
-            const endpoint = pending.action === 'complete'
-                ? '/api/admin/complete-order'
-                : '/api/admin/reject-order';
-            data = await callApi(endpoint, { orderCode: pending.orderCode, pin: String(ADMIN_PIN) });
+    const employee = ctx.state.employee;
+    const flow = employee && pendingEmployeeFlows.get(userId);
+    if (!flow) return next();
+
+    if (flow.step === 'amount') {
+        if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) <= 0) {
+            return ctx.reply('Số tiền cần là số nguyên VND dương. Hãy nhập lại hoặc /cancel.');
         }
-        if (data.success) {
-            const orderId = pending.orderId || pending.orderCode;
-            await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${escapeTelegramHtml(orderId)}</code>`, { parse_mode: 'HTML' });
-        } else {
-            await ctx.reply(data.error || 'Lỗi xử lý');
+        flow.amount = Number(text);
+        flow.step = 'bank';
+        pendingEmployeeFlows.set(userId, flow);
+        const rows = [];
+        for (let index = 0; index < TELEGRAM_EMPLOYEE_BANKS.length; index += 2) {
+            rows.push(TELEGRAM_EMPLOYEE_BANKS.slice(index, index + 2).map(bank => ({
+                text: bank.name,
+                callback_data: `empbank:${bank.bin}`
+            })));
         }
-    } catch (err) {
-        await ctx.reply('Lỗi kết nối server: ' + err.message);
+        return ctx.reply('Chọn ngân hàng sẽ nhận tiền:', { reply_markup: { inline_keyboard: rows } });
+    }
+    if (flow.step === 'accountNumber') {
+        const accountNumber = text.replace(/\s+/g, '');
+        if (!/^[A-Za-z0-9]{6,19}$/.test(accountNumber)) return ctx.reply('Số tài khoản cần gồm 6–19 ký tự chữ/số. Hãy nhập lại.');
+        flow.accountNumber = accountNumber;
+        flow.step = 'accountHolder';
+        pendingEmployeeFlows.set(userId, flow);
+        return ctx.reply('Nhập tên chủ tài khoản đúng như ngân hàng lưu (có thể nhập tiếng Việt có dấu):');
+    }
+    if (flow.step === 'accountHolder') {
+        const accountHolder = normalizeBankAccountHolder(text);
+        if (!/^[A-Z0-9 ]{2,100}$/.test(accountHolder)) return ctx.reply('Tên chủ tài khoản không hợp lệ. Hãy nhập lại.');
+        try {
+            const result = await callApi('/api/telegram/employee/withdrawals', {
+                telegramId: String(userId),
+                amount: flow.amount,
+                bankBin: flow.bankBin,
+                accountNumber: flow.accountNumber,
+                accountHolder
+            });
+            if (!result.success) return ctx.reply(result.error || 'Không thể tạo yêu cầu rút tiền.');
+            pendingEmployeeFlows.delete(userId);
+            const withdrawal = result.data.withdrawal;
+            const notifyStatus = result.warning
+                ? `\n⚠️ ${result.warning} Admin có thể dùng /withdrawals để xem lại.`
+                : '\nQR chuyển khoản đã được gửi cho Admin.';
+            return ctx.reply(
+                `✅ Đã tạo yêu cầu <code>${escapeTelegramHtml(withdrawal.withdrawalCode)}</code>\n` +
+                `Số tiền: <b>${fmtMoney(withdrawal.amount)}</b>\n` +
+                `Số dư khả dụng còn: <b>${fmtMoney(withdrawal.wallet.available)}</b>\n` +
+                `${notifyStatus}\nQR không xác nhận tiền đã chuyển.`,
+                { parse_mode: 'HTML' }
+            );
+        } catch (error) {
+            return ctx.reply(error.message || 'Không thể tạo yêu cầu rút tiền.');
+        }
     }
 });
 function setupTelegramWebhook(app) {
-  if (!TELEGRAM_ENABLED || !ADMIN_ID) {
+  if (!TELEGRAM_ENABLED || !TELEGRAM_ADMIN_IDS.size) {
     console.warn('⚠️ Bỏ qua setup webhook (thiếu cấu hình bot, webhook secret hoặc admin)');
     return;
   }
@@ -1201,6 +2012,7 @@ async function initDB() {
         console.log(`✅ Đã kết nối Supabase. Tổng số Users: ${rows[0].count}`);
     } catch (err) {
         console.error('❌ Lỗi kết nối Supabase:', err.message);
+        throw err;
     }
 }
 
@@ -1404,6 +2216,359 @@ async function initAdminDashboardTables() {
     }
 }
 
+async function initEmployeeTelegramTables() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            ALTER TABLE public.orders
+                ADD COLUMN IF NOT EXISTS assigned_employee VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS employee_claimed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS employee_completed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS employee_commission_rate_bps INTEGER,
+                ADD COLUMN IF NOT EXISTS employee_commission_amount BIGINT
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.telegram_employees (
+                telegram_id BIGINT PRIMARY KEY CHECK (telegram_id > 0),
+                username VARCHAR(100) NOT NULL,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                approved_by VARCHAR(100) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS telegram_employees_active_username_uidx
+            ON public.telegram_employees (LOWER(username)) WHERE active = TRUE
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.employee_system_settings (
+                setting_key VARCHAR(80) PRIMARY KEY,
+                setting_value JSONB NOT NULL,
+                updated_by VARCHAR(100) NOT NULL DEFAULT 'system',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            INSERT INTO public.employee_system_settings (setting_key, setting_value)
+            VALUES
+                ('commission_rate_bps', '2000'::jsonb),
+                ('withdrawal_minimum', '100000'::jsonb),
+                ('withdrawal_maximum', '0'::jsonb),
+                ('withdrawals_enabled', 'true'::jsonb),
+                ('withdrawal_proof_required', 'true'::jsonb)
+            ON CONFLICT (setting_key) DO NOTHING
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.employee_commissions (
+                id BIGSERIAL PRIMARY KEY,
+                order_code VARCHAR(100) NOT NULL UNIQUE,
+                employee_username VARCHAR(100) NOT NULL,
+                gross_amount BIGINT NOT NULL CHECK (gross_amount > 0),
+                rate_bps INTEGER NOT NULL CHECK (rate_bps BETWEEN 0 AND 10000),
+                amount BIGINT NOT NULL CHECK (amount > 0),
+                status VARCHAR(16) NOT NULL DEFAULT 'available'
+                    CHECK (status IN ('available', 'reversed')),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                reversed_at TIMESTAMPTZ
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS employee_commissions_employee_created_idx
+            ON public.employee_commissions (LOWER(employee_username), created_at DESC)
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.employee_wallet_transactions (
+                id BIGSERIAL PRIMARY KEY,
+                username VARCHAR(100) NOT NULL,
+                transaction_type VARCHAR(32) NOT NULL,
+                available_delta BIGINT NOT NULL DEFAULT 0,
+                reserved_delta BIGINT NOT NULL DEFAULT 0,
+                paid_delta BIGINT NOT NULL DEFAULT 0,
+                reference_key VARCHAR(180) NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                created_by VARCHAR(100) NOT NULL DEFAULT 'system',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT employee_wallet_transactions_nonzero
+                    CHECK (available_delta <> 0 OR reserved_delta <> 0 OR paid_delta <> 0)
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS employee_wallet_transactions_user_date_idx
+            ON public.employee_wallet_transactions (LOWER(username), created_at DESC, id DESC)
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.employee_withdrawals (
+                id BIGSERIAL PRIMARY KEY,
+                withdrawal_code VARCHAR(24) UNIQUE,
+                username VARCHAR(100) NOT NULL,
+                amount BIGINT NOT NULL CHECK (amount > 0),
+                bank_details_encrypted TEXT NOT NULL,
+                bank_details_iv VARCHAR(24) NOT NULL,
+                bank_details_tag VARCHAR(24) NOT NULL,
+                qr_url TEXT,
+                status VARCHAR(16) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'processing', 'completed', 'rejected')),
+                claimed_by_telegram_id BIGINT,
+                claimed_at TIMESTAMPTZ,
+                proof_file_id TEXT,
+                proof_uploaded_at TIMESTAMPTZ,
+                completed_at TIMESTAMPTZ,
+                rejected_at TIMESTAMPTZ,
+                rejection_reason VARCHAR(1000),
+                telegram_chat_id BIGINT,
+                telegram_message_id BIGINT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            ALTER TABLE public.employee_withdrawals
+                ADD COLUMN IF NOT EXISTS withdrawal_code VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_encrypted TEXT,
+                ADD COLUMN IF NOT EXISTS bank_details_iv VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_tag VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS qr_url TEXT,
+                ADD COLUMN IF NOT EXISTS claimed_by_telegram_id BIGINT,
+                ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS proof_file_id TEXT,
+                ADD COLUMN IF NOT EXISTS proof_uploaded_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS rejection_reason VARCHAR(1000),
+                ADD COLUMN IF NOT EXISTS telegram_chat_id BIGINT,
+                ADD COLUMN IF NOT EXISTS telegram_message_id BIGINT,
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        `);
+        await pool.query(`ALTER TABLE public.employee_withdrawals ALTER COLUMN qr_url DROP NOT NULL`);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS employee_withdrawals_status_created_idx
+            ON public.employee_withdrawals (status, created_at DESC)
+        `);
+    } catch (error) {
+        console.error('Không thể khởi tạo hệ thống nhân viên Telegram/hoa hồng:', error.message);
+        throw error;
+    }
+}
+
+const TELEGRAM_EMPLOYEE_BANKS = Object.freeze([
+    { bin: '970422', name: 'MB Bank', shortName: 'MB' },
+    { bin: '970436', name: 'Vietcombank', shortName: 'VCB' },
+    { bin: '970415', name: 'VietinBank', shortName: 'ICB' },
+    { bin: '970418', name: 'BIDV', shortName: 'BIDV' },
+    { bin: '970407', name: 'Techcombank', shortName: 'TCB' },
+    { bin: '970432', name: 'VPBank', shortName: 'VPB' },
+    { bin: '970423', name: 'TPBank', shortName: 'TPB' },
+    { bin: '970416', name: 'ACB', shortName: 'ACB' },
+    { bin: '970403', name: 'Sacombank', shortName: 'STB' },
+    { bin: '970429', name: 'SCB', shortName: 'SCB' },
+    { bin: '970441', name: 'VIB', shortName: 'VIB' },
+    { bin: '970437', name: 'HDBank', shortName: 'HDB' },
+    { bin: '970426', name: 'MSB', shortName: 'MSB' },
+    { bin: '970405', name: 'Agribank', shortName: 'VBA' },
+    { bin: '970448', name: 'OCB', shortName: 'OCB' },
+    { bin: '970400', name: 'SaigonBank', shortName: 'SGB' },
+    { bin: '970427', name: 'VietABank', shortName: 'VAB' },
+    { bin: '970428', name: 'NamABank', shortName: 'NAB' },
+    { bin: '970425', name: 'ABBank', shortName: 'ABB' },
+    { bin: '970412', name: 'PVcomBank', shortName: 'PVCB' },
+    { bin: '970409', name: 'BacABank', shortName: 'BAB' },
+    { bin: '970419', name: 'NCB', shortName: 'NCB' },
+    { bin: '970431', name: 'Eximbank', shortName: 'EIB' },
+    { bin: '970433', name: 'VietBank', shortName: 'VBB' },
+    { bin: '970438', name: 'BaoVietBank', shortName: 'BVB' },
+    { bin: '970440', name: 'SeABank', shortName: 'SEAB' },
+    { bin: '970443', name: 'SHB', shortName: 'SHB' },
+    { bin: '970449', name: 'LPBank', shortName: 'LPB' },
+    { bin: '970452', name: 'KienlongBank', shortName: 'KLB' },
+    { bin: '970430', name: 'PGBank', shortName: 'PGB' },
+    { bin: '970446', name: 'CoopBank', shortName: 'COOPBANK' },
+    { bin: '970454', name: 'VietCapitalBank', shortName: 'VCCB' }
+]);
+
+function getTelegramEmployeeBank(bankBin) {
+    return TELEGRAM_EMPLOYEE_BANKS.find(bank => bank.bin === String(bankBin || '').trim()) || null;
+}
+
+function normalizeBankAccountHolder(value) {
+    return String(value || '').trim().normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[đĐ]/g, 'D')
+        .toUpperCase()
+        .replace(/[^A-Z0-9 ]/g, ' ')
+        .replace(/\s+/g, ' ');
+}
+
+function buildEmployeeWithdrawalQrUrl(bank, accountNumber, accountHolder, withdrawalCode, amount) {
+    const base = `https://img.vietqr.io/image/${encodeURIComponent(bank.bin)}-${encodeURIComponent(accountNumber)}-compact2.png`;
+    const query = new URLSearchParams({
+        amount: String(amount),
+        addInfo: `TYON ${withdrawalCode}`,
+        accountName: accountHolder
+    });
+    return `${base}?${query.toString()}`;
+}
+
+async function getTelegramEmployee(client, telegramId) {
+    const normalizedId = String(telegramId == null ? '' : telegramId).trim();
+    if (!/^\d{1,20}$/.test(normalizedId)) return null;
+    const { rows } = await client.query(
+        `SELECT employee.telegram_id, employee.username, employee.active
+         FROM public.telegram_employees employee
+         JOIN public.users account ON LOWER(account.username) = LOWER(employee.username)
+         WHERE employee.telegram_id = $1 AND employee.active = TRUE
+           AND LOWER(COALESCE(account.status, 'active')) <> 'banned'`,
+        [normalizedId]
+    );
+    return rows[0] || null;
+}
+
+async function getEmployeeWalletSummary(client, username) {
+    const [{ rows }, { rows: commissions }] = await Promise.all([
+        client.query(
+        `SELECT COALESCE(SUM(available_delta), 0)::BIGINT AS available,
+                COALESCE(SUM(reserved_delta), 0)::BIGINT AS reserved,
+                COALESCE(SUM(paid_delta), 0)::BIGINT AS paid
+         FROM public.employee_wallet_transactions
+         WHERE LOWER(username) = LOWER($1)`,
+        [username]
+        ),
+        client.query(
+            `SELECT COALESCE(SUM(amount), 0)::BIGINT AS earned,
+                    COALESCE(SUM(amount) FILTER (WHERE status = 'reversed'), 0)::BIGINT AS reversed
+             FROM public.employee_commissions WHERE LOWER(employee_username) = LOWER($1)`,
+            [username]
+        )
+    ]);
+    return {
+        available: Number(rows[0].available) || 0,
+        reserved: Number(rows[0].reserved) || 0,
+        paid: Number(rows[0].paid) || 0,
+        commissionEarned: Number(commissions[0].earned) || 0,
+        commissionReversed: Number(commissions[0].reversed) || 0
+    };
+}
+
+async function lockEmployeeAccount(client, username) {
+    const { rows } = await client.query(
+        `SELECT telegram_id, username, active
+         FROM public.telegram_employees
+         WHERE LOWER(username) = LOWER($1) AND active = TRUE
+         FOR UPDATE`,
+        [username]
+    );
+    return rows[0] || null;
+}
+
+async function getEmployeeSetting(client, key, fallback) {
+    const { rows } = await client.query(
+        `SELECT setting_value FROM public.employee_system_settings WHERE setting_key = $1`,
+        [key]
+    );
+    if (!rows.length) return fallback;
+    const value = rows[0].setting_value;
+    return value == null ? fallback : value;
+}
+
+async function writeEmployeeWalletTransaction(client, {
+    username,
+    type,
+    availableDelta = 0,
+    reservedDelta = 0,
+    paidDelta = 0,
+    referenceKey,
+    description = '',
+    createdBy = 'system'
+}) {
+    const { rows } = await client.query(
+        `INSERT INTO public.employee_wallet_transactions
+             (username, transaction_type, available_delta, reserved_delta, paid_delta,
+              reference_key, description, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (reference_key) DO NOTHING
+         RETURNING id`,
+        [username, type, availableDelta, reservedDelta, paidDelta, referenceKey, description, createdBy]
+    );
+    return rows.length > 0;
+}
+
+async function reverseEmployeeCommissionForOrder(client, orderCode, actor) {
+    const { rows } = await client.query(
+        `SELECT id, employee_username, amount, status
+         FROM public.employee_commissions WHERE order_code = $1 FOR UPDATE`,
+        [orderCode]
+    );
+    const commission = rows[0];
+    if (!commission || commission.status === 'reversed') return null;
+    const { rows: employeeRows } = await client.query(
+        `SELECT telegram_id FROM public.telegram_employees
+         WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+        [commission.employee_username]
+    );
+    const { rows: pendingWithdrawals } = await client.query(
+        `SELECT id, withdrawal_code, amount
+         FROM public.employee_withdrawals
+         WHERE LOWER(username) = LOWER($1) AND status = 'pending'
+         ORDER BY id FOR UPDATE`,
+        [commission.employee_username]
+    );
+    for (const withdrawal of pendingWithdrawals) {
+        await client.query(
+            `UPDATE public.employee_withdrawals
+             SET status = 'rejected', rejected_at = NOW(),
+                 rejection_reason = $1, updated_at = NOW()
+             WHERE id = $2`,
+            [`Tự động hủy vì đơn nguồn ${orderCode} được hoàn tiền.`, withdrawal.id]
+        );
+        const released = await writeEmployeeWalletTransaction(client, {
+            username: commission.employee_username,
+            type: 'withdrawal_released',
+            availableDelta: Number(withdrawal.amount),
+            reservedDelta: -Number(withdrawal.amount),
+            referenceKey: `withdrawal:${withdrawal.withdrawal_code}:refund-release:${orderCode}`,
+            description: `Giải phóng yêu cầu ${withdrawal.withdrawal_code} do hoàn đơn ${orderCode}`,
+            createdBy: actor || 'system'
+        });
+        if (!released) throw new Error(`Không thể giải phóng yêu cầu rút ${withdrawal.withdrawal_code}.`);
+        const withdrawalNotice = `Yêu cầu rút ${withdrawal.withdrawal_code} đã bị hủy tự động do hoàn tiền đơn ${orderCode}; số dư đã được giải phóng.`;
+        await insertUserNotification(client, {
+            username: commission.employee_username,
+            title: 'Yêu cầu rút tiền đã được hủy',
+            contentHtml: `<p>${escapeHtml(withdrawalNotice)}</p>`,
+            contentText: withdrawalNotice,
+            type: 'account',
+            targetUrl: '/user/home.html'
+        });
+    }
+    await client.query(
+        `UPDATE public.employee_commissions SET status = 'reversed', reversed_at = NOW() WHERE id = $1`,
+        [commission.id]
+    );
+    const reversed = await writeEmployeeWalletTransaction(client, {
+        username: commission.employee_username,
+        type: 'commission_reversed',
+        availableDelta: -Number(commission.amount),
+        referenceKey: `commission:${orderCode}:reversal`,
+        description: `Thu hồi hoa hồng đơn ${orderCode} do hoàn tiền`,
+        createdBy: actor || 'system'
+    });
+    if (!reversed) throw new Error(`Hoa hồng đơn ${orderCode} đã có giao dịch thu hồi.`);
+    const commissionNotice = `Hoa hồng ${Number(commission.amount).toLocaleString('vi-VN')}đ từ đơn ${orderCode} đã được thu hồi do đơn hoàn tiền. Nếu hoa hồng đã rút, khoản đối soát được ghi vào số dư ví.`;
+    await insertUserNotification(client, {
+        username: commission.employee_username,
+        title: 'Điều chỉnh hoa hồng do hoàn tiền',
+        contentHtml: `<p>${escapeHtml(commissionNotice)}</p>`,
+        contentText: commissionNotice,
+        type: 'account',
+        targetUrl: '/user/home.html'
+    });
+    return {
+        employeeUsername: commission.employee_username,
+        employeeTelegramId: employeeRows[0] ? String(employeeRows[0].telegram_id) : null,
+        amount: Number(commission.amount)
+    };
+}
+
 async function initRegistrationIpLimits() {
     if (!pool) return;
     try {
@@ -1490,6 +2655,48 @@ async function initTuTienCheckinHistory() {
         `);
     } catch (error) {
         console.error('❌ Không thể khởi tạo lịch sử điểm danh tu vi:', error.message);
+        throw error;
+    }
+}
+
+async function initVideoTasksTable() {
+    if (!pool) return;
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.video_tasks (
+                id BIGSERIAL PRIMARY KEY,
+                username VARCHAR(100) NOT NULL,
+                video_url TEXT NOT NULL,
+                platform VARCHAR(40) NOT NULL DEFAULT 'Khác',
+                note VARCHAR(300) NOT NULL DEFAULT '',
+                status VARCHAR(20) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected')),
+                amount BIGINT NOT NULL DEFAULT 25000 CHECK (amount > 0),
+                reviewed_at TIMESTAMPTZ,
+                reviewed_by VARCHAR(100),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await pool.query(`
+            ALTER TABLE public.video_tasks
+                ADD COLUMN IF NOT EXISTS platform VARCHAR(40) NOT NULL DEFAULT 'Khác',
+                ADD COLUMN IF NOT EXISTS note VARCHAR(300) NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                ADD COLUMN IF NOT EXISTS amount BIGINT NOT NULL DEFAULT 25000,
+                ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS video_tasks_user_created_idx
+            ON public.video_tasks (LOWER(username), created_at DESC)
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS video_tasks_status_created_idx
+            ON public.video_tasks (status, created_at DESC)
+        `);
+    } catch (error) {
+        console.error('Không thể khởi tạo bảng duyệt video sự kiện:', error.message);
         throw error;
     }
 }
@@ -2650,6 +3857,13 @@ async function requireAdminToken(req, res, next) {
     }
 }
 
+function requireTelegramInternalBot(req, res, next) {
+    if (!req.admin || req.admin.method !== 'telegram-internal' || req.admin.username !== 'telegram-bot') {
+        return res.status(403).json({ success: false, error: 'Thao tác này chỉ được gọi bởi Telegram Bot.' });
+    }
+    return next();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 21: TELEGRAM WEBHOOK
    ═══════════════════════════════════════════════════════════════════════════ */
@@ -3514,6 +4728,17 @@ const PCMB_ORDER_PLANS = Object.freeze({
     pro: Object.freeze({ name: 'TỐI ƯU CHUYÊN SÂU', amount: 550000 })
 });
 
+app.get('/api/public/packages', (req, res) => {
+    const packages = Object.entries(PCMB_ORDER_PLANS).map(([id, plan]) => ({
+        id,
+        name: plan.name,
+        description: 'Tối ưu hóa PC, thanh toán bằng ví chính sau khi nhập thông tin thiết bị.',
+        price: plan.amount,
+        type: 'optimizer'
+    }));
+    return res.json({ success: true, data: packages });
+});
+
 const PCMB_ORDER_OPTIONS = Object.freeze({
     default: Object.freeze({ name: 'Mặc định', extras: Object.freeze({ basic: 0, advanced: 0, pro: 0 }) }),
     tool: Object.freeze({ name: 'Kèm tool', extras: Object.freeze({ basic: 50000, advanced: 100000, pro: 150000 }) }),
@@ -3721,7 +4946,7 @@ app.get('/api/order-status/:orderCode', async (req, res) => {
 app.get('/api/user/orders', requireUserSession, async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store');
-        const maxOrderHistory = 120;
+        const maxOrderHistory = 1000;
         const orderType = String(req.query.type || '');
         const loadAllOrders = String(req.query.all || '').toLowerCase() === 'true';
         const requestedLimit = Number.parseInt(req.query.limit, 10);
@@ -3857,6 +5082,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             amount: Number(order.price_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
             createdAt: order.created_at,
+            refundedAt: order.refunded_at || null,
             type: 'tiktok',
             source: 'tiktok',
             category: 'Kênh TikTok',
@@ -3871,6 +5097,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             amount: Number(order.price_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
             createdAt: order.created_at,
+            refundedAt: order.refunded_at || null,
             type: 'press',
             source: 'press',
             category: 'Dịch vụ lên báo'
@@ -3883,6 +5110,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             amount: Number(order.charge_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
             createdAt: order.created_at,
+            refundedAt: order.refunded_at || null,
             type: 'smm',
             source: 'smm',
             category: 'Tăng tương tác',
@@ -3897,6 +5125,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             amount: Number(order.amount) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
             createdAt: order.created_at,
+            refundedAt: order.refunded_at || null,
             type: 'automxh',
             source: 'automxh',
             category: 'Auto MXH'
@@ -5914,11 +7143,11 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
                 `📝 Tiêu đề: ${escapeTelegramHtml(title)}`,
                 `📲 Liên hệ: ${escapeTelegramHtml(contact)}`,
                 `📎 DOCX: ${escapeTelegramHtml(docx ? docx.name : 'chưa đính kèm')}`,
-                '📌 Trạng thái: Chờ admin xử lý'
+                '📌 Trạng thái: Chờ admin tiếp nhận'
             ].join('\n');
-            sendOrderNotificationToGroup(message, {
+            sendOrderNotificationToGroup(hideTelegramOrderDetails(message), {
                 parse_mode: 'HTML',
-                reply_markup: orderInlineKeyboard('press', order.id)
+                reply_markup: orderInlineKeyboard('press', order.id, true)
             })
                 .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
         } else if (TELEGRAM_ENABLED && !TELEGRAM_GROUP_ID) {
@@ -6193,6 +7422,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                     order_row.paid_at, order_row.confirmed_by, order_row.note,
                     order_row.transaction_id, order_row.sepay_transaction_id,
                     order_row.remote_tool, order_row.remote_id, order_row.remote_pass,
+                    order_row.assigned_employee,
                     archive.archived_by, archive.archived_at, archive.reason AS archive_reason,
                     CASE
                         WHEN telegram.status = 'sending'
@@ -6237,6 +7467,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                 remoteTool: order.remote_tool || '',
                 remoteId: order.remote_id || '',
                 remotePass: order.remote_pass || '',
+                assignedEmployee: order.assigned_employee || '',
                 planName: order.plan_name || '',
                 amount: Number(order.amount) || 0,
                 paidAmount: Number(order.paid_amount) || 0,
@@ -6340,7 +7571,17 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
 
         let telegramMessage;
         try {
-            telegramMessage = await sendOrderNotificationToGroup(text, { parse_mode: 'HTML' });
+            const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(order.status);
+            telegramMessage = await sendOrderNotificationToGroup(hideTelegramOrderDetails(text), {
+                parse_mode: 'HTML',
+                reply_markup: orderInlineKeyboard(
+                    'order',
+                    orderCode,
+                    true,
+                    order.status !== 'paid',
+                    terminal
+                )
+            });
         } catch (error) {
             try {
                 await recordOrderTelegramDelivery(orderCode, 'failed', req.admin.username, null, error.message);
@@ -6790,6 +8031,1048 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     }
 });
 
+app.post('/api/telegram/employee/lookup', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    try {
+        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        if (!employee) return res.status(403).json({ success: false, error: 'Telegram ID chưa được Admin cấp quyền nhân viên.' });
+        return res.json({ success: true, data: { employee: { username: employee.username } } });
+    } catch (error) {
+        console.error('Không thể xác minh nhân viên Telegram:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể xác minh quyền nhân viên.' });
+    }
+});
+
+app.get('/api/admin/telegram/employees', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT employee.telegram_id, employee.username, employee.active,
+                    employee.approved_by, employee.created_at, employee.updated_at,
+                    COALESCE(account.status, 'missing') AS account_status
+             FROM public.telegram_employees employee
+             LEFT JOIN public.users account ON LOWER(account.username) = LOWER(employee.username)
+             ORDER BY employee.created_at DESC`
+        );
+        return res.json({ success: true, data: { employees: rows.map(row => ({
+            telegramId: String(row.telegram_id),
+            username: row.username,
+            active: Boolean(row.active) && String(row.account_status).toLowerCase() !== 'banned' && row.account_status !== 'missing',
+            approvedBy: row.approved_by,
+            createdAt: row.created_at,
+            updatedAt: row.updated_at
+        })) } });
+    } catch (error) {
+        console.error('Không thể tải nhân viên Telegram:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách nhân viên.' });
+    }
+});
+
+app.post('/api/admin/telegram/employees', requireAdminToken, async (req, res) => {
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    const username = String(req.body && req.body.username || '').trim();
+    if (!/^\d{1,16}$/.test(telegramId) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(username)) {
+        return res.status(400).json({ success: false, error: 'Telegram ID hoặc username không hợp lệ.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: userRows } = await client.query(
+            `SELECT username, status FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+            [username]
+        );
+        if (!userRows.length || String(userRows[0].status || 'active').toLowerCase() === 'banned') {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy tài khoản đang hoạt động để gán.' });
+        }
+        const { rows: ownerRows } = await client.query(
+            `SELECT telegram_id FROM public.telegram_employees
+             WHERE LOWER(username) = LOWER($1) AND telegram_id <> $2 AND active = TRUE
+             FOR UPDATE`,
+            [userRows[0].username, telegramId]
+        );
+        if (ownerRows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Tài khoản này đã được gán cho Telegram ID khác.' });
+        }
+        const { rows } = await client.query(
+            `INSERT INTO public.telegram_employees (telegram_id, username, active, approved_by, updated_at)
+             VALUES ($1, $2, TRUE, $3, NOW())
+             ON CONFLICT (telegram_id) DO UPDATE
+                 SET username = EXCLUDED.username, active = TRUE,
+                     approved_by = EXCLUDED.approved_by, updated_at = NOW()
+             RETURNING telegram_id, username, active`,
+            [telegramId, userRows[0].username, req.admin.username || 'admin']
+        );
+        await recordAdminActivity(client, req.admin.username || 'admin', getClientIp(req),
+            'telegram_employee_granted', 'telegram_employee', telegramId,
+            { username: userRows[0].username });
+        await client.query('COMMIT');
+        return res.status(201).json({ success: true, data: { employee: {
+            telegramId: String(rows[0].telegram_id), username: rows[0].username, active: rows[0].active
+        } } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        if (error.code === '23505') return res.status(409).json({ success: false, error: 'Telegram ID hoặc username đã được gán.' });
+        console.error('Không thể cấp quyền nhân viên Telegram:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cấp quyền nhân viên.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/admin/telegram/employees/:telegramId/deactivate', requireAdminToken, async (req, res) => {
+    const telegramId = String(req.params.telegramId || '').trim();
+    if (!/^\d{1,16}$/.test(telegramId)) return res.status(400).json({ success: false, error: 'Telegram ID không hợp lệ.' });
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.telegram_employees SET active = FALSE, updated_at = NOW()
+             WHERE telegram_id = $1 RETURNING username`, [telegramId]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy nhân viên Telegram.' });
+        }
+        await recordAdminActivity(client, req.admin.username || 'admin', getClientIp(req),
+            'telegram_employee_revoked', 'telegram_employee', telegramId,
+            { username: rows[0].username });
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { username: rows[0].username, active: false } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Không thể thu hồi quyền nhân viên Telegram:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể thu hồi quyền nhân viên.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/admin/telegram/settings', requireAdminToken, async (req, res) => {
+    const body = req.body || {};
+    const settings = [];
+    if (body.commissionRateBps != null) {
+        const value = Number(body.commissionRateBps);
+        if (!Number.isInteger(value) || value < 1 || value > 10000) {
+            return res.status(400).json({ success: false, error: 'Tỷ lệ hoa hồng cần từ 0,01% đến 100%.' });
+        }
+        settings.push(['commission_rate_bps', value]);
+    }
+    if (body.withdrawalMinimum != null) {
+        const value = Number(body.withdrawalMinimum);
+        if (!Number.isSafeInteger(value) || value < 1) return res.status(400).json({ success: false, error: 'Mức rút tối thiểu không hợp lệ.' });
+        settings.push(['withdrawal_minimum', value]);
+    }
+    if (body.withdrawalMaximum != null) {
+        const value = Number(body.withdrawalMaximum);
+        if (!Number.isSafeInteger(value) || value < 0) return res.status(400).json({ success: false, error: 'Mức rút tối đa không hợp lệ.' });
+        settings.push(['withdrawal_maximum', value]);
+    }
+    if (body.withdrawalsEnabled != null) {
+        if (typeof body.withdrawalsEnabled !== 'boolean') return res.status(400).json({ success: false, error: 'Cấu hình bật/tắt rút tiền không hợp lệ.' });
+        settings.push(['withdrawals_enabled', body.withdrawalsEnabled]);
+    }
+    if (!settings.length) return res.status(400).json({ success: false, error: 'Không có cấu hình hợp lệ để cập nhật.' });
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        for (const [key, value] of settings) {
+            await client.query(
+                `INSERT INTO public.employee_system_settings (setting_key, setting_value, updated_by, updated_at)
+                 VALUES ($1, $2::jsonb, $3, NOW())
+                 ON CONFLICT (setting_key) DO UPDATE
+                   SET setting_value = EXCLUDED.setting_value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+                [key, JSON.stringify(value), req.admin.username || 'admin']
+            );
+        }
+        await recordAdminActivity(client, req.admin.username || 'admin', getClientIp(req),
+            'employee_system_settings_updated', 'employee_system_settings', null,
+            Object.fromEntries(settings));
+        await client.query('COMMIT');
+        return res.json({ success: true, data: Object.fromEntries(settings) });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('Không thể cập nhật cài đặt nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật cài đặt.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.get('/api/admin/telegram/settings', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT setting_key, setting_value, updated_by, updated_at
+             FROM public.employee_system_settings ORDER BY setting_key`
+        );
+        return res.json({ success: true, data: { settings: Object.fromEntries(rows.map(row => [row.setting_key, {
+            value: row.setting_value,
+            updatedBy: row.updated_by,
+            updatedAt: row.updated_at
+        }])) } });
+    } catch (error) {
+        console.error('Không thể tải cấu hình nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải cấu hình.' });
+    }
+});
+
+app.post('/api/admin/telegram/employees/:username/adjust', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const username = String(req.params.username || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    const reason = String(req.body && req.body.reason || '').trim();
+    const amountText = String(req.body && req.body.amount != null ? req.body.amount : '').trim();
+    const amount = /^[+-]?\d+$/.test(amountText) ? Number(amountText) : NaN;
+    if (!TELEGRAM_ADMIN_IDS.has(telegramId) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(username) ||
+        !Number.isSafeInteger(amount) || amount === 0 || reason.length < 5 || reason.length > 1000) {
+        return res.status(400).json({ success: false, error: 'Username, số điều chỉnh hoặc lý do không hợp lệ.' });
+    }
+    if (!verifyPin(String(req.body && req.body.pin || ''))) {
+        return res.status(403).json({ success: false, error: 'Mã PIN không chính xác.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: employees } = await client.query(
+            `SELECT username, telegram_id FROM public.telegram_employees
+             WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+            [username]
+        );
+        if (!employees.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy nhân viên.' });
+        }
+        const employee = employees[0];
+        const wallet = await getEmployeeWalletSummary(client, employee.username);
+        if (wallet.available + amount < 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Điều chỉnh này làm số dư khả dụng âm.' });
+        }
+        const adjustmentId = crypto.randomUUID();
+        const recorded = await writeEmployeeWalletTransaction(client, {
+            username: employee.username,
+            type: 'adjustment',
+            availableDelta: amount,
+            referenceKey: `adjustment:${adjustmentId}`,
+            description: reason,
+            createdBy: `telegram:${telegramId}`
+        });
+        if (!recorded) throw new Error('Giao dịch điều chỉnh đã tồn tại.');
+        const notice = `Admin đã điều chỉnh ví hoa hồng ${amount > 0 ? '+' : ''}${amount.toLocaleString('vi-VN')}đ. Lý do: ${reason}`;
+        await insertUserNotification(client, {
+            username: employee.username,
+            title: 'Ví hoa hồng đã được điều chỉnh',
+            contentHtml: `<p>${escapeHtml(notice)}</p>`,
+            contentText: notice,
+            type: 'account',
+            targetUrl: '/user/home.html'
+        });
+        await recordAdminActivity(client, `telegram:${telegramId}`, null,
+            'employee_wallet_adjusted', 'employee_wallet', employee.username,
+            { amount, reason, adjustmentId });
+        await client.query('COMMIT');
+        try {
+            await bot.telegram.sendMessage(employee.telegram_id,
+                `💼 Admin đã điều chỉnh ví hoa hồng ${amount > 0 ? '+' : ''}<b>${fmtMoney(amount)}</b>.\nLý do: ${escapeTelegramHtml(reason)}`,
+                { parse_mode: 'HTML' });
+        } catch (notifyError) {
+            console.warn('Không thể gửi Telegram thông báo điều chỉnh ví:', notifyError.message);
+        }
+        const updatedWallet = await getEmployeeWalletSummary(pool, employee.username);
+        return res.json({ success: true, data: { username: employee.username, wallet: updatedWallet } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Điều chỉnh ví nhân viên thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể điều chỉnh ví nhân viên.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.get('/api/admin/telegram/employee-report', requireAdminToken, async (req, res) => {
+    const username = String(req.query.username || '').trim().slice(0, 100) || null;
+    const fromText = String(req.query.from || '').trim();
+    const toText = String(req.query.to || '').trim();
+    if ((fromText && !/^\d{4}-\d{2}-\d{2}$/.test(fromText)) ||
+        (toText && !/^\d{4}-\d{2}-\d{2}$/.test(toText))) {
+        return res.status(400).json({ success: false, error: 'Ngày báo cáo cần theo định dạng YYYY-MM-DD.' });
+    }
+    const from = fromText ? new Date(`${fromText}T00:00:00.000Z`) : new Date('1970-01-01T00:00:00.000Z');
+    const to = toText ? new Date(`${toText}T00:00:00.000Z`) : new Date(Date.now() + 86400000);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || to <= from) {
+        return res.status(400).json({ success: false, error: 'Khoảng ngày báo cáo không hợp lệ.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT employee.username, employee.active,
+                    commission.total AS commission_total, commission.count AS commission_count,
+                    wallet.available, wallet.reserved, wallet.paid,
+                    payout.pending_amount, payout.completed_amount, payout.rejected_amount
+             FROM public.telegram_employees employee
+             LEFT JOIN LATERAL (
+                 SELECT COALESCE(SUM(amount), 0)::BIGINT AS total, COUNT(*)::INTEGER AS count
+                 FROM public.employee_commissions
+                 WHERE LOWER(employee_username) = LOWER(employee.username)
+                   AND created_at >= $1 AND created_at < $2
+             ) commission ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT COALESCE(SUM(available_delta), 0)::BIGINT AS available,
+                        COALESCE(SUM(reserved_delta), 0)::BIGINT AS reserved,
+                        COALESCE(SUM(paid_delta), 0)::BIGINT AS paid
+                 FROM public.employee_wallet_transactions
+                 WHERE LOWER(username) = LOWER(employee.username)
+             ) wallet ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT COALESCE(SUM(amount) FILTER (WHERE status IN ('pending','processing')), 0)::BIGINT AS pending_amount,
+                        COALESCE(SUM(amount) FILTER (WHERE status = 'completed'), 0)::BIGINT AS completed_amount,
+                        COALESCE(SUM(amount) FILTER (WHERE status = 'rejected'), 0)::BIGINT AS rejected_amount
+                 FROM public.employee_withdrawals
+                 WHERE LOWER(username) = LOWER(employee.username)
+                   AND created_at >= $1 AND created_at < $2
+             ) payout ON TRUE
+             WHERE $3::text IS NULL OR LOWER(employee.username) = LOWER($3)
+             ORDER BY LOWER(employee.username)`,
+            [from.toISOString(), to.toISOString(), username]
+        );
+        const employees = rows.map(row => ({
+            username: row.username,
+            active: row.active,
+            commissionTotal: Number(row.commission_total) || 0,
+            commissionCount: Number(row.commission_count) || 0,
+            wallet: {
+                available: Number(row.available) || 0,
+                reserved: Number(row.reserved) || 0,
+                paid: Number(row.paid) || 0
+            },
+            withdrawals: {
+                pending: Number(row.pending_amount) || 0,
+                completed: Number(row.completed_amount) || 0,
+                rejected: Number(row.rejected_amount) || 0
+            }
+        }));
+        return res.json({ success: true, data: {
+            from: from.toISOString(),
+            to: to.toISOString(),
+            employees,
+            totals: employees.reduce((total, employee) => ({
+                commissionTotal: total.commissionTotal + employee.commissionTotal,
+                available: total.available + employee.wallet.available,
+                reserved: total.reserved + employee.wallet.reserved,
+                paid: total.paid + employee.wallet.paid,
+                withdrawalsPending: total.withdrawalsPending + employee.withdrawals.pending,
+                withdrawalsCompleted: total.withdrawalsCompleted + employee.withdrawals.completed
+            }), { commissionTotal: 0, available: 0, reserved: 0, paid: 0, withdrawalsPending: 0, withdrawalsCompleted: 0 })
+        } });
+    } catch (error) {
+        console.error('Không thể tải báo cáo hoa hồng nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải báo cáo nhân viên.' });
+    }
+});
+
+app.post('/api/telegram/employee/wallet', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    try {
+        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền hoặc đã bị khóa.' });
+        const [wallet, minimum] = await Promise.all([
+            getEmployeeWalletSummary(pool, employee.username),
+            getEmployeeSetting(pool, 'withdrawal_minimum', 100000)
+        ]);
+        return res.json({ success: true, data: { wallet, withdrawalMinimum: Number(minimum) || 100000 } });
+    } catch (error) {
+        console.error('Không thể tải ví nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải ví nhân viên.' });
+    }
+});
+
+app.post('/api/telegram/employee/wallet-history', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    try {
+        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        const { rows } = await pool.query(
+            `SELECT transaction_type, available_delta, reserved_delta, paid_delta,
+                    reference_key, description, created_at
+             FROM public.employee_wallet_transactions
+             WHERE LOWER(username) = LOWER($1)
+             ORDER BY created_at DESC, id DESC LIMIT 100`,
+            [employee.username]
+        );
+        return res.json({ success: true, data: { transactions: rows.map(row => ({
+            transactionType: row.transaction_type,
+            availableDelta: Number(row.available_delta) || 0,
+            reservedDelta: Number(row.reserved_delta) || 0,
+            paidDelta: Number(row.paid_delta) || 0,
+            reference: row.reference_key,
+            description: row.description,
+            createdAt: row.created_at
+        })) } });
+    } catch (error) {
+        console.error('Không thể tải lịch sử ví nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải lịch sử ví.' });
+    }
+});
+
+app.post('/api/telegram/employee/orders', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    try {
+        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        const { rows } = await pool.query(
+            `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
+                    customer_name, customer_username, customer_phone
+             FROM public.orders WHERE LOWER(assigned_employee) = LOWER($1)
+             ORDER BY employee_claimed_at DESC NULLS LAST, created_at DESC LIMIT 100`,
+            [employee.username]
+        );
+        return res.json({ success: true, data: { orders: rows.map(row => ({
+            orderCode: row.order_code, plan: row.plan, planName: row.plan_name,
+            amount: Number(row.amount) || 0, paidAmount: Number(row.paid_amount) || 0,
+            status: row.status, createdAt: row.created_at,
+            customerName: row.customer_name || '', customerUsername: row.customer_username || '',
+            customerPhone: row.customer_phone || ''
+        })) } });
+    } catch (error) {
+        console.error('Không thể tải đơn của nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách đơn.' });
+    }
+});
+
+app.post('/api/telegram/employee/order-detail', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const orderCode = String(req.body && req.body.orderCode || '').trim();
+    try {
+        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        const { rows } = await pool.query(
+            `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
+                    customer_name, customer_username, customer_phone, remote_tool, remote_id,
+                    remote_pass, assigned_employee, employee_commission_rate_bps, employee_commission_amount
+             FROM public.orders
+             WHERE order_code = $1 AND LOWER(assigned_employee) = LOWER($2)`,
+            [orderCode, employee.username]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Đơn không tồn tại hoặc chưa được giao cho bạn.' });
+        const row = rows[0];
+        return res.json({ success: true, data: { order: {
+            orderCode: row.order_code, plan: row.plan, planName: row.plan_name,
+            amount: Number(row.amount) || 0, paidAmount: Number(row.paid_amount) || 0,
+            status: row.status, createdAt: row.created_at, customerName: row.customer_name || '',
+            customerUsername: row.customer_username || '', customerPhone: row.customer_phone || '',
+            remoteTool: row.remote_tool || '', remoteId: row.remote_id || '', remotePass: row.remote_pass || '',
+            commissionRateBps: Number(row.employee_commission_rate_bps) || null,
+            commissionAmount: Number(row.employee_commission_amount) || null
+        } } });
+    } catch (error) {
+        console.error('Không thể tải chi tiết đơn cho nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải chi tiết đơn.' });
+    }
+});
+
+app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const orderCode = String(req.params.orderCode || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: orders } = await client.query(
+            `SELECT order_code, plan, plan_name, amount, paid_amount, status,
+                    customer_name, customer_username, customer_phone, remote_tool, remote_id, remote_pass,
+                    assigned_employee, employee_claimed_at
+             FROM public.orders WHERE order_code = $1 FOR UPDATE`,
+            [orderCode]
+        );
+        if (!orders.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        }
+        const employee = await getTelegramEmployee(client, telegramId);
+        if (!employee) {
+            await client.query('ROLLBACK');
+            return res.status(403).json({ success: false, error: 'Telegram ID không còn quyền nhân viên.' });
+        }
+        const order = orders[0];
+        if (order.status === 'processing' && String(order.assigned_employee || '').toLowerCase() === employee.username.toLowerCase()) {
+            await client.query('COMMIT');
+            return res.json({ success: true, message: 'Đơn đã được giao cho bạn.', data: { order: {
+                orderCode, plan: order.plan, planName: order.plan_name, amount: Number(order.amount),
+                paidAmount: Number(order.paid_amount), status: order.status, customerName: order.customer_name,
+                customerUsername: order.customer_username, customerPhone: order.customer_phone,
+                remoteTool: order.remote_tool, remoteId: order.remote_id, remotePass: order.remote_pass
+            } } });
+        }
+        if (order.status !== 'paid' || Number(order.paid_amount || 0) < Number(order.amount || 0)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Chỉ nhận được đơn đã thanh toán đủ và còn khả dụng.' });
+        }
+        if (order.assigned_employee) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn này đã được một nhân viên khác tiếp nhận.' });
+        }
+        const { rows: updated } = await client.query(
+            `UPDATE public.orders SET status = 'processing', assigned_employee = $1,
+                    employee_claimed_at = NOW(), note = CONCAT(COALESCE(note, ''), $2)
+             WHERE order_code = $3 AND status = 'paid' AND assigned_employee IS NULL
+             RETURNING order_code, status, employee_claimed_at`,
+            [employee.username, ` | Nhân viên ${employee.username} đã tiếp nhận.`, orderCode]
+        );
+        if (!updated.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn vừa được nhân viên khác tiếp nhận.' });
+        }
+        const buyer = order.customer_username || '';
+        if (buyer) {
+            const notice = `Đơn ${orderCode} đã được nhân viên ${employee.username} tiếp nhận và đang xử lý.`;
+            await insertUserNotification(client, {
+                username: buyer,
+                title: 'Đơn hàng đang được xử lý',
+                contentHtml: `<p>${escapeHtml(notice)}</p>`,
+                contentText: notice,
+                type: 'order',
+                targetUrl: '/user/orders.html'
+            });
+        }
+        await recordAdminActivity(client, `employee:${employee.username}`, null,
+            'employee_order_claimed', 'order', orderCode,
+            { telegramId, amount: Number(order.amount) });
+        await client.query('COMMIT');
+        return res.json({ success: true, message: 'Đơn đã được tiếp nhận.', data: { order: {
+            orderCode, plan: order.plan, planName: order.plan_name, amount: Number(order.amount),
+            paidAmount: Number(order.paid_amount), status: 'processing', customerName: order.customer_name,
+            customerUsername: order.customer_username, customerPhone: order.customer_phone,
+            remoteTool: order.remote_tool, remoteId: order.remote_id, remotePass: order.remote_pass
+        } } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Nhân viên tiếp nhận đơn thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tiếp nhận đơn lúc này.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/telegram/orders/:orderCode/complete', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const orderCode = String(req.params.orderCode || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: orders } = await client.query(
+            `SELECT order_code, plan, plan_name, amount, paid_amount, status, assigned_employee,
+                    customer_username, employee_commission_amount
+             FROM public.orders WHERE order_code = $1 FOR UPDATE`,
+            [orderCode]
+        );
+        if (!orders.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
+        }
+        const employee = await getTelegramEmployee(client, telegramId);
+        if (!employee || String(orders[0].assigned_employee || '').toLowerCase() !== employee.username.toLowerCase()) {
+            await client.query('ROLLBACK');
+            return res.status(403).json({ success: false, error: 'Chỉ nhân viên được giao đơn mới có thể hoàn tất.' });
+        }
+        const order = orders[0];
+        if (order.status !== 'processing') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn phải ở trạng thái đang xử lý và chưa hoàn tất.' });
+        }
+        if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn chưa được thanh toán đủ.' });
+        }
+        const existingCommission = await client.query(
+            `SELECT 1 FROM public.employee_commissions WHERE order_code = $1`, [orderCode]
+        );
+        if (existingCommission.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Đơn đã ghi nhận hoa hồng trước đó.' });
+        }
+        const rateBps = Number(await getEmployeeSetting(client, 'commission_rate_bps', 2000));
+        if (!Number.isInteger(rateBps) || rateBps < 1 || rateBps > 10000) throw new Error('Tỷ lệ hoa hồng chưa được cấu hình hợp lệ.');
+        const grossAmount = Number(order.amount);
+        const commissionAmount = Math.floor(grossAmount * rateBps / 10000);
+        if (!Number.isSafeInteger(commissionAmount) || commissionAmount <= 0) throw new Error('Tiền hoa hồng tính được không hợp lệ.');
+        await client.query(
+            `UPDATE public.orders
+             SET status = 'completed', employee_completed_at = NOW(),
+                 employee_commission_rate_bps = $1, employee_commission_amount = $2,
+                 note = CONCAT(COALESCE(note, ''), $3)
+             WHERE order_code = $4`,
+            [rateBps, commissionAmount, ` | Nhân viên ${employee.username} đã hoàn tất.`, orderCode]
+        );
+        await client.query(
+            `INSERT INTO public.employee_commissions
+                 (order_code, employee_username, gross_amount, rate_bps, amount)
+             VALUES ($1,$2,$3,$4,$5)`,
+            [orderCode, employee.username, grossAmount, rateBps, commissionAmount]
+        );
+        const inserted = await writeEmployeeWalletTransaction(client, {
+            username: employee.username,
+            type: 'commission',
+            availableDelta: commissionAmount,
+            referenceKey: `commission:${orderCode}`,
+            description: `Hoa hồng đơn ${orderCode}`,
+            createdBy: `employee:${employee.username}`
+        });
+        if (!inserted) throw new Error('Giao dịch hoa hồng của đơn đã tồn tại.');
+        if (order.customer_username) {
+            const notice = `Đơn ${orderCode} đã hoàn thành.`;
+            await insertUserNotification(client, {
+                username: order.customer_username,
+                title: 'Đơn hàng đã hoàn thành',
+                contentHtml: `<p>${escapeHtml(notice)}</p>`,
+                contentText: notice,
+                type: 'order',
+                targetUrl: '/user/orders.html'
+            });
+        }
+        await recordAdminActivity(client, `employee:${employee.username}`, null,
+            'employee_order_completed', 'order', orderCode,
+            { grossAmount, commissionRateBps: rateBps, commissionAmount, telegramId });
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Đã hoàn tất đơn ${orderCode}.`, data: {
+            commission: { amount: commissionAmount, rateBps, grossAmount },
+            employee: employee.username
+        } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        if (error.code === '23505') return res.status(409).json({ success: false, error: 'Hoa hồng đơn này đã được ghi nhận.' });
+        console.error('Nhân viên hoàn tất đơn thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể hoàn tất đơn lúc này.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    const amount = Number(req.body && req.body.amount);
+    const bank = getTelegramEmployeeBank(req.body && req.body.bankBin);
+    const accountNumber = String(req.body && req.body.accountNumber || '').replace(/\s+/g, '');
+    const accountHolder = normalizeBankAccountHolder(req.body && req.body.accountHolder);
+    if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 9999999999999 || !bank ||
+        !/^[A-Za-z0-9]{6,19}$/.test(accountNumber) || !/^[A-Z0-9 ]{2,100}$/.test(accountHolder)) {
+        return res.status(400).json({ success: false, error: 'Số tiền hoặc thông tin tài khoản nhận tiền không hợp lệ.' });
+    }
+
+    let client;
+    let transactionOpen = false;
+    let createdWithdrawal = null;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows: employees } = await client.query(
+            `SELECT employee.telegram_id, employee.username, account.status
+             FROM public.telegram_employees employee
+             JOIN public.users account ON LOWER(account.username) = LOWER(employee.username)
+             WHERE employee.telegram_id = $1 AND employee.active = TRUE
+             FOR UPDATE OF employee, account`,
+            [telegramId]
+        );
+        if (!employees.length || String(employees[0].status || 'active').toLowerCase() === 'banned') {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền hoặc đang bị khóa.' });
+        }
+        const employee = employees[0];
+        const withdrawalsEnabled = await getEmployeeSetting(client, 'withdrawals_enabled', true);
+        if (withdrawalsEnabled !== true) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(403).json({ success: false, error: 'Hiện Admin đang tạm khóa chức năng rút tiền.' });
+        }
+        const minimum = Number(await getEmployeeSetting(client, 'withdrawal_minimum', 100000));
+        const maximum = Number(await getEmployeeSetting(client, 'withdrawal_maximum', 0));
+        if (amount < minimum || (maximum > 0 && amount > maximum)) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(400).json({ success: false, error: maximum > 0
+                ? `Số tiền rút phải từ ${minimum.toLocaleString('vi-VN')}đ đến ${maximum.toLocaleString('vi-VN')}đ.`
+                : `Số tiền rút tối thiểu là ${minimum.toLocaleString('vi-VN')}đ.` });
+        }
+        const wallet = await getEmployeeWalletSummary(client, employee.username);
+        if (wallet.available < amount) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(400).json({ success: false, error: 'Số dư khả dụng không đủ để rút.' });
+        }
+        let encryptedBankDetails;
+        try {
+            encryptedBankDetails = encryptPartnerApiKey(JSON.stringify({
+                bankBin: bank.bin,
+                bankName: bank.name,
+                accountNumber,
+                accountHolder
+            }));
+        } catch (error) {
+            console.error('Mã hóa thông tin ngân hàng nhân viên thất bại:', error.message);
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(503).json({ success: false, error: 'Máy chủ chưa cấu hình mã hóa an toàn thông tin ngân hàng.' });
+        }
+        const withdrawalCode = `WD${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+        const bankDetails = { bankBin: bank.bin, bankName: bank.name, accountNumber, accountHolder };
+        const qrUrl = buildEmployeeWithdrawalQrUrl(bank, accountNumber, accountHolder, withdrawalCode, amount);
+        const { rows } = await client.query(
+            `INSERT INTO public.employee_withdrawals
+                 (withdrawal_code, username, amount, bank_details_encrypted,
+                  bank_details_iv, bank_details_tag, status, telegram_chat_id)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)
+             RETURNING id, withdrawal_code, username, amount, status, created_at`,
+            [withdrawalCode, employee.username, amount, encryptedBankDetails.encryptedKey,
+                encryptedBankDetails.iv, encryptedBankDetails.tag, telegramId]
+        );
+        const withdrawal = rows[0];
+        const inserted = await writeEmployeeWalletTransaction(client, {
+            username: employee.username,
+            type: 'withdrawal_reserved',
+            availableDelta: -amount,
+            reservedDelta: amount,
+            referenceKey: `withdrawal:${withdrawalCode}:reserve`,
+            description: `Giữ tiền cho yêu cầu rút ${withdrawalCode}`,
+            createdBy: `employee:${employee.username}`
+        });
+        if (!inserted) throw new Error('Giao dịch giữ tiền đã tồn tại.');
+        await recordAdminActivity(client, `employee:${employee.username}`, null,
+            'employee_withdrawal_created', 'employee_withdrawal', withdrawalCode,
+            { amount, bankBin: bank.bin });
+        await client.query('COMMIT');
+        transactionOpen = false;
+        createdWithdrawal = {
+            id: String(withdrawal.id),
+            withdrawalCode: withdrawal.withdrawal_code,
+            username: withdrawal.username,
+            amount: Number(withdrawal.amount),
+            status: withdrawal.status,
+            qrUrl,
+            createdAt: withdrawal.created_at,
+            bankDetails
+        };
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) {
+                console.error('Rollback yêu cầu rút tiền nhân viên thất bại:', rollbackError.message);
+            }
+        }
+        console.error('Tạo yêu cầu rút tiền nhân viên thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tạo yêu cầu rút tiền lúc này.' });
+    } finally {
+        if (client) client.release();
+    }
+
+    const notification = await notifyAdminNewEmployeeWithdrawal(createdWithdrawal);
+    if (notification.sent && notification.messageId) {
+        pool.query(
+            `UPDATE public.employee_withdrawals
+             SET telegram_message_id = $1, telegram_chat_id = $2, updated_at = NOW()
+             WHERE withdrawal_code = $3`,
+            [notification.messageId, TELEGRAM_GROUP_ID, createdWithdrawal.withdrawalCode]
+        ).catch(error => console.error('Không thể lưu thông tin tin nhắn yêu cầu rút:', error.message));
+    }
+    const wallet = await getEmployeeWalletSummary(pool, createdWithdrawal.username).catch(() => ({ available: 0, reserved: createdWithdrawal.amount, paid: 0 }));
+    return res.status(201).json({
+        success: true,
+        message: 'Đã tạo yêu cầu rút tiền và giữ số dư khả dụng.',
+        warning: notification.sent ? null : 'Yêu cầu đã được lưu nhưng Telegram group chưa nhận được thông báo.',
+        data: { withdrawal: { ...createdWithdrawal, wallet } }
+    });
+});
+
+app.get('/api/admin/telegram/employee-withdrawals', requireAdminToken, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, withdrawal_code, username, amount, bank_details_encrypted,
+                    bank_details_iv, bank_details_tag, qr_url, status, claimed_by_telegram_id,
+                    claimed_at, proof_file_id, created_at, completed_at, rejected_at, rejection_reason,
+                    telegram_chat_id, telegram_message_id
+             FROM public.employee_withdrawals
+             WHERE status IN ('pending', 'processing')
+             ORDER BY created_at ASC LIMIT 100`
+        );
+        const withdrawals = rows.map(row => {
+            const bankDetails = JSON.parse(decryptPartnerApiKey({
+                encrypted_key: row.bank_details_encrypted,
+                encryption_iv: row.bank_details_iv,
+                encryption_tag: row.bank_details_tag
+            }));
+            const bank = getTelegramEmployeeBank(bankDetails.bankBin);
+            return {
+                id: String(row.id),
+                withdrawalCode: row.withdrawal_code,
+                username: row.username,
+                amount: Number(row.amount),
+                bankDetails,
+                qrUrl: bank ? buildEmployeeWithdrawalQrUrl(bank, bankDetails.accountNumber,
+                    bankDetails.accountHolder, row.withdrawal_code, Number(row.amount)) : '',
+                status: row.status,
+                claimedByTelegramId: row.claimed_by_telegram_id == null ? null : String(row.claimed_by_telegram_id),
+                claimedAt: row.claimed_at,
+                proofUploaded: Boolean(row.proof_file_id),
+                createdAt: row.created_at,
+                telegramChatId: row.telegram_chat_id == null ? null : String(row.telegram_chat_id),
+                telegramMessageId: row.telegram_message_id == null ? null : String(row.telegram_message_id)
+            };
+        });
+        return res.json({ success: true, data: { withdrawals } });
+    } catch (error) {
+        console.error('Không thể tải yêu cầu rút của nhân viên:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải yêu cầu rút tiền.' });
+    }
+});
+
+async function getEmployeeWithdrawalWithLock(client, withdrawalId) {
+    const { rows: unlocked } = await client.query(
+        `SELECT username FROM public.employee_withdrawals WHERE id = $1`, [withdrawalId]
+    );
+    if (!unlocked.length) return null;
+    const { rows: employeeLocks } = await client.query(
+        `SELECT telegram_id, username FROM public.telegram_employees
+         WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
+        [unlocked[0].username]
+    );
+    const { rows } = await client.query(
+        `SELECT id, withdrawal_code, username, amount, bank_details_encrypted,
+                bank_details_iv, bank_details_tag, qr_url, status, claimed_by_telegram_id,
+                proof_file_id, telegram_chat_id, telegram_message_id
+         FROM public.employee_withdrawals WHERE id = $1 FOR UPDATE`,
+        [withdrawalId]
+    );
+    return rows[0] ? { ...rows[0], employeeTelegramId: employeeLocks[0] && employeeLocks[0].telegram_id } : null;
+}
+
+app.post('/api/admin/telegram/employee-withdrawals/:id/claim', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const withdrawalId = String(req.params.id || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    if (!/^\d{1,18}$/.test(withdrawalId) || !TELEGRAM_ADMIN_IDS.has(telegramId)) {
+        return res.status(403).json({ success: false, error: 'Chỉ Admin Telegram được tiếp nhận yêu cầu.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const withdrawal = await getEmployeeWithdrawalWithLock(client, withdrawalId);
+        if (!withdrawal) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu rút tiền.' });
+        }
+        if (withdrawal.status === 'processing' && String(withdrawal.claimed_by_telegram_id) === telegramId) {
+            await client.query('COMMIT');
+            return res.json({ success: true, message: 'Yêu cầu đã được bạn tiếp nhận.' });
+        }
+        if (withdrawal.status !== 'pending') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Yêu cầu này đã được Admin khác tiếp nhận hoặc đã kết thúc.' });
+        }
+        await client.query(
+            `UPDATE public.employee_withdrawals
+             SET status = 'processing', claimed_by_telegram_id = $1, claimed_at = NOW(), updated_at = NOW()
+             WHERE id = $2`,
+            [telegramId, withdrawalId]
+        );
+        await recordAdminActivity(client, `telegram:${telegramId}`, null,
+            'employee_withdrawal_claimed', 'employee_withdrawal', withdrawal.withdrawal_code,
+            { username: withdrawal.username, amount: Number(withdrawal.amount) });
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { id: withdrawalId, status: 'processing' } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Admin tiếp nhận yêu cầu rút tiền thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tiếp nhận yêu cầu rút tiền.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/admin/telegram/employee-withdrawals/:id/proof', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const withdrawalId = String(req.params.id || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    const fileId = typeof (req.body && req.body.fileId) === 'string' ? req.body.fileId.trim() : '';
+    if (!/^\d{1,18}$/.test(withdrawalId) || !TELEGRAM_ADMIN_IDS.has(telegramId) || fileId.length < 10 || fileId.length > 2048) {
+        return res.status(400).json({ success: false, error: 'Admin hoặc Telegram file_id của biên lai không hợp lệ.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const withdrawal = await getEmployeeWithdrawalWithLock(client, withdrawalId);
+        if (!withdrawal) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu rút tiền.' });
+        }
+        if (withdrawal.status !== 'processing' || String(withdrawal.claimed_by_telegram_id) !== telegramId) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Chỉ Admin đã tiếp nhận mới được tải biên lai lên.' });
+        }
+        await client.query(
+            `UPDATE public.employee_withdrawals
+             SET proof_file_id = $1, proof_uploaded_at = NOW(), updated_at = NOW()
+             WHERE id = $2`,
+            [fileId, withdrawalId]
+        );
+        await recordAdminActivity(client, `telegram:${telegramId}`, null,
+            'employee_withdrawal_proof_uploaded', 'employee_withdrawal', withdrawal.withdrawal_code,
+            { username: withdrawal.username });
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { withdrawalCode: withdrawal.withdrawal_code, proofUploaded: true } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Lưu biên lai rút tiền thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể lưu biên lai.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/admin/telegram/employee-withdrawals/:id/complete', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const withdrawalId = String(req.params.id || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    if (!/^\d{1,18}$/.test(withdrawalId) || !TELEGRAM_ADMIN_IDS.has(telegramId)) {
+        return res.status(403).json({ success: false, error: 'Chỉ Admin Telegram được hoàn tất thanh toán.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const withdrawal = await getEmployeeWithdrawalWithLock(client, withdrawalId);
+        if (!withdrawal) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu rút tiền.' });
+        }
+        if (withdrawal.status !== 'processing' || String(withdrawal.claimed_by_telegram_id) !== telegramId) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Yêu cầu chưa được bạn tiếp nhận hoặc đã kết thúc.' });
+        }
+        const proofRequired = await getEmployeeSetting(client, 'withdrawal_proof_required', true);
+        if (proofRequired === true && !withdrawal.proof_file_id) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Cần tải ảnh biên lai lên trước khi hoàn tất.' });
+        }
+        const { rows: employeeRows } = await client.query(
+            `SELECT telegram_id FROM public.telegram_employees WHERE LOWER(username) = LOWER($1)`,
+            [withdrawal.username]
+        );
+        const inserted = await writeEmployeeWalletTransaction(client, {
+            username: withdrawal.username,
+            type: 'withdrawal_paid',
+            reservedDelta: -Number(withdrawal.amount),
+            paidDelta: Number(withdrawal.amount),
+            referenceKey: `withdrawal:${withdrawal.withdrawal_code}:paid`,
+            description: `Đã thanh toán yêu cầu ${withdrawal.withdrawal_code}`,
+            createdBy: `telegram:${telegramId}`
+        });
+        if (!inserted) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Yêu cầu này đã được ghi nhận thanh toán.' });
+        }
+        await client.query(
+            `UPDATE public.employee_withdrawals
+             SET status = 'completed', completed_at = NOW(), updated_at = NOW()
+             WHERE id = $1`,
+            [withdrawalId]
+        );
+        const notice = `Yêu cầu rút ${withdrawal.withdrawal_code} đã được thanh toán.`;
+        await insertUserNotification(client, {
+            username: withdrawal.username,
+            title: 'Yêu cầu rút tiền đã được thanh toán',
+            contentHtml: `<p>${escapeHtml(notice)}</p>`,
+            contentText: notice,
+            type: 'account',
+            targetUrl: '/user/home.html'
+        });
+        await recordAdminActivity(client, `telegram:${telegramId}`, null,
+            'employee_withdrawal_completed', 'employee_withdrawal', withdrawal.withdrawal_code,
+            { username: withdrawal.username, amount: Number(withdrawal.amount) });
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { withdrawal: {
+            id: withdrawalId,
+            withdrawalCode: withdrawal.withdrawal_code,
+            username: withdrawal.username,
+            amount: Number(withdrawal.amount),
+            employeeTelegramId: employeeRows[0] ? String(employeeRows[0].telegram_id) : null,
+            proofFileId: withdrawal.proof_file_id || null
+        } } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Hoàn tất thanh toán rút tiền thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể ghi nhận thanh toán yêu cầu.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.post('/api/admin/telegram/employee-withdrawals/:id/reject', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const withdrawalId = String(req.params.id || '').trim();
+    const telegramId = String(req.body && req.body.telegramId || '').trim();
+    const reason = String(req.body && req.body.reason || '').trim();
+    if (!/^\d{1,18}$/.test(withdrawalId) || !TELEGRAM_ADMIN_IDS.has(telegramId) || reason.length < 5 || reason.length > 1000) {
+        return res.status(400).json({ success: false, error: 'Admin, mã yêu cầu hoặc lý do từ chối không hợp lệ.' });
+    }
+    let client;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const withdrawal = await getEmployeeWithdrawalWithLock(client, withdrawalId);
+        if (!withdrawal) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu rút tiền.' });
+        }
+        if (!['pending', 'processing'].includes(withdrawal.status) ||
+            (withdrawal.status === 'processing' && String(withdrawal.claimed_by_telegram_id) !== telegramId)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, error: 'Yêu cầu đã kết thúc hoặc do Admin khác tiếp nhận.' });
+        }
+        const inserted = await writeEmployeeWalletTransaction(client, {
+            username: withdrawal.username,
+            type: 'withdrawal_released',
+            availableDelta: Number(withdrawal.amount),
+            reservedDelta: -Number(withdrawal.amount),
+            referenceKey: `withdrawal:${withdrawal.withdrawal_code}:rejected`,
+            description: `Giải phóng tiền yêu cầu ${withdrawal.withdrawal_code}: ${reason}`,
+            createdBy: `telegram:${telegramId}`
+        });
+        if (!inserted) throw new Error('Giao dịch giải phóng tiền đã tồn tại.');
+        await client.query(
+            `UPDATE public.employee_withdrawals
+             SET status = 'rejected', rejected_at = NOW(), rejection_reason = $1, updated_at = NOW()
+             WHERE id = $2`,
+            [reason, withdrawalId]
+        );
+        const notice = `Yêu cầu rút ${withdrawal.withdrawal_code} bị từ chối. ${reason} Số tiền đã được trả về số dư khả dụng.`;
+        await insertUserNotification(client, {
+            username: withdrawal.username,
+            title: 'Yêu cầu rút tiền bị từ chối',
+            contentHtml: `<p>${escapeHtml(notice)}</p>`,
+            contentText: notice,
+            type: 'account',
+            targetUrl: '/user/home.html'
+        });
+        await recordAdminActivity(client, `telegram:${telegramId}`, null,
+            'employee_withdrawal_rejected', 'employee_withdrawal', withdrawal.withdrawal_code,
+            { username: withdrawal.username, amount: Number(withdrawal.amount), reason });
+        await client.query('COMMIT');
+        try {
+            if (withdrawal.employeeTelegramId) {
+                await bot.telegram.sendMessage(
+                    withdrawal.employeeTelegramId,
+                    `❌ Yêu cầu rút <code>${escapeTelegramHtml(withdrawal.withdrawal_code)}</code> bị từ chối.\n` +
+                    `Số tiền <b>${fmtMoney(withdrawal.amount)}</b> đã được trả về số dư khả dụng.\nLý do: ${escapeTelegramHtml(reason)}`,
+                    { parse_mode: 'HTML' }
+                );
+            }
+        } catch (notifyError) {
+            console.warn('Không thể gửi Telegram báo từ chối yêu cầu rút:', notifyError.message);
+        }
+        return res.json({ success: true, data: { withdrawalCode: withdrawal.withdrawal_code, status: 'rejected' } });
+    } catch (error) {
+        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
+        console.error('Từ chối yêu cầu rút tiền thất bại:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể từ chối yêu cầu rút tiền.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
     try {
@@ -6810,13 +9093,9 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         }
 
         const order = rows[0];
-        if (!['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase())) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: 'Chỉ áp dụng trạng thái này cho đơn tối ưu hóa.' });
-        }
         if (order.status !== 'paid') {
             await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: 'Chỉ có thể nhận xử lý đơn tối ưu hóa đã thanh toán.' });
+            return res.status(400).json({ success: false, error: 'Chỉ có thể tiếp nhận đơn đã thanh toán.' });
         }
 
         const now = new Date().toISOString();
@@ -6840,7 +9119,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         );
         const orderUsername = order.customer_username || order.username;
         if (orderUsername) {
-            const processingNotice = `Đơn tối ưu hóa ${orderCode} đang được admin xử lý.`;
+            const processingNotice = `Đơn ${orderCode} đang được admin xử lý.`;
             createUserNotification({
                 username: orderUsername,
                 title: 'Đơn hàng đang được xử lý',
@@ -6864,7 +9143,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                 console.error('Không thể rollback cập nhật trạng thái đơn:', rollbackError.message);
             }
         }
-        console.error('Lỗi chuyển đơn tối ưu hóa sang đang xử lý:', error);
+            console.error('Lỗi tiếp nhận đơn hàng:', error);
         return res.status(500).json({ success: false, error: 'Không thể cập nhật trạng thái đơn hàng.' });
     } finally {
         if (client) client.release();
@@ -6886,17 +9165,23 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
         }
+        if (rows[0].status === 'processing' && rows[0].assigned_employee) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                error: `Đơn đã giao cho nhân viên ${rows[0].assigned_employee}; chỉ nhân viên đó mới được hoàn tất.`
+            });
+        }
         const isOptimizerOrder = ['basic', 'advanced', 'pro'].includes(String(rows[0].plan || '').toLowerCase());
-        const canComplete = isOptimizerOrder
-            ? rows[0].status === 'processing'
-            : rows[0].status === 'paid';
+        const canComplete = rows[0].status === 'processing' ||
+            (!isOptimizerOrder && rows[0].status === 'paid');
         if (!canComplete) {
             await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
                 error: isOptimizerOrder
                     ? 'Hãy chuyển đơn tối ưu hóa sang đang xử lý trước khi hoàn tất.'
-                    : 'Chỉ có thể hoàn tất đơn đã thanh toán.'
+                    : 'Chỉ có thể hoàn tất đơn đã thanh toán hoặc đang xử lý.'
             });
         }
 
@@ -7069,7 +9354,7 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             }
 
             const order = lockRows[0];
-            if (!['paid', 'completed', 'underpaid'].includes(order.status)) {
+            if (!['paid', 'processing', 'completed', 'underpaid'].includes(order.status)) {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ success: false, error: 'Chỉ có thể hoàn đơn đã thanh toán hoặc đã nhận một phần tiền' });
             }
@@ -7097,6 +9382,12 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 return res.status(409).json({ success: false, error: 'Không tìm thấy ví thành viên để hoàn tiền; đơn chưa bị hủy.' });
             }
             const user = userRows[0];
+
+            const employeeCommissionReversal = await reverseEmployeeCommissionForOrder(
+                client,
+                orderCode,
+                req.admin.username || 'admin'
+            );
 
             const note = (order.note || '') + ` | Admin ${req.admin.username} đã hoàn tiền.`;
             await client.query(
@@ -7132,7 +9423,11 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 'order_refunded',
                 'order',
                 orderCode,
-                { refundedAmount: paidAmount }
+                {
+                    refundedAmount: paidAmount,
+                    employeeCommissionReversed: employeeCommissionReversal ? employeeCommissionReversal.amount : 0,
+                    employeeUsername: employeeCommissionReversal ? employeeCommissionReversal.employeeUsername : null
+                }
             );
             const refundNotice = `Đơn ${orderCode} đã bị hủy và ${paidAmount.toLocaleString('vi-VN')}đ đã được hoàn vào ví.`;
             await insertUserNotification(client, {
@@ -7146,7 +9441,7 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             await client.query('COMMIT');
             return res.json({
                 success: true,
-                message: `Đã hoàn tiền ${paidAmount.toLocaleString('vi-VN')}đ cho đơn ${orderCode}.`
+                message: `Đã hoàn tiền ${paidAmount.toLocaleString('vi-VN')}đ cho đơn ${orderCode}.${employeeCommissionReversal ? ' Hoa hồng nhân viên đã được thu hồi/đối soát.' : ''}`
             });
 
         } catch (txErr) {
@@ -13150,24 +15445,93 @@ app.get('/api/user/deposit-intents/:orderCode', requireUserSession, async (req, 
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const TYON_SHOP_PRODUCT_PRICES = Object.freeze({
-    1: 0, 35: 850000, 34: 750000, 32: 650000, 14: 550000, 33: 500000,
-    6: 450000, 5: 350000, 4: 250000, 3: 150000, 2: 100000, 15: 125000,
-    16: 125000, 10: 50000, 20: 275000, 28: 120000, 31: 50000,
-    17: 140000, 21: 50000, 18: 15000, 19: 75000, 12: 25000,
-    13: 45000, 29: 80000, 30: 40000, 25: 75000, 26: 450000,
-    27: 450000, 22: 250000, 23: 150000, 24: 350000
+    1: 0, 35: 550000, 34: 500000, 32: 450000, 14: 400000, 33: 350000,
+    6: 300000, 5: 250000, 4: 200000, 3: 150000, 2: 100000, 15: 125000,
+    16: 125000, 10: 50000, 20: 175000, 28: 70000, 31: 35000,
+    17: 60000, 21: 25000, 18: 15000, 19: 75000, 12: 25000,
+    13: 5000, 29: 40000, 30: 25000, 25: 75000, 26: 150000,
+    27: 150000, 22: 250000, 23: 150000, 24: 350000
+});
+
+const TYON_SHOP_PUBLIC_PRODUCTS = Object.freeze([
+    { id: 1, name: 'Hướng dẫn cài Regmouse PC', price: 0, type: 'pc', description: 'Hướng dẫn cài công thức PC cơ bản.' },
+    { id: 35, name: 'Regmouse V9', price: 550000, type: 'pc', description: 'Nhẹ tâm, fix lố, fix rung, bám đầu, đầm tâm và giảm lag.' },
+    { id: 34, name: 'Regmouse V8', price: 500000, type: 'pc', description: 'Nhẹ tâm, fix lố, fix rung, bám đầu, đầm tâm và giảm lag.' },
+    { id: 32, name: 'Regmouse V7', price: 450000, type: 'pc', description: 'Nhẹ tâm, fix lố, fix rung, bám đầu và giảm lag.' },
+    { id: 14, name: 'Regmouse V6', price: 400000, type: 'pc', description: 'Nhẹ tâm, fix rung, bám đầu và giảm lag.' },
+    { id: 33, name: 'RegMouse V5.1', price: 350000, type: 'pc', description: 'Fix lố nhạy cao, bám đầu và giảm lag.' },
+    { id: 6, name: 'RegMouse V5', price: 300000, type: 'pc', description: 'Nhẹ tâm, fix rung, bám đầu và giảm lag.' },
+    { id: 5, name: 'Regmouse V4', price: 250000, type: 'pc', description: 'Nhẹ tâm, fix rung, bám đầu và giảm lag.' },
+    { id: 4, name: 'Regmouse V3', price: 200000, type: 'pc', description: 'Nhẹ tâm, fix rung và bám đầu.' },
+    { id: 3, name: 'Regmouse V2', price: 150000, type: 'pc', description: 'Công thức Regmouse cơ bản.' },
+    { id: 2, name: 'Regmouse V1', price: 100000, type: 'pc', description: 'Công thức Regmouse cơ bản.' },
+    { id: 15, name: 'Regmouse V1.1', price: 125000, type: 'pc', description: 'Nhẹ tâm và fix rung.' },
+    { id: 16, name: 'Sensiviti BlueStack & Msi', price: 125000, type: 'pc', description: 'Tối ưu độ nhạy cho BlueStacks và MSI.' },
+    { id: 10, name: 'File Tool UpWin 10&11', price: 50000, type: 'pc', description: 'Hỗ trợ lên hoặc xuống Windows 10 và Windows 11.' },
+    { id: 20, name: 'Platinum+Optimizer V9.1, 2, 3 & platinum+ toolbox V1.1', price: 175000, type: 'pc', description: 'Tăng độ mượt, bung hiệu năng và hỗ trợ fix lag chuyên sâu.' },
+    { id: 28, name: 'Platinum+Optimizer V9.4 & platinum+ toolbox V1.2', price: 70000, type: 'pc', description: 'Tăng hiệu năng, giảm lag và hỗ trợ GPU.' },
+    { id: 31, name: 'Platinum+Optimizer V9.5', price: 35000, type: 'pc', description: 'Tăng hiệu năng, giảm lag và hỗ trợ GPU.' },
+    { id: 17, name: 'Extreme Power Tweaks', price: 60000, type: 'pc', description: 'Tinh chỉnh Timer Resolution và chế độ tiết kiệm điện ổ cứng.' },
+    { id: 21, name: 'Cmd Tweak Boost FPS+', price: 25000, type: 'pc', description: 'Mở khóa các tinh chỉnh kiểm soát hiệu suất và FPS.' },
+    { id: 18, name: 'Reduce Ping', price: 15000, type: 'pc', description: 'Bộ tinh chỉnh hỗ trợ giảm ping.' },
+    { id: 19, name: 'Cmd Optimize', price: 75000, type: 'pc', description: 'Các lệnh hỗ trợ tối ưu và tăng hiệu năng máy.' },
+    { id: 13, name: 'Text lệnh help Windows', price: 5000, type: 'pc', description: 'Tập lệnh hỗ trợ sửa chữa và khôi phục cài đặt mạng Windows.' },
+    { id: 29, name: 'Check PC', price: 40000, type: 'pc', description: 'Công cụ kiểm tra PC và tệp đã xóa.' },
+    { id: 30, name: 'Anti cheat', price: 25000, type: 'pc', description: 'Công cụ kiểm tra và xử lý phần mềm có nguy cơ gây hại.' },
+    { id: 26, name: 'DPI Super Android', price: 150000, type: 'android', description: 'Tối ưu DPI Android, hỗ trợ fix lố, fix rung và đầm tâm.' },
+    { id: 27, name: 'DPI Super IOS', price: 150000, type: 'ios', description: 'Tối ưu DPI iOS, hỗ trợ fix lố, fix rung và đầm tâm.' }
+]);
+
+const TYON_SHOP_PUBLIC_PRODUCTS_BY_ID = new Map(
+    TYON_SHOP_PUBLIC_PRODUCTS.map(product => [String(product.id), product])
+);
+
+app.get('/api/public/stats', async (req, res) => {
+    try {
+        const { rows } = await pool.query(`
+            SELECT
+                (SELECT COUNT(*) FROM public.users)::int AS members,
+                (SELECT COUNT(*) FROM public.orders
+                 WHERE status IN ('paid', 'processing', 'completed'))::int AS orders
+        `);
+        return res.json({ success: true, data: rows[0] || { members: 0, orders: 0 } });
+    } catch (error) {
+        console.error('Không thể tải thống kê công khai:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải thống kê công khai.' });
+    }
+});
+
+app.get('/api/public/events', (req, res) => {
+    const eventEnabled = String(process.env.VIDEO_EVENT_ENABLED || 'true').toLowerCase() !== 'false';
+    const events = eventEnabled ? [{
+        id: 'video-25k',
+        title: 'Quay video về TYON CAO — nhận 25.000đ vào ví',
+        description: 'Đăng video công khai giới thiệu hoặc trải nghiệm dịch vụ TYONCAO, gửi liên kết để admin duyệt và cộng thưởng vào ví.',
+        reward: 25000,
+        status: 'active',
+        url: '/user/su-kien/quay-video-nhan-tien.html'
+    }] : [];
+    return res.json({ success: true, data: events });
+});
+
+app.get('/api/public/products', (req, res) => {
+    const requestedLimit = Number.parseInt(String(req.query.limit || '50'), 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(requestedLimit, 100)) : 50;
+    const data = TYON_SHOP_PUBLIC_PRODUCTS.slice(0, limit).map(product => ({
+        ...product,
+        image: 'https://raw.githubusercontent.com/tyoncao1997/TyonCaoShop/main/TyonCaoShopV1.jpg'
+    }));
+    return res.json({ success: true, data });
 });
 
 app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, res) => {
     const productId = String(req.body && req.body.productId);
     const numericPrice = TYON_SHOP_PRODUCT_PRICES[productId];
-    const productName = typeof (req.body && req.body.productName) === 'string'
-        ? req.body.productName.trim()
-        : '';
-    if (!Object.prototype.hasOwnProperty.call(TYON_SHOP_PRODUCT_PRICES, productId) ||
-        !productName) {
+    const product = TYON_SHOP_PUBLIC_PRODUCTS_BY_ID.get(productId);
+    if (!Object.prototype.hasOwnProperty.call(TYON_SHOP_PRODUCT_PRICES, productId) || !product) {
         return res.status(400).json({ success: false, error: 'Sản phẩm không hợp lệ.' });
     }
+    const productName = product.name;
 
     let client;
     let transactionOpen = false;
@@ -13869,143 +16233,242 @@ app.get('/api/health', globalLimiter, async (req, res) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 app.post('/api/video-tasks/submit', requireUserSession, requireActiveUser, async (req, res) => {
+    if (String(process.env.VIDEO_EVENT_ENABLED || 'true').toLowerCase() === 'false') {
+        return res.status(410).json({ success: false, error: 'Sự kiện video đã đóng.' });
+    }
+    let client;
+    let transactionOpen = false;
     try {
-        const { videoUrl, platform, note } = req.body;
-        const username = req.username;
-
-        if (!videoUrl) {
-            return res.status(400).json({ success: false, error: 'Vui lòng nhập link video' });
+        const videoUrlInput = String(req.body && req.body.videoUrl || '').trim();
+        const note = String(req.body && req.body.note || '').trim();
+        if (!videoUrlInput || videoUrlInput.length > 2048) {
+            return res.status(400).json({ success: false, error: 'Nhập link video hợp lệ (tối đa 2.048 ký tự).' });
+        }
+        if (note.length > 300) {
+            return res.status(400).json({ success: false, error: 'Ghi chú tối đa 300 ký tự.' });
         }
 
-        const { rows: existing } = await pool.query(
-            "SELECT id FROM video_tasks WHERE LOWER(username) = LOWER($1) AND status = 'pending'",
-            [username]
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(videoUrlInput);
+        } catch {
+            return res.status(400).json({ success: false, error: 'Link video không hợp lệ.' });
+        }
+        const hostname = parsedUrl.hostname.toLowerCase().replace(/\.$/, '');
+        const platformDomains = [
+            { platform: 'TikTok', domains: ['tiktok.com'] },
+            { platform: 'YouTube', domains: ['youtube.com', 'youtu.be'] },
+            { platform: 'Facebook', domains: ['facebook.com', 'fb.watch'] },
+            { platform: 'Instagram', domains: ['instagram.com'] }
+        ];
+        const matchedPlatform = platformDomains.find(({ domains }) =>
+            domains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`))
         );
-
-        if (existing.length > 0) {
-            return res.status(400).json({ success: false, error: 'Bạn đã có một video đang chờ duyệt.' });
+        if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password || !matchedPlatform) {
+            return res.status(400).json({
+                success: false,
+                error: 'Chỉ nhận link HTTPS từ TikTok, YouTube, Facebook hoặc Instagram.'
+            });
         }
 
-        await pool.query(
-            `INSERT INTO video_tasks (username, video_url, platform, note, status, amount) 
-             VALUES ($1, $2, $3, $4, 'pending', 25000)`,
-            [username, videoUrl, platform || 'Khác', note || '']
-        );
+        parsedUrl.hash = '';
+        if (parsedUrl.pathname.length > 1) parsedUrl.pathname = parsedUrl.pathname.replace(/\/+$/, '');
+        const videoUrl = parsedUrl.toString();
 
-        res.json({ success: true, message: 'Gửi video thành công! Vui lòng chờ Admin duyệt.' });
-    } catch (err) {
-        console.error('Submit video task error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [videoUrl.toLowerCase()]);
+        const { rows: existing } = await client.query(
+            `SELECT id FROM public.video_tasks
+             WHERE LOWER(BTRIM(video_url)) = LOWER($1)
+             LIMIT 1`,
+            [videoUrl]
+        );
+        if (existing.length) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(409).json({ success: false, error: 'Link video này đã được gửi trước đó.' });
+        }
+
+        const { rows } = await client.query(
+            `INSERT INTO public.video_tasks (username, video_url, platform, note, status, amount)
+             VALUES ($1, $2, $3, $4, 'pending', 25000)
+             RETURNING id, video_url, platform, note, status, amount, created_at`,
+            [req.username, videoUrl, matchedPlatform.platform, note]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.status(201).json({
+            success: true,
+            message: 'Gửi video thành công! Vui lòng chờ Admin duyệt.',
+            data: rows[0]
+        });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) {
+                console.error('Rollback gửi video thất bại:', rollbackError.message);
+            }
+        }
+        console.error('Submit video task error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể gửi video lúc này.' });
+    } finally {
+        if (client) client.release();
     }
 });
 
 app.get('/api/video-tasks/my-history', requireUserSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            "SELECT * FROM video_tasks WHERE LOWER(username) = LOWER($1) ORDER BY created_at DESC",
+            `SELECT id, video_url, platform, note, status, amount, created_at, reviewed_at
+             FROM public.video_tasks WHERE LOWER(username) = LOWER($1)
+             ORDER BY created_at DESC LIMIT 100`,
             [req.username]
         );
-        res.json({ success: true, tasks: rows });
-    } catch (err) {
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        return res.json({ success: true, tasks: rows });
+    } catch (error) {
+        console.error('Không thể tải lịch sử gửi video:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải lịch sử video.' });
     }
 });
 
 app.post('/api/admin/video-tasks/list', requireAdminToken, async (req, res) => {
     try {
-        const { status = 'all' } = req.body;
-        let query = "SELECT * FROM video_tasks";
-        let params = [];
-
-        if (status !== 'all') {
-            query += " WHERE status = $1";
-            params.push(status);
+        const status = String(req.body && req.body.status || 'all').trim().toLowerCase();
+        if (!['all', 'pending', 'approved', 'rejected'].includes(status)) {
+            return res.status(400).json({ success: false, error: 'Trạng thái video không hợp lệ.' });
         }
-        
-        query += " ORDER BY created_at DESC";
-        
-        const { rows } = await pool.query(query, params);
-        res.json({ success: true, tasks: rows });
-    } catch (err) {
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        const params = status === 'all' ? [] : [status];
+        const where = status === 'all' ? '' : 'WHERE status = $1';
+        const { rows } = await pool.query(
+            `SELECT id, username, video_url, platform, note, status, amount, reviewed_at, reviewed_by, created_at
+             FROM public.video_tasks ${where}
+             ORDER BY created_at DESC LIMIT 500`,
+            params
+        );
+        return res.json({ success: true, tasks: rows });
+    } catch (error) {
+        console.error('Không thể tải hàng chờ video:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách video.' });
     }
 });
 
 app.post('/api/admin/video-tasks/review', requireAdminToken, async (req, res) => {
-    const client = await pool.connect();
-    try {
-        const { taskId, action, pin } = req.body;
-        
-        if (!verifyPin(pin)) {
-            return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
-        }
+    const taskId = Number(req.body && req.body.taskId);
+    const action = String(req.body && req.body.action || '').trim().toLowerCase();
+    const pin = req.body && req.body.pin;
+    if (!Number.isSafeInteger(taskId) || taskId < 1 || !['approve', 'reject'].includes(action)) {
+        return res.status(400).json({ success: false, error: 'Yêu cầu duyệt video không hợp lệ.' });
+    }
+    if (!verifyPin(pin)) {
+        return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    }
 
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
         await client.query('BEGIN');
+        transactionOpen = true;
 
         const { rows: taskRows } = await client.query(
-            "SELECT * FROM video_tasks WHERE id = $1 FOR UPDATE",
+            "SELECT * FROM public.video_tasks WHERE id = $1 FOR UPDATE",
             [taskId]
         );
 
         if (taskRows.length === 0) {
             await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(404).json({ success: false, error: 'Không tìm thấy nhiệm vụ' });
         }
 
         const task = taskRows[0];
         if (task.status !== 'pending') {
             await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: 'Nhiệm vụ này đã được xử lý rồi' });
+            transactionOpen = false;
+            return res.status(409).json({ success: false, error: 'Nhiệm vụ này đã được xử lý rồi' });
         }
 
+        let user = null;
         if (action === 'approve') {
-            await client.query(
-                "UPDATE video_tasks SET status = 'approved', reviewed_at = NOW(), reviewed_by = $1 WHERE id = $2",
-                [req.admin.username, taskId]
-            );
-
             const amount = Number(task.amount);
+            if (!Number.isSafeInteger(amount) || amount <= 0) {
+                throw new Error('Số tiền thưởng của video không hợp lệ.');
+            }
             const { rows: userRows } = await client.query(
-                "SELECT username, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE",
+                "SELECT username, balance, deposit_history FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE",
                 [task.username]
             );
-
-            if (userRows.length > 0) {
-                const user = userRows[0];
-                const depositHistory = safeParseJSON(user.deposit_history);
-                depositHistory.push({
-                    amount: amount,
-                    method: 'event_video',
-                    content: `Thưởng Video Event #${taskId}`,
-                    transactionId: 'VIDEO_' + Date.now(),
-                    at: new Date().toISOString(),
-                    addedBy: req.admin.username
+            if (!userRows.length) {
+                await client.query('ROLLBACK');
+                transactionOpen = false;
+                return res.status(409).json({
+                    success: false,
+                    error: 'Không tìm thấy tài khoản thành viên; video chưa được duyệt và chưa cộng thưởng.'
                 });
-
-                await client.query(
-                    "UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3",
-                    [amount, JSON.stringify(depositHistory), user.username]
-                );
             }
-
-            await client.query('COMMIT');
-            res.json({ success: true, message: `Đã duyệt và cộng ${new Intl.NumberFormat('vi-VN').format(task.amount)}đ cho ${task.username}` });
-
-        } else {
+            user = userRows[0];
+            const depositHistory = safeParseJSON(user.deposit_history);
+            if (!Array.isArray(depositHistory)) throw new Error('Lịch sử ví thành viên không hợp lệ.');
+            depositHistory.push({
+                amount,
+                method: 'event_video',
+                content: `Thưởng Video Event #${taskId}`,
+                transactionId: `VIDEO_${taskId}`,
+                at: new Date().toISOString(),
+                addedBy: req.admin.username
+            });
             await client.query(
-                "UPDATE video_tasks SET status = 'rejected', reviewed_at = NOW(), reviewed_by = $1 WHERE id = $2",
-                [req.admin.username, taskId]
+                `UPDATE public.users SET balance = balance + $1, deposit_history = $2
+                 WHERE LOWER(username) = LOWER($3)`,
+                [amount, JSON.stringify(depositHistory), user.username]
             );
-            await client.query('COMMIT');
-            res.json({ success: true, message: 'Đã từ chối video này.' });
         }
 
-    } catch (err) {
-        await client.query('ROLLBACK');
-        console.error('Review video task error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+        await client.query(
+            `UPDATE public.video_tasks
+             SET status = $1, reviewed_at = NOW(), reviewed_by = $2
+             WHERE id = $3`,
+            [nextStatus, req.admin.username, taskId]
+        );
+
+        const notice = action === 'approve'
+            ? `Video sự kiện #${taskId} đã được duyệt; ${Number(task.amount).toLocaleString('vi-VN')}đ đã được cộng vào ví.`
+            : `Video sự kiện #${taskId} chưa được duyệt.`;
+        await insertUserNotification(client, {
+            username: user ? user.username : task.username,
+            title: action === 'approve' ? 'Video sự kiện đã được duyệt' : 'Cập nhật video sự kiện',
+            contentHtml: `<p>${escapeHtml(notice)}</p>`,
+            contentText: notice,
+            type: 'account',
+            targetUrl: '/user/su-kien/quay-video-nhan-tien.html'
+        });
+
+        await client.query('COMMIT');
+        transactionOpen = false;
+        const auditWarning = await recordAdminActivityAfterChange(
+            req.admin.username,
+            getClientIp(req),
+            `video_task_${nextStatus}`,
+            'video_task',
+            taskId,
+            { username: task.username, amount: action === 'approve' ? Number(task.amount) : 0 }
+        );
+        const message = action === 'approve'
+            ? `Đã duyệt và cộng ${new Intl.NumberFormat('vi-VN').format(task.amount)}đ cho ${task.username}.`
+            : 'Đã từ chối video này.';
+        return res.json({ success: true, message, auditWarning });
+    } catch (error) {
+        if (client && transactionOpen) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) {
+                console.error('Rollback duyệt video thất bại:', rollbackError.message);
+            }
+        }
+        console.error('Review video task error:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể xử lý duyệt video.' });
     } finally {
-        client.release();
+        if (client) client.release();
     }
 });
 
@@ -16892,8 +19355,10 @@ async function startServer() {
     await initDB();
     await initSePayPaymentIndexes();
     await initAdminDashboardTables();
+    await initEmployeeTelegramTables();
     await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
+    await initVideoTasksTable();
     await initPressTables();
     await initSmmTables();
     await initBlogTables();
@@ -16961,4 +19426,10 @@ async function startServer() {
     process.on('unhandledRejection', (err) => console.error('❌ Unhandled:', err));
 }
 
-startServer();
+startServer().catch(async error => {
+    console.error('❌ Không thể khởi động TYON API:', error.message);
+    try { await pool.end(); } catch (closeError) {
+        console.error('Không thể đóng kết nối cơ sở dữ liệu sau lỗi khởi động:', closeError.message);
+    }
+    process.exitCode = 1;
+});
