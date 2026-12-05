@@ -85,9 +85,6 @@ if (BOT_TOKEN) {
     const chat = ctx.chat || (ctx.callbackQuery && ctx.callbackQuery.message && ctx.callbackQuery.message.chat);
     if (chat && chat.type !== 'private') {
         if (String(chat.id) !== String(TELEGRAM_GROUP_ID)) return;
-    } else if (!await isTelegramGroupMember(ctx.from.id)) {
-        // Deliberately do not reply, answer callback queries, or disclose bot commands to outsiders.
-        return;
     }
     if (isAdmin(ctx.from.id)) {
         if (chat && chat.type === 'private') {
@@ -99,6 +96,10 @@ if (BOT_TOKEN) {
             ).catch(error => console.error('[TG] Không thể lưu DM Admin:', error.message));
         }
         return next();
+    }
+    if ((!chat || chat.type === 'private') && !await isTelegramGroupMember(ctx.from.id)) {
+        // Do not disclose bot commands or employee features to outsiders.
+        return;
     }
     try {
         const result = await callApi('/api/telegram/employee/lookup', {
@@ -200,6 +201,13 @@ function escapeTelegramHtml(value) {
     .replace(/>/g, '&gt;');
 }
 
+function escapeTelegramHtmlPreservingMarkup(value) {
+  const trustedTokenPattern = /(&(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);|<\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler)>)/gi;
+  return String(value == null ? '' : value).split(trustedTokenPattern).map((part, index) =>
+    index % 2 === 1 ? part : escapeTelegramHtml(part)
+  ).join('');
+}
+
 function telegramContactKeyboard() {
   return {
     inline_keyboard: [[{
@@ -209,15 +217,17 @@ function telegramContactKeyboard() {
   };
 }
 
-function renderTelegramOrderText(messageText, { detailsHidden = false, statusLabel = null } = {}) {
+function renderTelegramOrderText(messageText, { detailsHidden = false, statusLabel = null, parseMarkup = false } = {}) {
   return String(messageText || '').split('\n').map(line => {
     const renderedLine = statusLabel && line.startsWith('📌 Trạng thái:')
       ? `📌 Trạng thái: ${statusLabel}`
       : line;
-    const escapedLine = escapeTelegramHtml(renderedLine);
+    const safeLine = parseMarkup
+      ? escapeTelegramHtmlPreservingMarkup(renderedLine)
+      : escapeTelegramHtml(renderedLine);
     return detailsHidden && /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(renderedLine)
-      ? `<tg-spoiler>${escapedLine}</tg-spoiler>`
-      : escapedLine;
+      ? `<tg-spoiler>${safeLine}</tg-spoiler>`
+      : safeLine;
   }).join('\n');
 }
 
@@ -331,7 +341,8 @@ async function markTelegramOrderOfferAccepted(ctx, startKey, statusLabel) {
   const group = groupResult.data;
   const text = renderTelegramOrderText(group.messageText, {
     detailsHidden: true,
-    statusLabel
+    statusLabel,
+    parseMarkup: true
   });
   await ctx.telegram.editMessageText(
     group.chatId,
@@ -544,13 +555,14 @@ function employeeOrderInlineKeyboard(order, startKey, detailsHidden = false) {
 bot.help(async (ctx) => {
   if (!isAdmin(ctx.from.id)) {
     if (!ctx.state.employee) {
-      return ctx.reply(`Chưa được cấp quyền. Telegram ID: <code>${escapeTelegramHtml(ctx.from.id)}</code>`, {
+      return ctx.reply(`Bot chỉ phục vụ thành viên group nhân viên. Telegram ID: <code>${escapeTelegramHtml(ctx.from.id)}</code>`, {
         parse_mode: 'HTML', reply_markup: telegramContactKeyboard()
       });
     }
     return ctx.reply(
       '👤 <b>HƯỚNG DẪN NHÂN VIÊN</b>\n\n' +
       '<b>Lệnh riêng của bạn</b>\n' +
+      '• Quyền bot tự nhận theo Telegram ID khi bạn là thành viên group; không cần Admin cấp thủ công.\n' +
       '/balance — Xem khả dụng, đang giữ, đã rút và tổng hoa hồng\n' +
       '/orders — Xem lịch sử đơn được giao\n' +
       '/history — Xem sổ giao dịch ví\n' +
@@ -562,7 +574,7 @@ bot.help(async (ctx) => {
       '• Nhấn “Tiếp nhận” trên thông báo group để nhận đơn; bot sẽ gửi đủ thông tin và nút xử lý.\n' +
       '• Chỉ nhân viên đã nhận đơn mới dùng được “Done — Hoàn thành đơn”.\n' +
       '• Hoa hồng được cộng vào ví khi đơn đã thanh toán đủ và hoàn tất.\n' +
-      '• Thông tin khách hàng/AnyDesk chỉ hiển thị trong DM được cấp quyền.',
+      '• Thông tin khách hàng/AnyDesk chỉ hiển thị trong DM riêng của bạn.',
       { parse_mode: 'HTML', reply_markup: telegramContactKeyboard() }
     );
   }
@@ -578,7 +590,7 @@ bot.help(async (ctx) => {
     '/wallet_adjust &lt;username&gt; &lt;+/-số_tiền&gt; &lt;lý_do&gt; — Điều chỉnh ví có PIN và nhật ký\n' +
     '/contact — Mở liên hệ hỗ trợ\n' +
     '/cancel — Hủy thao tác nhập PIN/lý do đang chờ\n\n' +
-    '<b>Nhân viên</b>\n' +
+    '<b>Nhân viên</b> — bot tự nhận theo ID thành viên group; rời group sẽ mất quyền.\n' +
     '/balance · /orders · /history · /withdraw · /help\n\n' +
     '<b>Quy trình nút</b>\n' +
     '• Group chỉ có nút “Tiếp nhận”; Admin/nhân viên mở DM để xem và xử lý đơn.\n' +
@@ -651,7 +663,7 @@ bot.command('contact', async ctx => {
 });
 
 bot.command('balance', async ctx => {
-  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho thành viên group nhân viên.');
   if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /balance trong chat riêng với bot để bảo mật số dư.');
   try {
     const result = await callApi('/api/telegram/employee/wallet', { telegramId: String(ctx.from.id) });
@@ -672,7 +684,7 @@ bot.command('balance', async ctx => {
 });
 
 bot.command('orders', async ctx => {
-  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho thành viên group nhân viên.');
   if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /orders trong chat riêng với bot để bảo mật thông tin khách hàng.');
   try {
     const result = await callApi('/api/telegram/employee/orders', { telegramId: String(ctx.from.id) });
@@ -690,7 +702,7 @@ bot.command('orders', async ctx => {
 });
 
 bot.command('history', async ctx => {
-  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho thành viên group nhân viên.');
   if (ctx.chat.type !== 'private') return ctx.reply('Hãy dùng /history trong chat riêng với bot để bảo mật giao dịch.');
   try {
     const result = await callApi('/api/telegram/employee/wallet-history', { telegramId: String(ctx.from.id) });
@@ -714,7 +726,7 @@ bot.command('history', async ctx => {
 });
 
 bot.command('withdraw', async ctx => {
-  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho nhân viên đã được cấp quyền.');
+  if (!ctx.state.employee) return ctx.reply('Lệnh này dành cho thành viên group nhân viên.');
   if (ctx.chat.type !== 'private') return ctx.reply('Hãy mở bot riêng rồi dùng /withdraw để nhập thông tin ngân hàng an toàn.');
   try {
     const result = await callApi('/api/telegram/employee/wallet', { telegramId: String(ctx.from.id) });
@@ -734,7 +746,7 @@ bot.command('withdraw', async ctx => {
 });
 
 bot.action(/^empbank:(\d{6})$/, async ctx => {
-  if (!ctx.state.employee) return ctx.answerCbQuery('⛔ Chưa được cấp quyền nhân viên.');
+  if (!ctx.state.employee) return ctx.answerCbQuery('⛔ Chỉ thành viên group nhân viên mới dùng được.');
   const flow = pendingEmployeeFlows.get(ctx.from.id);
   const bank = getTelegramEmployeeBank(ctx.match[1]);
   if (!flow || flow.step !== 'bank' || !bank) return ctx.answerCbQuery('Lựa chọn ngân hàng đã hết hạn. Hãy dùng /withdraw.');
@@ -947,7 +959,8 @@ bot.action(/^offer:([a-f0-9]{12})$/i, async ctx => {
         }
         const groupText = renderTelegramOrderText(data.messageText, {
           detailsHidden: true,
-          statusLabel: `✅ Đã tiếp nhận · @${data.employeeUsername} đang xử lý`
+          statusLabel: `✅ Đã tiếp nhận · @${data.employeeUsername} đang xử lý`,
+          parseMarkup: true
         });
         await ctx.telegram.editMessageText(
           groupMessage.chat.id,
@@ -1005,13 +1018,13 @@ bot.action(/^offer:([a-f0-9]{12})$/i, async ctx => {
 
         processing = true;
         const statusLabel = '✅ Đã tiếp nhận, đang xử lý';
-        privateText = renderTelegramOrderText(data.messageText, { statusLabel });
+        privateText = renderTelegramOrderText(data.messageText, { statusLabel, parseMarkup: true });
         try {
           await ctx.telegram.editMessageText(
             groupMessage.chat.id,
             groupMessage.message_id,
             undefined,
-            renderTelegramOrderText(data.messageText, { detailsHidden: true, statusLabel }),
+            renderTelegramOrderText(data.messageText, { detailsHidden: true, statusLabel, parseMarkup: true }),
             { parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
           );
         } catch (groupError) {
@@ -1089,8 +1102,20 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
 
   if (action === 'hide' || action === 'show') {
     const hidden = action === 'hide';
+    let sourceText = messageText;
+    let parseMarkup = false;
+    let statusLabel = null;
+    if (startKey && !employee) {
+      const storedOffer = await loadTelegramOrderOffer(startKey).catch(() => null);
+      if (storedOffer && storedOffer.messageText) {
+        sourceText = storedOffer.messageText;
+        parseMarkup = true;
+        const currentStatusLine = messageText.split('\n').find(line => line.startsWith('📌 Trạng thái:'));
+        if (currentStatusLine) statusLabel = currentStatusLine.slice('📌 Trạng thái:'.length).trim();
+      }
+    }
     try {
-      await ctx.editMessageText(renderTelegramOrderText(messageText, { detailsHidden: hidden }), {
+      await ctx.editMessageText(renderTelegramOrderText(sourceText, { detailsHidden: hidden, statusLabel, parseMarkup }), {
         parse_mode: 'HTML',
         reply_markup: orderInlineKeyboard(normalizedOrderType, orderId, hidden, processing, terminal, '', startKey, Boolean(employee))
       });
@@ -1127,7 +1152,8 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
         if (groupResult && groupResult.success && groupResult.data) {
           const groupText = renderTelegramOrderText(groupResult.data.messageText, {
             detailsHidden: true,
-            statusLabel: `✅ Đã tiếp nhận · @${employee.username} đang xử lý`
+            statusLabel: `✅ Đã tiếp nhận · @${employee.username} đang xử lý`,
+            parseMarkup: true
           });
           await ctx.telegram.editMessageText(
             groupResult.data.chatId,
@@ -1193,7 +1219,8 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
               detailsHidden: true,
               statusLabel: employee
                 ? `✅ Đã tiếp nhận · @${employee.username} đang xử lý`
-                : `✅ Đã tiếp nhận · Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id} đang xử lý`
+                : `✅ Đã tiếp nhận · Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id} đang xử lý`,
+              parseMarkup: true
             });
             await ctx.telegram.editMessageText(
               groupResult.data.chatId,
@@ -1318,7 +1345,8 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
             detailsHidden: true,
             statusLabel: employee
               ? `${completed ? '✅' : '❌'} ${finalStatus} · @${employee.username}`
-              : `${completed ? '✅' : '❌'} ${finalStatus} · Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id}`
+              : `${completed ? '✅' : '❌'} ${finalStatus} · Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id}`,
+            parseMarkup: true
           });
           if (result.data && result.data.commission) {
             groupText += `\n💵 Hoa hồng: <b>+${fmtMoney(result.data.commission.amount)}</b>`;
@@ -1610,7 +1638,8 @@ bot.on('text', async (ctx, next) => {
                     if (groupResult && groupResult.success && groupResult.data) {
                         const groupText = renderTelegramOrderText(groupResult.data.messageText, {
                             detailsHidden: true,
-                            statusLabel: refundNoteFlow.orderType === 'pr' ? 'Đã từ chối và hoàn tiền' : 'Đã hủy và hoàn tiền'
+                            statusLabel: refundNoteFlow.orderType === 'pr' ? 'Đã từ chối và hoàn tiền' : 'Đã hủy và hoàn tiền',
+                            parseMarkup: true
                         });
                         await ctx.telegram.editMessageText(
                             groupResult.data.chatId,
@@ -2273,9 +2302,19 @@ function calcRemainingTime(createdAt, status) {
 }
 
 function generateOrderCode() {
-    const random = Math.random().toString(36).substring(2, 8).toUpperCase();
-    const timestamp = Date.now().toString(36).toUpperCase().slice(-6);
-    return `TYON${random}${timestamp}`;
+    const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const randomSegment = length => {
+        let result = '';
+        while (result.length < length) {
+            for (const byte of crypto.randomBytes(length - result.length)) {
+                if (byte >= 252) continue;
+                result += alphabet[byte % alphabet.length];
+                if (result.length === length) break;
+            }
+        }
+        return result;
+    };
+    return `VC-${randomSegment(8)}-${randomSegment(6)}`;
 }
 
 function safeCompareToken(input, expected) {
@@ -2899,6 +2938,9 @@ function buildEmployeeWithdrawalQrUrl(bank, accountNumber, accountHolder, withdr
 async function getTelegramEmployee(client, telegramId) {
     const normalizedId = String(telegramId == null ? '' : telegramId).trim();
     if (!/^\d{1,20}$/.test(normalizedId)) return null;
+    // Membership is the access-control source of truth; stale DB records do not grant access.
+    if (!await isTelegramGroupMember(normalizedId)) return null;
+
     const { rows } = await client.query(
         `SELECT employee.telegram_id, employee.username, employee.active, employee.private_chat_id
          FROM public.telegram_employees employee
@@ -2907,27 +2949,28 @@ async function getTelegramEmployee(client, telegramId) {
     );
     if (rows[0]) return rows[0];
 
-    // Nhân viên được xác định bằng Telegram ID của thành viên trong group.
-    // Không cần Admin tạo/cấp bản ghi nhân viên trước khi nhận đơn.
-    if (await isTelegramGroupMember(normalizedId)) {
-        // Lưu dấu vết tối thiểu để ví/duyệt rút tiền vẫn dùng được,
-        // nhưng bản ghi này do membership group tạo tự động, không phải Admin cấp.
-        await client.query(
+    // Tạo bản ghi lần đầu theo Telegram ID để ví/hoa hồng/rút tiền có khóa ổn định.
+    // Admin không cần gán tài khoản nhân viên thủ công.
+    try {
+        const { rows: createdRows } = await client.query(
             `INSERT INTO public.telegram_employees
                  (telegram_id, username, active, approved_by, updated_at)
              VALUES ($1, $2, TRUE, 'group-auto', NOW())
-             ON CONFLICT (telegram_id) DO UPDATE SET active = TRUE, updated_at = NOW()`,
+             ON CONFLICT (telegram_id) DO UPDATE SET active = TRUE, updated_at = NOW()
+             RETURNING telegram_id, username, active, private_chat_id`,
             [normalizedId, `tg_${normalizedId}`]
-        ).catch(error => console.warn('[TG] Không thể đồng bộ nhân viên theo group:', error.message));
-        return {
+        );
+        if (createdRows[0]) return createdRows[0];
+    } catch (error) {
+        console.warn('[TG] Không thể đồng bộ nhân viên theo group:', error.message);
+    }
+    return {
             telegram_id: normalizedId,
             username: `tg_${normalizedId}`,
             active: true,
             private_chat_id: null,
             virtual: true
-        };
-    }
-    return null;
+    };
 }
 
 async function getEmployeeWalletSummary(client, username) {
@@ -6552,7 +6595,7 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             throw error;
         }
 
-        const orderCode = `SMM-${generateOrderCode().slice(4)}`;
+        const orderCode = `SMM-${generateOrderCode().slice(3)}`;
         const { rows: inserted } = await client.query(
             `INSERT INTO public.smm_orders (
                 order_code, customer_username, request_key, request_hash, service_id, platform,
@@ -6964,7 +7007,7 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
             throw error;
         }
 
-        const orderCode = `TIKTOK-${generateOrderCode().slice(4)}`;
+        const orderCode = `TIKTOK-${generateOrderCode().slice(3)}`;
         const category = Array.isArray(channel.tags) ? String(channel.tags[0] || '') : '';
         const { rows: inserted } = await client.query(
             `INSERT INTO public.tiktok_channel_orders (
@@ -7564,7 +7607,7 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         return res.status(503).json({ success: false, error: 'Giá đầu báo chưa sẵn sàng.' });
     }
 
-    const orderCode = `PRESS-${generateOrderCode().slice(4)}`;
+    const orderCode = `PRESS-${generateOrderCode().slice(3)}`;
     let docxObjectKey = null;
     let docxUploaded = false;
     let client;
@@ -8558,16 +8601,14 @@ app.get('/api/admin/telegram/employees', requireAdminToken, async (req, res) => 
     try {
         const { rows } = await pool.query(
             `SELECT employee.telegram_id, employee.username, employee.active,
-                    employee.approved_by, employee.created_at, employee.updated_at,
-                    COALESCE(account.status, 'missing') AS account_status
+                    employee.approved_by, employee.created_at, employee.updated_at
              FROM public.telegram_employees employee
-             LEFT JOIN public.users account ON LOWER(account.username) = LOWER(employee.username)
              ORDER BY employee.created_at DESC`
         );
         return res.json({ success: true, data: { employees: rows.map(row => ({
             telegramId: String(row.telegram_id),
             username: row.username,
-            active: Boolean(row.active) && String(row.account_status).toLowerCase() !== 'banned' && row.account_status !== 'missing',
+            active: Boolean(row.active),
             approvedBy: row.approved_by,
             createdAt: row.created_at,
             updatedAt: row.updated_at
@@ -8579,86 +8620,17 @@ app.get('/api/admin/telegram/employees', requireAdminToken, async (req, res) => 
 });
 
 app.post('/api/admin/telegram/employees', requireAdminToken, async (req, res) => {
-    const telegramId = String(req.body && req.body.telegramId || '').trim();
-    const username = String(req.body && req.body.username || '').trim();
-    if (!/^\d{1,16}$/.test(telegramId) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(username)) {
-        return res.status(400).json({ success: false, error: 'Telegram ID hoặc username không hợp lệ.' });
-    }
-    let client;
-    try {
-        client = await pool.connect();
-        await client.query('BEGIN');
-        const { rows: userRows } = await client.query(
-            `SELECT username, status FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
-            [username]
-        );
-        if (!userRows.length || String(userRows[0].status || 'active').toLowerCase() === 'banned') {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: 'Không tìm thấy tài khoản đang hoạt động để gán.' });
-        }
-        const { rows: ownerRows } = await client.query(
-            `SELECT telegram_id FROM public.telegram_employees
-             WHERE LOWER(username) = LOWER($1) AND telegram_id <> $2 AND active = TRUE
-             FOR UPDATE`,
-            [userRows[0].username, telegramId]
-        );
-        if (ownerRows.length) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ success: false, error: 'Tài khoản này đã được gán cho Telegram ID khác.' });
-        }
-        const { rows } = await client.query(
-            `INSERT INTO public.telegram_employees (telegram_id, username, active, approved_by, updated_at)
-             VALUES ($1, $2, TRUE, $3, NOW())
-             ON CONFLICT (telegram_id) DO UPDATE
-                 SET username = EXCLUDED.username, active = TRUE,
-                     approved_by = EXCLUDED.approved_by, updated_at = NOW()
-             RETURNING telegram_id, username, active`,
-            [telegramId, userRows[0].username, req.admin.username || 'admin']
-        );
-        await recordAdminActivity(client, req.admin.username || 'admin', getClientIp(req),
-            'telegram_employee_granted', 'telegram_employee', telegramId,
-            { username: userRows[0].username });
-        await client.query('COMMIT');
-        return res.status(201).json({ success: true, data: { employee: {
-            telegramId: String(rows[0].telegram_id), username: rows[0].username, active: rows[0].active
-        } } });
-    } catch (error) {
-        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
-        if (error.code === '23505') return res.status(409).json({ success: false, error: 'Telegram ID hoặc username đã được gán.' });
-        console.error('Không thể cấp quyền nhân viên Telegram:', error.message);
-        return res.status(500).json({ success: false, error: 'Không thể cấp quyền nhân viên.' });
-    } finally {
-        if (client) client.release();
-    }
+    return res.status(409).json({
+        success: false,
+        error: 'Quyền nhân viên được tự động nhận diện theo thành viên group Telegram; hãy thêm người đó vào group, không cần cấp thủ công.'
+    });
 });
 
 app.post('/api/admin/telegram/employees/:telegramId/deactivate', requireAdminToken, async (req, res) => {
-    const telegramId = String(req.params.telegramId || '').trim();
-    if (!/^\d{1,16}$/.test(telegramId)) return res.status(400).json({ success: false, error: 'Telegram ID không hợp lệ.' });
-    let client;
-    try {
-        client = await pool.connect();
-        await client.query('BEGIN');
-        const { rows } = await client.query(
-            `UPDATE public.telegram_employees SET active = FALSE, updated_at = NOW()
-             WHERE telegram_id = $1 RETURNING username`, [telegramId]
-        );
-        if (!rows.length) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: 'Không tìm thấy nhân viên Telegram.' });
-        }
-        await recordAdminActivity(client, req.admin.username || 'admin', getClientIp(req),
-            'telegram_employee_revoked', 'telegram_employee', telegramId,
-            { username: rows[0].username });
-        await client.query('COMMIT');
-        return res.json({ success: true, data: { username: rows[0].username, active: false } });
-    } catch (error) {
-        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
-        console.error('Không thể thu hồi quyền nhân viên Telegram:', error.message);
-        return res.status(500).json({ success: false, error: 'Không thể thu hồi quyền nhân viên.' });
-    } finally {
-        if (client) client.release();
-    }
+    return res.status(409).json({
+        success: false,
+        error: 'Quyền nhân viên phụ thuộc vào group Telegram; hãy xóa người đó khỏi group để bot chặn quyền truy cập.'
+    });
 });
 
 app.post('/api/admin/telegram/settings', requireAdminToken, async (req, res) => {
@@ -8891,7 +8863,7 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
         if (!offer) return res.status(404).json({ success: false, error: 'Liên kết nhận đơn đã hết hạn hoặc không tồn tại.' });
         const admin = isAdmin(telegramId);
         const employee = admin ? null : await getTelegramEmployee(pool, telegramId);
-        if (!admin && !employee) return res.status(403).json({ success: false, error: 'Telegram ID chưa được cấp quyền.' });
+        if (!admin && !employee) return res.status(403).json({ success: false, error: 'Telegram ID không phải thành viên group nhân viên.' });
         let privateChatId = employee && employee.private_chat_id != null ? String(employee.private_chat_id) : null;
         if (admin) {
             const { rows: adminChatRows } = await pool.query(
@@ -9029,7 +9001,7 @@ app.post('/api/telegram/order-group-message', requireAdminToken, requireTelegram
 app.post('/api/telegram/employee/wallet', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     try {
         const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
-        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền hoặc đã bị khóa.' });
+        if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const [wallet, minimum] = await Promise.all([
             getEmployeeWalletSummary(pool, employee.username),
             getEmployeeSetting(pool, 'withdrawal_minimum', 100000)
@@ -9044,7 +9016,7 @@ app.post('/api/telegram/employee/wallet', requireAdminToken, requireTelegramInte
 app.post('/api/telegram/employee/wallet-history', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     try {
         const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
-        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
             `SELECT transaction_type, available_delta, reserved_delta, paid_delta,
                     reference_key, description, created_at
@@ -9071,7 +9043,7 @@ app.post('/api/telegram/employee/wallet-history', requireAdminToken, requireTele
 app.post('/api/telegram/employee/orders', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     try {
         const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
-        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
             `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
                     customer_name, customer_username, customer_phone
@@ -9096,7 +9068,7 @@ app.post('/api/telegram/employee/order-detail', requireAdminToken, requireTelegr
     const orderCode = String(req.body && req.body.orderCode || '').trim();
     try {
         const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
-        if (!employee) return res.status(403).json({ success: false, error: 'Tài khoản nhân viên chưa được cấp quyền.' });
+        if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
             `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
                     customer_name, customer_username, customer_phone, remote_tool, remote_id,
@@ -10324,7 +10296,7 @@ async function handleSePayWebhook(req, res) {
             }
             return res.status(200).json({ success: true });
         }
-        const orderMatch = content.match(/TYON[A-Z0-9]{6,}/);
+        const orderMatch = content.match(/\b(?:VC-[A-Z0-9]{8}-[A-Z0-9]{6}|TYON[A-Z0-9]{6,})\b/);
         if (!orderMatch) return res.status(200).json({ success: true });
 
         const client = await pool.connect();
