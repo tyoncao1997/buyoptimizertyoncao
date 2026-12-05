@@ -971,22 +971,72 @@ bot.action(/^offer:([a-f0-9]{12})$/i, async ctx => {
     }
 
     if (data.privateChatId) {
+      const terminal = ['completed', 'cancelled', 'rejected', 'published', 'expired'].includes(data.status);
+      let processing = data.status === 'processing';
+      let privateText = data.messageText;
+
+      if (!processing && !terminal) {
+        let received;
+        if (data.orderType === 'order') {
+          received = await callApi('/api/admin/processing-order', { orderCode: data.orderId });
+        } else if (data.orderType === 'automxh') {
+          received = await callApi(
+            `/api/admin/automxh/orders/${encodeURIComponent(data.orderId)}`,
+            { status: 'processing', pin: String(ADMIN_PIN || '') },
+            'PATCH'
+          );
+        } else if (data.orderType === 'press') {
+          received = await callApi(
+            `/api/admin/press/orders/${encodeURIComponent(data.orderId)}`,
+            { status: 'processing' },
+            'PATCH'
+          );
+        } else {
+          received = await callApi(
+            `/api/admin/tiktok/orders/${encodeURIComponent(data.orderId)}`,
+            { status: 'processing' },
+            'PATCH'
+          );
+        }
+
+        if (!received || !received.success) {
+          return ctx.answerCbQuery(String(received && received.error || 'Không thể tiếp nhận đơn hàng.').slice(0, 180));
+        }
+
+        processing = true;
+        const statusLabel = '✅ Đã tiếp nhận, đang xử lý';
+        privateText = renderTelegramOrderText(data.messageText, { statusLabel });
+        try {
+          await ctx.telegram.editMessageText(
+            groupMessage.chat.id,
+            groupMessage.message_id,
+            undefined,
+            renderTelegramOrderText(data.messageText, { detailsHidden: true, statusLabel }),
+            { parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
+          );
+        } catch (groupError) {
+          console.warn(`[TG] Không thể cập nhật tin group đơn ${data.orderId} sau khi nhận:`, groupError.message);
+        }
+      }
+
       const privateMarkup = orderInlineKeyboard(
         data.orderType,
         data.orderId,
         false,
-        data.status === 'processing',
-        ['completed', 'cancelled', 'rejected', 'published'].includes(data.status),
+        processing,
+        terminal,
         '',
         startKey,
         false,
         telegramCustomerContactUrl(data.customerPhone)
       );
-      await ctx.telegram.sendMessage(data.privateChatId, data.messageText, {
+      await ctx.telegram.sendMessage(data.privateChatId, privateText, {
         parse_mode: 'HTML',
         reply_markup: privateMarkup
       });
-      return ctx.answerCbQuery('Đã gửi đơn vào DM của Admin.');
+      return ctx.answerCbQuery(processing
+        ? 'Đã tiếp nhận đơn và gửi chi tiết vào DM của Admin.'
+        : 'Đã gửi đơn vào DM của Admin.');
     }
 
     return ctx.answerCbQuery('Không có chat riêng đã mở cho Admin; hãy xử lý trực tiếp tại group.');
