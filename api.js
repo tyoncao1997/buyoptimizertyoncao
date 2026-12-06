@@ -212,21 +212,11 @@ function isTelegramOrderDetailLine(line) {
   return /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(String(line || ''));
 }
 
-function hiddenTelegramOrderDetailLine(line, parseMarkup = false) {
-  const text = String(line || '');
-  const separator = text.indexOf(':');
-  const label = separator >= 0 ? text.slice(0, separator + 1) : '🔒';
-  const safeLabel = parseMarkup
-    ? escapeTelegramHtmlPreservingMarkup(label)
-    : escapeTelegramHtml(label);
-  return `${safeLabel} <tg-spoiler>•••••• (đã ẩn)</tg-spoiler>`;
-}
-
 function telegramContactKeyboard() {
   return {
     inline_keyboard: [[{
       text: '💬 Liên hệ hỗ trợ',
-      url: `https://t.me/${TELEGRAM_SUPPORT_USERNAME || 'tyoncao_support'}`
+      url: `https://t.me/${TELEGRAM_SUPPORT_USERNAME || 'tyoncao'}`
     }]]
   };
 }
@@ -236,20 +226,18 @@ function renderTelegramOrderText(messageText, { detailsHidden = false, statusLab
     const renderedLine = statusLabel && line.startsWith('📌 Trạng thái:')
       ? `📌 Trạng thái: ${statusLabel}`
       : line;
-    if (detailsHidden && isTelegramOrderDetailLine(renderedLine)) {
-      return hiddenTelegramOrderDetailLine(renderedLine, parseMarkup);
-    }
+    if (detailsHidden && isTelegramOrderDetailLine(renderedLine)) return null;
     const safeLine = parseMarkup
       ? escapeTelegramHtmlPreservingMarkup(renderedLine)
       : escapeTelegramHtml(renderedLine);
     return safeLine;
-  }).join('\n');
+  }).filter(line => line !== null).join('\n');
 }
 
 function hideTelegramOrderDetails(messageText) {
-  return String(messageText || '').split('\n').map(line =>
-    isTelegramOrderDetailLine(line) ? hiddenTelegramOrderDetailLine(line, true) : line
-  ).join('\n');
+  return String(messageText || '').split('\n')
+    .filter(line => !isTelegramOrderDetailLine(line))
+    .join('\n');
 }
 
 function orderInlineKeyboard(orderType, orderId, detailsHidden = false, processing = false, terminal = false, employeeUrl = '', startKey = '', employeeMode = false, contactUrl = '') {
@@ -1180,14 +1168,11 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
     }
     let claimWasAccepted = false;
     try {
-      const result = await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/claim`, {
+      const result = await claimTelegramEmployeeOrder({
+        orderCode: orderId,
         telegramId: String(ctx.from.id),
         startKey
       });
-      if (!result || !result.success) {
-        if (result && result.code === 'ACTIVE_EMPLOYEE_ORDER') return ctx.answerCbQuery();
-        return ctx.answerCbQuery(String(result && result.error || 'Không thể tiếp nhận đơn.').slice(0, 180));
-      }
       claimWasAccepted = true;
       const privateText = renderTelegramOrderText(messageText, {
         detailsHidden: false,
@@ -1224,16 +1209,18 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
       console.error(`[TG] Nhân viên tiếp nhận đơn ${orderId} qua DM thất bại:`, error.message);
       return ctx.answerCbQuery(claimWasAccepted
         ? 'Đơn đã được nhận, nhưng không cập nhật được tin nhắn. Dùng /orders để kiểm tra.'
-        : 'Không thể tiếp nhận đơn lúc này.');
+        : String(error && error.message || 'Không thể tiếp nhận đơn lúc này.').slice(0, 180));
     }
   }
 
   if (action === 'receive') {
+    let employeeOrderWasAccepted = false;
     try {
       let result;
       if (orderType === 'ord') {
         result = employee
-          ? await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/claim`, {
+          ? await claimTelegramEmployeeOrder({
+              orderCode: orderId,
               telegramId: String(ctx.from.id),
               startKey
             })
@@ -1262,6 +1249,7 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
         const errorMessage = result && result.error ? String(result.error) : 'Không thể tiếp nhận đơn hàng.';
         return ctx.answerCbQuery(errorMessage.slice(0, 180));
       }
+      employeeOrderWasAccepted = Boolean(employee && orderType === 'ord');
 
       if (startKey) {
         try {
@@ -1320,7 +1308,9 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
       return ctx.answerCbQuery(String(result.message || 'Đã tiếp nhận đơn để xử lý.').slice(0, 180));
     } catch (error) {
       console.error(`[TG] Không thể tiếp nhận đơn ${orderId}:`, error.message);
-      return ctx.answerCbQuery('Lỗi kết nối hoặc không thể tiếp nhận đơn.');
+      return ctx.answerCbQuery(employeeOrderWasAccepted
+        ? 'Đơn đã được nhận; dùng /orders trong DM để kiểm tra.'
+        : String(error && error.message || 'Lỗi kết nối hoặc không thể tiếp nhận đơn.').slice(0, 180));
     }
   }
 
@@ -9330,7 +9320,9 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
             stack: error && error.stack
         });
         throw createTelegramClaimError(
-            `Không thể tiếp nhận đơn lúc này. Mã lỗi: ${errorReference}.`, 500, 'EMPLOYEE_CLAIM_FAILED'
+            `Không thể tiếp nhận đơn ở bước ${claimStage}. Mã lỗi: ${errorReference}.`,
+            500,
+            'EMPLOYEE_CLAIM_FAILED'
         );
     } finally {
         if (client) client.release();
