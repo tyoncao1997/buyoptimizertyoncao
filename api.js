@@ -563,12 +563,34 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
     );
   } catch (error) {
     if (!canSendRedactedSummary) throw error;
-    return sendRedactedOrderSummary(
-      orderType,
-      orderId,
-      messageText,
-      String(error && error.message || error).slice(0, 180)
-    );
+    try {
+      // Keep actionable buttons available without persisting private order
+      // details. The callback resolves the order from its source table.
+      await pool.query(
+        `INSERT INTO public.telegram_order_messages
+             (start_key, order_type, order_id, chat_id, message_text_encrypted,
+              message_text_iv, message_text_tag)
+         VALUES ($1,$2,$3,$4,'','','')
+         ON CONFLICT (start_key) DO UPDATE SET
+            order_type = EXCLUDED.order_type,
+            order_id = EXCLUDED.order_id,
+            chat_id = EXCLUDED.chat_id,
+            message_id = NULL,
+            message_text_encrypted = '',
+            message_text_iv = '',
+            message_text_tag = '',
+            created_at = NOW()`,
+        [startKey, orderType, String(orderId), TELEGRAM_GROUP_ID]
+      );
+      console.warn(`[TG] Lưu offer ${orderType} ${orderId} dưới dạng tham chiếu đơn vì mã hóa nội dung không khả dụng.`);
+    } catch (storageError) {
+      return sendRedactedOrderSummary(
+        orderType,
+        orderId,
+        messageText,
+        String(storageError && (storageError.code || storageError.name) || 'không thể lưu tham chiếu đơn')
+      );
+    }
   }
   const replyMarkup = terminal
     ? { inline_keyboard: [] }
@@ -593,6 +615,61 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
   }
 }
 
+async function buildTelegramOrderMessageFromSource(orderType, orderId) {
+  if (orderType === 'order') {
+    const { rows } = await pool.query(
+      `SELECT order_code, customer_name, customer_username, customer_phone,
+              amount, paid_amount, status, plan, plan_name, remote_tool,
+              remote_id, remote_pass, paid_at, created_at
+       FROM public.orders WHERE order_code = $1`,
+      [orderId]
+    );
+    const order = rows[0];
+    if (!order) throw new Error('Không tìm thấy đơn tối ưu để dựng lại thông báo Telegram.');
+    if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
+      throw new Error('Đơn tối ưu chưa được thanh toán đủ.');
+    }
+    return [
+      '🔔 <b>ĐƠN HÀNG ĐÃ THANH TOÁN ĐỦ</b>',
+      '',
+      `📦 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
+      `👤 Khách: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'N/A')}`,
+      `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customer_phone || 'N/A')}`,
+      `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
+      `🎯 Gói: ${escapeTelegramHtml(order.plan_name || order.plan || 'N/A')}`,
+      order.remote_tool ? `🖥 Công cụ hỗ trợ: ${escapeTelegramHtml(order.remote_tool)}` : '',
+      order.remote_id ? `🆔 ID truy cập: <code>${escapeTelegramHtml(order.remote_id)}</code>` : '',
+      order.remote_pass ? `🔐 Mật khẩu truy cập: <code>${escapeTelegramHtml(order.remote_pass)}</code>` : '',
+      '📌 Trạng thái: Chờ admin tiếp nhận',
+      `⏰ ${new Date(order.paid_at || order.created_at || Date.now()).toLocaleString('vi-VN')}`
+    ].filter(Boolean).join('\n');
+  }
+
+  if (orderType === 'automxh') {
+    const { rows } = await pool.query(
+      `SELECT id, username, product_name, variant_name, link, amount, status, created_at
+       FROM public.automxh_api_orders WHERE id = $1`,
+      [orderId]
+    );
+    const order = rows[0];
+    if (!order) throw new Error('Không tìm thấy đơn AutoMXH để dựng lại thông báo Telegram.');
+    const isNewOrder = order.status === 'pending';
+    return [
+      isNewOrder ? '🔔 <b>ĐƠN API AUTOMXH MỚI</b>' : '📦 <b>CẬP NHẬT ĐƠN API AUTOMXH</b>',
+      '',
+      `🆔 Mã đơn: <code>AX-${escapeTelegramHtml(order.id)}</code>`,
+      `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
+      `📦 Gói: ${escapeTelegramHtml(order.product_name)} — ${escapeTelegramHtml(order.variant_name)}`,
+      `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
+      `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
+      '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
+      `⏰ ${new Date(order.created_at || Date.now()).toLocaleString('vi-VN')}`
+    ].join('\n');
+  }
+
+  throw new Error('Loại đơn không hỗ trợ dựng lại thông báo Telegram.');
+}
+
 async function loadTelegramOrderOffer(startKey) {
   const { rows } = await pool.query(
     `SELECT start_key, order_type, order_id, chat_id, message_id,
@@ -603,11 +680,13 @@ async function loadTelegramOrderOffer(startKey) {
   );
   const row = rows[0];
   if (!row) return null;
-  const messageText = decryptPartnerApiKey({
-    encrypted_key: row.message_text_encrypted,
-    encryption_iv: row.message_text_iv,
-    encryption_tag: row.message_text_tag
-  });
+  const messageText = String(row.message_text_encrypted || '')
+    ? decryptPartnerApiKey({
+        encrypted_key: row.message_text_encrypted,
+        encryption_iv: row.message_text_iv,
+        encryption_tag: row.message_text_tag
+      })
+    : await buildTelegramOrderMessageFromSource(row.order_type, row.order_id);
   return {
     startKey: row.start_key,
     orderType: row.order_type,
