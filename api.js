@@ -525,20 +525,51 @@ async function sendOrderNotificationToGroup(text, options = {}) {
   return bot.telegram.sendMessage(TELEGRAM_GROUP_ID, text, options);
 }
 
+async function sendRedactedOrderSummary(orderType, orderId, messageText, reason) {
+  console.warn(
+    `[TG] Không thể tạo nút nhận đơn ${orderType} ${orderId} (${reason}); gửi thông báo rút gọn không có nút xử lý.`
+  );
+  const message = await sendOrderNotificationToGroup(
+    hideTelegramOrderDetails(messageText),
+    { parse_mode: 'HTML' }
+  );
+  if (!message) throw new Error('Telegram chưa gửi được thông báo đơn hàng rút gọn.');
+  return { ...message, startKey: null, offerAvailable: false };
+}
+
 async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal = false } = {}) {
-  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_BOT_USERNAME) {
-    throw new Error('Cần TELEGRAM_BOT_TOKEN, TELEGRAM_GROUP_ID và TELEGRAM_BOT_USERNAME để gửi thông báo nhận đơn.');
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !bot) {
+    throw new Error('Cần TELEGRAM_BOT_TOKEN và TELEGRAM_GROUP_ID để gửi thông báo đơn hàng.');
+  }
+  const canSendRedactedSummary = ['order', 'automxh'].includes(orderType);
+  if (canSendRedactedSummary && (!TELEGRAM_ENABLED || !TELEGRAM_BOT_USERNAME)) {
+    return sendRedactedOrderSummary(
+      orderType,
+      orderId,
+      messageText,
+      'cấu hình webhook/nút nhận đơn chưa đầy đủ'
+    );
   }
   const startKey = crypto.randomBytes(6).toString('hex');
-  const encryptedText = encryptPartnerApiKey(String(messageText || ''));
-  await pool.query(
-    `INSERT INTO public.telegram_order_messages
-         (start_key, order_type, order_id, chat_id, message_text_encrypted,
-          message_text_iv, message_text_tag)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-    [startKey, orderType, String(orderId), TELEGRAM_GROUP_ID,
-      encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag]
-  );
+  try {
+    const encryptedText = encryptPartnerApiKey(String(messageText || ''));
+    await pool.query(
+      `INSERT INTO public.telegram_order_messages
+           (start_key, order_type, order_id, chat_id, message_text_encrypted,
+            message_text_iv, message_text_tag)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [startKey, orderType, String(orderId), TELEGRAM_GROUP_ID,
+        encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag]
+    );
+  } catch (error) {
+    if (!canSendRedactedSummary) throw error;
+    return sendRedactedOrderSummary(
+      orderType,
+      orderId,
+      messageText,
+      String(error && error.message || error).slice(0, 180)
+    );
+  }
   const replyMarkup = terminal
     ? { inline_keyboard: [] }
     : { inline_keyboard: [[{
@@ -9703,12 +9734,13 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         await client.query('COMMIT');
 
         console.log(`✅ [ADMIN CONFIRM] ${req.admin.username} xác nhận đơn ${orderCode} (${currentPaid}đ → ${finalPaidAmount}đ)`);
-        const isManualOrder = !!(order.remote_tool && order.remote_id);
-        const wasUnderpaid  = order.status === 'underpaid';
         const wasAlreadyNotified = (order.note || '').includes('[TG_NOTIFIED]');
         let telegramWarning = null;
 
-        if (isManualOrder && !wasAlreadyNotified && !wasUnderpaid) {
+        // This endpoint is the explicit admin confirmation boundary: newly
+        // entered manual orders stay silent while pending and are announced
+        // only after the payment confirmation transaction commits.
+        if (!wasAlreadyNotified) {
             try {
                 const telegramSent = await notifyAdminNewPaidOrder({
                     orderCode:        order.order_code,
