@@ -494,16 +494,14 @@ function orderInlineKeyboard(orderType, orderId, detailsHidden = false, processi
     : orderType === 'automxh' ? 'ax'
       : orderType === 'press' ? 'pr' : 'tk';
   const callbackData = action => `${prefix}:${action}:${orderId}${startKey ? `:${startKey}` : ''}`;
-  const inlineKeyboard = [
-    [{ text: detailsHidden ? '👁 Hiện thông tin' : '🙈 Ẩn thông tin', callback_data: callbackData(detailsHidden ? 'show' : 'hide') }]
-  ];
-  if (contactUrl) inlineKeyboard.push([{ text: '📩 Nhắn Telegram khách hàng', url: contactUrl }]);
-  if (!terminal) {
-    if (!processing) inlineKeyboard.push([{ text: '✅ Tiếp nhận', callback_data: callbackData('receive') }]);
-    if (processing && employeeUrl) {
-      inlineKeyboard.push([{ text: '👤 Mở đơn riêng', url: employeeUrl }]);
-      inlineKeyboard.push([{ text: '✅ Done — Hoàn thành đơn', callback_data: callbackData('done') }]);
-    } else if (processing && employeeMode) {
+  const inlineKeyboard = [];
+  if (processing && !terminal) {
+    inlineKeyboard.push([
+      { text: '🙈 Ẩn thông tin', callback_data: callbackData('hide') },
+      { text: '👁 Hiện thông tin', callback_data: callbackData('show') }
+    ]);
+    if (employeeUrl) inlineKeyboard.push([{ text: '👤 Mở đơn riêng', url: employeeUrl }]);
+    if (employeeMode) {
       inlineKeyboard.push([{ text: '✅ Done — Hoàn thành đơn', callback_data: callbackData('done') }]);
     } else {
       inlineKeyboard.push([
@@ -511,6 +509,14 @@ function orderInlineKeyboard(orderType, orderId, detailsHidden = false, processi
         { text: '✅ Done kèo', callback_data: callbackData('done') }
       ]);
     }
+    inlineKeyboard.push([{ text: '▶️ Tiếp tục theo dõi', callback_data: callbackData('track') }]);
+    if (contactUrl) inlineKeyboard.push([{ text: '📩 Nhắn Telegram khách hàng', url: contactUrl }]);
+  } else {
+    inlineKeyboard.push([
+      { text: detailsHidden ? '👁 Hiện thông tin' : '🙈 Ẩn thông tin', callback_data: callbackData(detailsHidden ? 'show' : 'hide') }
+    ]);
+    if (contactUrl) inlineKeyboard.push([{ text: '📩 Nhắn Telegram khách hàng', url: contactUrl }]);
+    if (!terminal) inlineKeyboard.push([{ text: '✅ Tiếp nhận', callback_data: callbackData('receive') }]);
   }
   return {
     inline_keyboard: inlineKeyboard
@@ -1577,12 +1583,12 @@ bot.action(/^offer:([a-f0-9]{12})$/i, async ctx => {
   }
 });
 
-bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a-f0-9]{12}))?$/i, async (ctx) => {
+bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done|track):([^:]+)(?::([a-f0-9]{12}))?$/i, async (ctx) => {
   const employee = ctx.state.employee;
   const admin = isAdmin(ctx.from.id);
 
   const [, orderType, action, orderId, startKey] = ctx.match;
-  if (!admin && (!employee || orderType !== 'ord' || !['hide', 'show', 'receive', 'claim', 'done'].includes(action))) {
+  if (!admin && (!employee || orderType !== 'ord' || !['hide', 'show', 'receive', 'claim', 'done', 'track'].includes(action))) {
     return ctx.answerCbQuery('⛔ Nhân viên chỉ thao tác với đơn được giao cho mình.');
   }
   const telegramMessage = ctx.callbackQuery.message;
@@ -1616,6 +1622,44 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
       'Ghi chú này sẽ hiển thị với khách trong mục “Ghi chú từ hệ thống” (5–1.000 ký tự).',
       { parse_mode: 'HTML' }
     );
+  }
+
+  if (action === 'track') {
+    if (!startKey) return ctx.answerCbQuery('Không tìm thấy liên kết theo dõi đơn.');
+    try {
+      const result = await callApi('/api/telegram/order-offer', {
+        startKey,
+        telegramId: String(ctx.from.id)
+      });
+      if (!result || !result.success || !result.data) {
+        return ctx.answerCbQuery(String(result && result.error || 'Không thể tải trạng thái đơn.').slice(0, 180));
+      }
+      const offer = result.data;
+      const currentStatus = String(offer.status || '').toLowerCase();
+      const isTerminal = ['completed', 'cancelled', 'rejected', 'expired', 'published'].includes(currentStatus);
+      const refreshedText = renderTelegramOrderText(offer.messageText, {
+        detailsHidden,
+        parseMarkup: true
+      });
+      await ctx.editMessageText(refreshedText, {
+        parse_mode: 'HTML',
+        reply_markup: orderInlineKeyboard(
+          offer.orderType,
+          offer.orderId,
+          detailsHidden,
+          currentStatus === 'processing',
+          isTerminal,
+          '',
+          startKey,
+          false,
+          telegramCustomerContactUrl(offer.customerPhone)
+        )
+      });
+      return ctx.answerCbQuery('Đã cập nhật trạng thái theo dõi đơn.');
+    } catch (error) {
+      console.error(`[TG] Không thể tiếp tục theo dõi đơn ${orderId}:`, error.message);
+      return ctx.answerCbQuery('Không thể cập nhật trạng thái đơn lúc này.');
+    }
   }
 
   if (action === 'hide' || action === 'show') {
@@ -1842,23 +1886,10 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
     const finalStatus = orderType === 'pr' && completed
       ? 'Đã đăng bài'
       : completed ? 'Đã hoàn thành' : 'Đã hủy và hoàn tiền';
-    let updatedText = renderTelegramOrderText(messageText, {
+    const updatedText = renderTelegramOrderText(messageText, {
       detailsHidden,
       statusLabel: finalStatus
     });
-    if (employee && result.data && result.data.commission) {
-      const commission = result.data.commission;
-      updatedText += `\n💵 Hoa hồng ${Number(commission.rateBps) / 100}%: <b>+${fmtMoney(commission.amount)}</b>`;
-      try {
-        await ctx.telegram.sendMessage(
-          ctx.from.id,
-          `✅ Đơn <code>${escapeTelegramHtml(orderId)}</code> đã hoàn thành. Hoa hồng +<b>${fmtMoney(commission.amount)}</b> đã vào ví khả dụng.`,
-          { parse_mode: 'HTML' }
-        );
-      } catch (messageError) {
-        console.warn(`[TG] Không thể gửi tin hoàn tất riêng cho ${employee.username}:`, messageError.message);
-      }
-    }
     await ctx.editMessageText(updatedText, {
       parse_mode: 'HTML',
       reply_markup: { inline_keyboard: [] }
@@ -1874,9 +1905,6 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
               : `${completed ? '✅' : '❌'} ${finalStatus} · Admin ${ctx.from.username ? '@' + ctx.from.username : ctx.from.id}`,
             parseMarkup: true
           });
-          if (result.data && result.data.commission) {
-            groupText += `\n💵 Hoa hồng: <b>+${fmtMoney(result.data.commission.amount)}</b>`;
-          }
           await ctx.telegram.editMessageText(
             groupResult.data.chatId,
             Number(groupResult.data.messageId),
@@ -6787,16 +6815,24 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
                 ? Math.min(Math.max(requestedLimit, 1), maxOrderHistory)
                 : maxOrderHistory;
         const planFilter = orderType === 'optimizer'
-            ? "AND plan IN ('basic', 'advanced', 'pro')"
+            ? "AND order_row.plan IN ('basic', 'advanced', 'pro')"
             : '';
         if (orderType === 'optimizer') {
             const { rows } = await pool.query(
-                `SELECT order_code, key, plan, plan_name, amount, status, created_at, system_note,
-                        customer_phone, remote_tool, remote_id
-                 FROM orders
-                 WHERE LOWER(customer_username) = LOWER($1)
+                `WITH order_numbers AS (
+                    SELECT order_code,
+                           ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
+                    FROM public.orders
+                 )
+                 SELECT order_numbers.order_number, order_row.order_code, order_row.key,
+                        order_row.plan, order_row.plan_name, order_row.amount, order_row.status,
+                        order_row.created_at, order_row.system_note, order_row.customer_phone,
+                        order_row.remote_tool, order_row.remote_id
+                 FROM public.orders AS order_row
+                 LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
+                 WHERE LOWER(COALESCE(NULLIF(order_row.customer_username, ''), NULLIF(order_row.username, ''))) = LOWER($1)
                  ${planFilter}
-                 ORDER BY created_at DESC
+                 ORDER BY order_row.created_at DESC, order_row.order_code DESC
                  LIMIT $2`,
                 [req.username, limit]
             );
@@ -6804,6 +6840,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
                 success: true,
                 data: rows.map(order => ({
                     orderCode: order.order_code,
+                    displayCode: String(order.order_number || order.order_code || ''),
                     plan: order.plan,
                     key: order.key || '',
                     planName: order.plan_name,
@@ -6832,7 +6869,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
                         order_row.customer_phone, order_row.remote_tool, order_row.remote_id
                  FROM public.orders AS order_row
                  LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
-                 WHERE LOWER(order_row.customer_username) = LOWER($1)
+                 WHERE LOWER(COALESCE(NULLIF(order_row.customer_username, ''), NULLIF(order_row.username, ''))) = LOWER($1)
                  ORDER BY order_row.created_at DESC, order_row.order_code DESC
                  LIMIT $2`,
                 [req.username, limit]
@@ -6896,7 +6933,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
 
         accountOrders.rows.forEach(order => addOrder({
             orderCode: String(order.order_code || ''),
-            displayCode: String(order.order_code || ''),
+            displayCode: String(order.order_number || order.order_code || ''),
             key: order.key || '',
             canViewDetails: Boolean(order.key),
             systemNote: order.system_note || '',
@@ -6915,7 +6952,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
 
         tiktokOrders.rows.forEach(order => addOrder({
             orderCode: String(order.order_code || ''),
-            displayCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
             planName: order.channel_title || 'Kênh TikTok',
             amount: Number(order.price_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
@@ -6931,7 +6968,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
 
         pressOrders.rows.forEach(order => addOrder({
             orderCode: String(order.order_code || ''),
-            displayCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
             planName: [order.publication_name, order.title].filter(Boolean).join(' · ') || 'Dịch vụ lên báo',
             amount: Number(order.price_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
@@ -6945,7 +6982,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
 
         smmOrders.rows.forEach(order => addOrder({
             orderCode: String(order.order_code || ''),
-            displayCode: String(order.order_code || ''),
+            displayCode: String(order.id || order.order_code || ''),
             planName: [order.platform, order.service_name].filter(Boolean).join(' · ') || 'Đơn tăng tương tác',
             amount: Number(order.charge_vnd) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
@@ -6961,7 +6998,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
 
         autoMxhOrders.rows.forEach(order => addOrder({
             orderCode: `AX-${order.id}`,
-            displayCode: `AX-${order.id}`,
+            displayCode: String(order.id),
             planName: [order.product_name, order.variant_name].filter(Boolean).join(' — ') || 'Đơn API AutoMXH',
             amount: Number(order.amount) || 0,
             status: order.refunded_at ? 'refunded' : order.status,
@@ -6989,6 +7026,8 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
                     (linkedAutoMxhId && (source.includes('automxh') || productId.startsWith('automxh-')) ? `AX-${linkedAutoMxhId}` : '') ||
                     `PUR-${index + 1}`
                 );
+                const isAutoMxhPurchase = source.includes('automxh') || productId.startsWith('automxh-');
+                const autoMxhDisplayId = linkedAutoMxhId || (orderCode.match(/^AX-(\d+)$/i) || [])[1] || '';
                 const isTyonShopPurchase = source.includes('tyon-shop') || source.includes('tyon_shop') || productId.startsWith('tyon-shop');
                 const purchaseKey = String(purchase.key || purchase.licenseKey || purchase.license_key || '');
                 const isVibeCodePurchase = /vibe[\s_-]*code|^VC[-_]/i.test(
@@ -7004,7 +7043,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
                     : orderCode;
                 addOrder({
                     orderCode,
-                    displayCode,
+                    displayCode: isAutoMxhPurchase && autoMxhDisplayId ? autoMxhDisplayId : displayCode,
                     key: purchaseKey,
                     canViewDetails: Boolean(purchaseKey) || isTyonShopPurchase || isVibeCodePurchase,
                     planName: purchase.productName || purchase.planName || 'Mua hàng',
