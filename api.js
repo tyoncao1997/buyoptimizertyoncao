@@ -15,6 +15,7 @@ const net = require('net');
 const https = require('https');
 const crypto = require('crypto');
 const tls = require('tls');
+const { monitorEventLoopDelay } = require('perf_hooks');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
@@ -30,8 +31,8 @@ const {
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
 
-// Keep the security-critical helpers in this entry point. The production
-// deployment runs api.js from a source bundle that may not include lib/.
+// Keep the security-critical helpers in this entry point so production can run
+// as a single-file API deployment without importing modules from lib/.
 // Versioned AES-256-GCM ciphertext remains compatible with the existing
 // partner-encryption migration and stored records.
 const CIPHERTEXT_VERSION_PREFIX = 'v2:';
@@ -145,6 +146,15 @@ function encryptWithKey(value, key, versioned) {
 
 function encryptPartnerApiKey(value) {
     return encryptWithKey(value, getCurrentEncryptionKey(), true);
+}
+
+function encryptLegacyPartnerApiKey(value, explicitLegacySecret) {
+    const secret = String(explicitLegacySecret || '').trim();
+    if (!secret) throw new Error('An explicit legacy secret is required for rollback encryption.');
+    if (isPlaceholderSecret(secret)) {
+        throw new Error('The legacy encryption secret must not be a template or placeholder value.');
+    }
+    return encryptWithKey(value, deriveEncryptionKey(secret), false);
 }
 
 function decryptWithKey(record, encryptedPayload, key) {
@@ -2371,13 +2381,56 @@ function getPostgresConnectionOptions(connectionString) {
     return { connectionString: parsedUrl.toString(), ssl };
 }
 
-const pool = new Pool({
-    ...getPostgresConnectionOptions(process.env.DATABASE_URL),
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+function readBoundedIntegerEnvironmentVariable(name, fallback, minimum, maximum) {
+    const rawValue = String(process.env[name] == null ? '' : process.env[name]).trim();
+    if (!rawValue) return fallback;
+    if (!/^\d+$/.test(rawValue)) {
+        throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
+    }
+    const value = Number(rawValue);
+    if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+        throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
+    }
+    return value;
+}
+
+// Pool limits are per process. Set them from the shared PostgreSQL connection
+// budget: instance count * (API_DB_POOL_MAX + EMAIL_LOG_DB_POOL_MAX), plus workers.
+// Defaults preserve the previous 10 API + 5 email-log clients per instance.
+const POSTGRES_POOL_SETTINGS = Object.freeze({
+    apiMax: readBoundedIntegerEnvironmentVariable('API_DB_POOL_MAX', 10, 1, 100),
+    emailLogMax: readBoundedIntegerEnvironmentVariable('EMAIL_LOG_DB_POOL_MAX', 5, 1, 50),
+    idleTimeoutMillis: readBoundedIntegerEnvironmentVariable('DB_POOL_IDLE_TIMEOUT_MS', 30000, 0, 600000),
+    connectionTimeoutMillis: readBoundedIntegerEnvironmentVariable('DB_CONNECT_TIMEOUT_MS', 10000, 1, 120000),
+    queryTimeout: readBoundedIntegerEnvironmentVariable('DB_QUERY_TIMEOUT_MS', 0, 0, 3600000),
+    statementTimeout: readBoundedIntegerEnvironmentVariable('DB_STATEMENT_TIMEOUT_MS', 0, 0, 3600000),
+    lockTimeout: readBoundedIntegerEnvironmentVariable('DB_LOCK_TIMEOUT_MS', 0, 0, 600000),
+    idleTransactionTimeout: readBoundedIntegerEnvironmentVariable('DB_IDLE_TRANSACTION_TIMEOUT_MS', 0, 0, 3600000),
+    maxLifetimeSeconds: readBoundedIntegerEnvironmentVariable('DB_MAX_LIFETIME_SECONDS', 0, 0, 86400)
 });
-pool.on('error', (err) => console.error('❌ Pool error:', err.message));
+
+function createPostgresPoolConfig(connectionString, max, applicationName) {
+    const config = {
+        ...getPostgresConnectionOptions(connectionString),
+        max,
+        idleTimeoutMillis: POSTGRES_POOL_SETTINGS.idleTimeoutMillis,
+        connectionTimeoutMillis: POSTGRES_POOL_SETTINGS.connectionTimeoutMillis,
+        application_name: applicationName
+    };
+    if (POSTGRES_POOL_SETTINGS.queryTimeout > 0) config.query_timeout = POSTGRES_POOL_SETTINGS.queryTimeout;
+    if (POSTGRES_POOL_SETTINGS.statementTimeout > 0) config.statement_timeout = POSTGRES_POOL_SETTINGS.statementTimeout;
+    if (POSTGRES_POOL_SETTINGS.lockTimeout > 0) config.lock_timeout = POSTGRES_POOL_SETTINGS.lockTimeout;
+    if (POSTGRES_POOL_SETTINGS.idleTransactionTimeout > 0) {
+        config.idle_in_transaction_session_timeout = POSTGRES_POOL_SETTINGS.idleTransactionTimeout;
+    }
+    if (POSTGRES_POOL_SETTINGS.maxLifetimeSeconds > 0) {
+        config.maxLifetimeSeconds = POSTGRES_POOL_SETTINGS.maxLifetimeSeconds;
+    }
+    return config;
+}
+
+const pool = new Pool(createPostgresPoolConfig(process.env.DATABASE_URL, POSTGRES_POOL_SETTINGS.apiMax, 'tyoncao-api'));
+pool.on('error', (err) => console.error('[DB_POOL] api idle-client error:', err.code || err.name || 'Error'));
 
 async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messageId, errorMessage) {
     const normalizedCode = String(orderCode || '').trim().slice(0, 100);
@@ -2404,13 +2457,12 @@ async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messa
     );
 }
 
-const emailLogPool = new Pool({
-    ...getPostgresConnectionOptions(process.env.EMAIL_LOG_DATABASE_URL || process.env.DATABASE_URL),
-    max: 5,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
-});
-emailLogPool.on('error', (err) => console.error('❌ Email Log Pool error:', err.message));
+const emailLogPool = new Pool(createPostgresPoolConfig(
+    process.env.EMAIL_LOG_DATABASE_URL || process.env.DATABASE_URL,
+    POSTGRES_POOL_SETTINGS.emailLogMax,
+    'tyoncao-email-log'
+));
+emailLogPool.on('error', (err) => console.error('[DB_POOL] email-log idle-client error:', err.code || err.name || 'Error'));
 
 const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
 const GOOGLE_CLIENT_SECRET = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
@@ -2456,10 +2508,35 @@ const s3Client = new S3Client({
     },
 });
 
-async function streamToBuffer(stream) {
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    return Buffer.concat(chunks);
+function pipeReadableResponse(readable, res, onError) {
+    if (!readable || typeof readable.pipe !== 'function') {
+        throw new TypeError('Expected a readable response body.');
+    }
+    readable.once('error', error => {
+        if (typeof readable.destroy === 'function' && !readable.destroyed) readable.destroy();
+        try {
+            onError(error);
+        } catch (_) {
+            if (!res.destroyed) res.destroy(error);
+        }
+    });
+    res.once('close', () => {
+        if (!res.writableEnded && typeof readable.destroy === 'function' && !readable.destroyed) {
+            readable.destroy();
+        }
+    });
+    return readable.pipe(res);
+}
+
+async function findR2ProductObjectKey(productId) {
+    const prefix = `${productId}.`;
+    const { Contents = [] } = await s3Client.send(new ListObjectsV2Command({
+        Bucket: process.env.R2_BUCKET_NAME,
+        Prefix: prefix,
+        MaxKeys: 1
+    }));
+    const match = Contents.find(item => typeof item.Key === 'string' && item.Key.startsWith(prefix));
+    return match ? match.Key : null;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -2774,6 +2851,15 @@ function hashRegistrationIp(ipAddress) {
     const ip = String(ipAddress || '').trim().toLowerCase();
     if (!ip) throw new Error('Không xác định được IP đăng ký.');
     return crypto.createHmac('sha256', JWT_SECRET).update(ip, 'utf8').digest('hex');
+}
+
+function hashLogIdentifier(value) {
+    const normalizedValue = String(value || '').trim().toLowerCase();
+    if (!normalizedValue) return 'unknown';
+    return crypto.createHmac('sha256', JWT_SECRET)
+        .update(normalizedValue, 'utf8')
+        .digest('hex')
+        .slice(0, 24);
 }
 
 function timingSafeHashEquals(left, right) {
@@ -4349,11 +4435,11 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
                 throw new Error(errData.error?.message || 'Gmail API error');
             }
 
-            console.log(` [Email] Đã gửi đến ${to}: ${subject} (Lần thử: ${attempt})`);
+            console.log(`[Email] Delivery succeeded recipientHash=${hashLogIdentifier(to)} attempt=${attempt}`);
             await writeEmailLogToDB(to, subject, 'SUCCESS');
             return true;
         } catch (error) {
-            console.error(`❌ [Email] Lỗi gửi (Lần ${attempt}/${retries}):`, error.message);
+            console.error(`[Email] Delivery failed attempt=${attempt}/${retries}:`, error && (error.code || error.name) || 'Error');
             if (attempt === retries) {
                 await writeEmailLogToDB(to, subject, 'FAILED', error.message);
                 return false;
@@ -4633,7 +4719,37 @@ const emailTemplates = {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', address => ipMatchesBlockList(address, trustedProxyIpBlockList));
+let apiShutdownStarted = false;
+
+function wrapRouteHandler(handler) {
+    if (Array.isArray(handler)) return handler.map(wrapRouteHandler);
+    if (typeof handler !== 'function' || handler.length === 4 ||
+        Object.prototype.toString.call(handler) !== '[object AsyncFunction]') {
+        return handler;
+    }
+
+    return function routeHandlerWithErrorForwarding(req, res, next) {
+        try {
+            const result = handler.call(this, req, res, next);
+            return result && typeof result.then === 'function'
+                ? Promise.resolve(result).catch(next)
+                : result;
+        } catch (error) {
+            return next(error);
+        }
+    };
+}
+
+for (const method of ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'all']) {
+    const registerRoute = app[method].bind(app);
+    app[method] = (routePath, ...handlers) => {
+        if (handlers.length === 0) return registerRoute(routePath);
+        return registerRoute(routePath, ...handlers.map(wrapRouteHandler));
+    };
+}
+
 const activeAdminIpBlocks = new Set();
 const API_METRIC_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
 const API_METRIC_ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
@@ -4642,6 +4758,87 @@ const API_METRIC_ALLOWED_STATUSES = new Set([
     410, 413, 415, 422, 423, 429, 500, 501, 502, 503, 504
 ]);
 const apiRequestMetrics = new Map();
+const eventLoopDelayHistogram = monitorEventLoopDelay({ resolution: 20 });
+const securityEventDedupe = new Map();
+const SECURITY_EVENT_DEDUPE_MS = 60 * 1000;
+const SECURITY_EVENT_DEDUPE_MAX_ENTRIES = 4096;
+
+function sanitizeSecurityEvidence(evidence) {
+    if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return {};
+    const safeEvidence = {};
+    for (const [key, value] of Object.entries(evidence).slice(0, 8)) {
+        if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(key) ||
+            /password|token|secret|authorization|cookie|email|username|body|payload|content|api.?key/i.test(key)) {
+            continue;
+        }
+        if (typeof value === 'boolean') safeEvidence[key] = value;
+        else if (typeof value === 'number' && Number.isFinite(value)) safeEvidence[key] = value;
+        else if (typeof value === 'string') safeEvidence[key] = value.replace(/[\r\n\0]/g, ' ').slice(0, 120);
+    }
+    return safeEvidence;
+}
+
+function recordSecurityEvent(req, {
+    category,
+    severity = 1,
+    reason,
+    evidence = {},
+    recommendedAction = 'Review the event and correlate it with surrounding API activity.',
+    responseStatus = null
+} = {}) {
+    try {
+        const now = Date.now();
+        const sourceAddress = getClientIp(req) || normalizeAdminIp(req.socket && req.socket.remoteAddress) || 'unknown';
+        const sourceIpHash = crypto.createHmac('sha256', JWT_SECRET)
+            .update(sourceAddress, 'utf8')
+            .digest('hex');
+        const requestPath = req && req.route && typeof req.route.path === 'string'
+            ? `${req.baseUrl || ''}${req.route.path}`
+            : `/${String(req && req.path || '').split('/').filter(Boolean).slice(0, 3).join('/')}`;
+        const method = String(req && req.method || 'OTHER').toUpperCase().slice(0, 10);
+        const safeCategory = /^[a-z][a-z0-9_]{1,63}$/.test(String(category || ''))
+            ? String(category)
+            : 'security_event';
+        const dedupeHash = crypto.createHmac('sha256', JWT_SECRET)
+            .update(`${safeCategory}\0${sourceIpHash}\0${method}\0${requestPath}`, 'utf8')
+            .digest('hex');
+        const previousAt = securityEventDedupe.get(dedupeHash);
+        if (Number.isFinite(previousAt) && now - previousAt < SECURITY_EVENT_DEDUPE_MS) return null;
+        securityEventDedupe.delete(dedupeHash);
+        securityEventDedupe.set(dedupeHash, now);
+        if (securityEventDedupe.size > SECURITY_EVENT_DEDUPE_MAX_ENTRIES) {
+            for (const [key, seenAt] of securityEventDedupe) {
+                if (now - seenAt >= SECURITY_EVENT_DEDUPE_MS) securityEventDedupe.delete(key);
+            }
+            while (securityEventDedupe.size > SECURITY_EVENT_DEDUPE_MAX_ENTRIES) {
+                securityEventDedupe.delete(securityEventDedupe.keys().next().value);
+            }
+        }
+
+        const event = {
+            eventId: crypto.randomUUID(),
+            timestamp: new Date(now).toISOString(),
+            category: safeCategory,
+            severity: Number.isInteger(severity) ? Math.max(0, Math.min(4, severity)) : 1,
+            source: {
+                ipHash: sourceIpHash,
+                method,
+                route: requestPath.slice(0, 180),
+                requestId: /^[a-f0-9]{32}$/i.test(String(req && req.requestId || '')) ? req.requestId : null
+            },
+            detectionReason: String(reason || 'Security rule triggered.').replace(/[\r\n\0]/g, ' ').slice(0, 240),
+            evidence: sanitizeSecurityEvidence(evidence),
+            recommendedAction: String(recommendedAction).replace(/[\r\n\0]/g, ' ').slice(0, 240),
+            responseStatus: Number.isInteger(responseStatus) ? responseStatus : null,
+            responseState: 'logged'
+        };
+        console.warn(`[SECURITY_EVENT] ${JSON.stringify(event)}`);
+        return event.eventId;
+    } catch (error) {
+        console.error('[SECURITY_EVENT] Event logging failed:', error && error.name || 'Error');
+        return null;
+    }
+}
 
 function normalizeApiMetricMethod(method) {
     const normalizedMethod = String(method || '').toUpperCase();
@@ -4764,6 +4961,16 @@ function createDistributedRateLimiter({ scope, maxRequests, windowMs, keyResolve
             res.set('RateLimit-Remaining', String(Math.max(0, maxRequests - hitCount)));
             res.set('RateLimit-Reset', String(retryAfterSeconds));
             if (hitCount > maxRequests) {
+                if (hitCount === maxRequests + 1) {
+                    recordSecurityEvent(req, {
+                        category: 'rate_limit_exceeded',
+                        severity: 2,
+                        reason: 'A distributed request limit was exceeded.',
+                        evidence: { scope, limit: maxRequests, hitCount, windowMs },
+                        recommendedAction: 'Review repeated usage and correlate with other authentication or abuse signals.',
+                        responseStatus: 429
+                    });
+                }
                 res.set('Retry-After', String(retryAfterSeconds));
                 res.set('Cache-Control', 'no-store');
                 return res.status(429).json({ success: false, error: message });
@@ -4827,6 +5034,11 @@ const distributedRegistrationEmailLimiter = createDistributedRateLimiter({
         ? req.body.email.trim().toLowerCase().slice(0, 254)
         : 'missing-email',
     message: 'Email đã vượt quá số lần yêu cầu hoặc kiểm tra OTP cho phép. Vui lòng thử lại sau 15 phút.'
+});
+const distributedTelegramOtpVerificationLimiter = createDistributedRateLimiter({
+    scope: 'telegram-otp-verify-ip', maxRequests: 10, windowMs: 15 * 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Quá nhiều lần xác minh Telegram. Vui lòng thử lại sau 15 phút.'
 });
 const distributedPasswordChangeLimiter = createDistributedRateLimiter({
     scope: 'password-change-account', maxRequests: 5, windowMs: 15 * 60 * 1000,
@@ -4967,8 +5179,23 @@ app.use(cors({
 }));
 
 app.use((req, res, next) => {
+    if (!apiShutdownStarted || req.path === '/health/live' || req.path === '/health/ready') return next();
+    res.set('Connection', 'close');
+    res.set('Retry-After', '5');
+    return res.status(503).json({ success: false, error: 'API server is shutting down.' });
+});
+
+app.use((req, res, next) => {
     const requestIp = getClientIp(req);
     if (requestIp && activeAdminIpBlocks.has(requestIp)) {
+        recordSecurityEvent(req, {
+            category: 'blocked_source_request',
+            severity: 2,
+            reason: 'A request was rejected by the administrator-managed IP deny list.',
+            evidence: { decision: 'denied_by_admin_ip_policy' },
+            recommendedAction: 'Review the block decision if the requester reports a false positive.',
+            responseStatus: 403
+        });
         return res.status(403).json({ success: false, error: 'Địa chỉ IP này đã bị chặn bởi quản trị viên.' });
     }
     return next();
@@ -5002,6 +5229,11 @@ async function requireUserSession(req, res, next) {
     try {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            recordSecurityEvent(req, {
+                category: 'user_authentication_failure', severity: 1,
+                reason: 'A protected user route received no bearer session token.',
+                evidence: { decision: 'missing_bearer_token' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Chưa đăng nhập', code: 'NO_TOKEN' });
         }
         const token = authHeader.substring(7);
@@ -5014,6 +5246,11 @@ async function requireUserSession(req, res, next) {
         `, [tokenHash, token]);
 
         if (rows.length === 0) {
+            recordSecurityEvent(req, {
+                category: 'user_authentication_failure', severity: 1,
+                reason: 'The supplied user session token did not match an active session.',
+                evidence: { decision: 'unknown_session' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Phiên không hợp lệ', code: 'INVALID_TOKEN' });
         }
         const session = rows[0];
@@ -5026,11 +5263,21 @@ async function requireUserSession(req, res, next) {
             !Number.isFinite(expiresAt) || createdAt > now || lastActivity > now + 5 * 60 * 1000 ||
             now >= expiresAt) {
             await pool.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
+            recordSecurityEvent(req, {
+                category: 'user_session_rejected', severity: 1,
+                reason: 'The supplied session failed expiration or timestamp validation.',
+                evidence: { decision: 'invalid_session_lifetime' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Phiên đã hết hạn hoặc không hợp lệ.', code: 'ABSOLUTE_TIMEOUT' });
         }
         const isRememberedSession = expiresAt - createdAt > 2 * 24 * 60 * 60 * 1000;
 
         if (!isRememberedSession && (now - lastActivity > SESSION_IDLE_TIMEOUT_MS)) {
+            recordSecurityEvent(req, {
+                category: 'user_session_rejected', severity: 1,
+                reason: 'The user session exceeded its idle timeout.',
+                evidence: { decision: 'idle_timeout' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Phiên đã hết hạn do không hoạt động quá 60 phút.', code: 'IDLE_TIMEOUT' });
         }
         if (session.token === token) {
@@ -5057,6 +5304,11 @@ async function requireAuthOnly(req, res, next) {
     try {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            recordSecurityEvent(req, {
+                category: 'user_authentication_failure', severity: 1,
+                reason: 'A protected user route received no bearer session token.',
+                evidence: { decision: 'missing_bearer_token' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Chưa đăng nhập', code: 'NO_TOKEN' });
         }
         const token = authHeader.substring(7);
@@ -5070,6 +5322,11 @@ async function requireAuthOnly(req, res, next) {
         `, [tokenHash, token]);
 
         if (rows.length === 0) {
+            recordSecurityEvent(req, {
+                category: 'user_authentication_failure', severity: 1,
+                reason: 'The supplied user session token did not match an active session.',
+                evidence: { decision: 'unknown_session' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Phiên không hợp lệ', code: 'INVALID_TOKEN' });
         }
         
@@ -5083,6 +5340,11 @@ async function requireAuthOnly(req, res, next) {
             !Number.isFinite(lastActivity) || createdAt > now ||
             lastActivity > now + 5 * 60 * 1000 || now >= expiresAt) {
             await pool.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
+            recordSecurityEvent(req, {
+                category: 'user_session_rejected', severity: 1,
+                reason: 'The supplied session failed expiration or timestamp validation.',
+                evidence: { decision: 'invalid_session_lifetime' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Phiên đã hết hạn hoặc không hợp lệ.', code: 'ABSOLUTE_TIMEOUT' });
         }
         if (session.token === token) {
@@ -5142,13 +5404,24 @@ async function issueAdminToken(payload, expiresIn) {
 
 async function requireAdminToken(req, res, next) {
     let token;
+    const reportAdminAuthFailure = (decision, responseStatus, severity = 2, category = 'admin_authentication_failure') =>
+        recordSecurityEvent(req, {
+            category,
+            severity,
+            reason: 'Administrative authentication or authorization was rejected.',
+            evidence: { decision },
+            recommendedAction: 'Review repeated administrative access failures and correlate with login activity.',
+            responseStatus
+        });
     try {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            reportAdminAuthFailure('missing_bearer_token', 401);
             return res.status(401).json({ error: 'Từ chối truy cập: Thiếu token' });
         }
         token = authHeader.substring(7);
     } catch {
+        reportAdminAuthFailure('malformed_auth_header', 401);
         return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
     }
 
@@ -5156,6 +5429,7 @@ async function requireAdminToken(req, res, next) {
     try {
         untrustedClaims = jwt.decode(token);
     } catch {
+        reportAdminAuthFailure('undecodable_token', 401);
         return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
     }
     if (untrustedClaims && untrustedClaims.method === 'telegram-internal') {
@@ -5168,6 +5442,7 @@ async function requireAdminToken(req, res, next) {
                 clockTolerance: 5
             });
         } catch {
+            reportAdminAuthFailure('invalid_internal_token', 401);
             return res.status(401).json({ error: 'Token nội bộ không hợp lệ hoặc đã hết hạn.' });
         }
 
@@ -5182,6 +5457,7 @@ async function requireAdminToken(req, res, next) {
             internalClaims.scope !== expectedScope ||
             !isAllowedTelegramInternalRoute(req.method, req.path) ||
             !hasValidLifetime) {
+            reportAdminAuthFailure('internal_token_scope_or_claims_rejected', 403, 3, 'internal_authorization_failure');
             return res.status(403).json({ error: 'Token nội bộ không có quyền cho thao tác này.' });
         }
 
@@ -5196,6 +5472,7 @@ async function requireAdminToken(req, res, next) {
                 [internalClaims.jti, internalClaims.exp]
             );
             if (!rows.length) {
+                reportAdminAuthFailure('internal_token_replay', 401, 3, 'replay_attempt');
                 return res.status(401).json({ error: 'Token nội bộ đã được sử dụng.' });
             }
             req.admin = internalClaims;
@@ -5214,10 +5491,15 @@ async function requireAdminToken(req, res, next) {
             audience: ADMIN_JWT_AUDIENCE
         });
     } catch {
+        reportAdminAuthFailure('invalid_or_expired_admin_token', 401);
         return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
     }
-    if (decoded.role !== 'admin') return res.status(403).json({ error: 'Không có quyền admin' });
+    if (decoded.role !== 'admin') {
+        reportAdminAuthFailure('admin_role_required', 403, 3, 'admin_authorization_failure');
+        return res.status(403).json({ error: 'Không có quyền admin' });
+    }
     if (typeof decoded.jti !== 'string' || !/^[a-f0-9]{48}$/i.test(decoded.jti)) {
+        reportAdminAuthFailure('invalid_admin_session_id', 401);
         return res.status(401).json({ error: 'Phiên quản trị không hợp lệ hoặc đã bị thu hồi.' });
     }
     try {
@@ -5228,6 +5510,7 @@ async function requireAdminToken(req, res, next) {
             [decoded.jti, String(decoded.username || '')]
         );
         if (!rows.length) {
+            reportAdminAuthFailure('revoked_or_unknown_admin_session', 401);
             return res.status(401).json({ error: 'Phiên quản trị không hợp lệ hoặc đã bị thu hồi.' });
         }
         req.admin = decoded;
@@ -5249,7 +5532,7 @@ function requireTelegramInternalBot(req, res, next) {
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 21: TELEGRAM WEBHOOK
    ═══════════════════════════════════════════════════════════════════════════ */
-app.post('/api/verify-telegram-otp', async (req, res) => {
+app.post('/api/verify-telegram-otp', distributedTelegramOtpVerificationLimiter, async (req, res) => {
     try {
         const { otp } = req.body;
         if (!otp) return res.status(400).json({ success: false, error: 'Thiếu mã OTP' });
@@ -5304,9 +5587,21 @@ app.post('/api/admin/google-login', loginLimiter, distributedAdminLoginIpLimiter
         const payload = ticket.getPayload();
         const email = (payload.email || '').toLowerCase();
 
-        if (!payload.email_verified) return res.status(401).json({ success: false, error: 'Email chưa xác thực' });
+        if (!payload.email_verified) {
+            recordSecurityEvent(req, {
+                category: 'admin_authentication_failure', severity: 2,
+                reason: 'The Google identity provider returned an unverified email claim.',
+                evidence: { flow: 'google', decision: 'email_unverified' }, responseStatus: 401
+            });
+            return res.status(401).json({ success: false, error: 'Email chưa xác thực' });
+        }
         if (!ALLOWED_ADMIN_EMAILS.includes(email)) {
-            console.warn(`🚫 [Admin] Từ chối email: ${email}`);
+            recordSecurityEvent(req, {
+                category: 'admin_authorization_failure', severity: 2,
+                reason: 'A verified Google account is not on the administrator allowlist.',
+                evidence: { flow: 'google', decision: 'email_not_allowlisted' }, responseStatus: 403
+            });
+            console.warn('[SECURITY] Rejected a Google identity that is not authorized for administrator access.');
             return res.status(403).json({ success: false, error: `Email ${email} không có quyền admin` });
         }
 
@@ -5314,10 +5609,15 @@ app.post('/api/admin/google-login', loginLimiter, distributedAdminLoginIpLimiter
             { username: email, email, name: payload.name, picture: payload.picture, role: 'admin', method: 'google' },
             '8h'
         );
-        console.log(`✅ [Admin Login] ${email}`);
+        console.log('[AUTH] Administrator authenticated using Google.');
         res.json({ success: true, token, email });
     } catch (err) {
-        console.error('❌ Google login error:', err.message);
+        recordSecurityEvent(req, {
+            category: 'admin_authentication_failure', severity: 2,
+            reason: 'Google administrator authentication could not be completed.',
+            evidence: { flow: 'google', decision: 'provider_verification_failed' }, responseStatus: 401
+        });
+        console.error('Google administrator authentication failed:', err && err.name || 'Error');
         res.status(401).json({ success: false, error: 'Xác thực Google thất bại' });
     }
 });
@@ -5327,7 +5627,13 @@ app.post('/api/admin/login', loginLimiter, distributedAdminLoginIpLimiter, distr
         const { username, password } = req.body;
         if (!username || !password) return res.status(400).json({ error: 'Thiếu thông tin đăng nhập' });
         if (!verifyAdmin(username, password)) {
-            console.log(`🚫 [Login Failed] IP=${getClientIp(req)}`);
+            recordSecurityEvent(req, {
+                category: 'admin_authentication_failure', severity: 2,
+                reason: 'Administrator password authentication failed.',
+                evidence: { flow: 'password', usernameMatched: String(username).trim() === ADMIN_USERNAME },
+                recommendedAction: 'Review repeated administrator password failures and verify account access.',
+                responseStatus: 401
+            });
             await recordAdminActivityAfterChange(
                 ADMIN_USERNAME,
                 getClientIp(req),
@@ -5350,7 +5656,7 @@ app.post('/api/admin/login', loginLimiter, distributedAdminLoginIpLimiter, distr
             ADMIN_USERNAME,
             { method: 'password' }
         );
-        console.log(`✅ [Login Success] admin="${username}"`);
+        console.log('[AUTH] Administrator authenticated using password.');
         res.json({ success: true, token, expiresIn: JWT_EXPIRES_IN });
     } catch {
         res.status(500).json({ error: 'Lỗi server' });
@@ -5416,10 +5722,20 @@ app.post('/api/admin/google-token', loginLimiter, distributedAdminLoginIpLimiter
         const email = (userData.email || '').toLowerCase();
 
         if (!userData.verified_email) {
+            recordSecurityEvent(req, {
+                category: 'admin_authentication_failure', severity: 2,
+                reason: 'The Google identity provider returned an unverified email claim.',
+                evidence: { flow: 'google_redirect', decision: 'email_unverified' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Email chưa xác thực' });
         }
         if (!ALLOWED_ADMIN_EMAILS.includes(email)) {
-            console.warn(`🚫 [Admin] Từ chối email: ${email}`);
+            recordSecurityEvent(req, {
+                category: 'admin_authorization_failure', severity: 2,
+                reason: 'A verified Google account is not on the administrator allowlist.',
+                evidence: { flow: 'google_redirect', decision: 'email_not_allowlisted' }, responseStatus: 403
+            });
+            console.warn('[SECURITY] Rejected a Google identity that is not authorized for administrator access.');
             return res.status(403).json({ success: false, error: `Email ${email} không có quyền admin` });
         }
 
@@ -5428,10 +5744,10 @@ app.post('/api/admin/google-token', loginLimiter, distributedAdminLoginIpLimiter
             '8h'
         );
 
-        console.log(`✅ [Admin Login Redirect] ${email}`);
+        console.log('[AUTH] Administrator authenticated using Google redirect.');
         res.json({ success: true, token, email });
     } catch (err) {
-        console.error('❌ Lỗi đổi token Google:', err);
+        console.error('Google OAuth token exchange failed:', err && (err.code || err.name) || 'Error');
         res.status(500).json({ success: false, error: 'Lỗi server' });
     }
 });
@@ -8748,11 +9064,17 @@ app.get('/api/admin/press/orders/:orderId/document', requireAdminToken, async (r
             Key: rows[0].docx_object_key
         }));
         if (!object.Body) return res.status(404).json({ success: false, error: 'Không tìm thấy tệp DOCX.' });
-        const buffer = await streamToBuffer(object.Body);
         const filename = String(rows[0].docx_filename || 'press-release.docx').replace(/[\r\n"\\]/g, '_');
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
         res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
-        return res.send(buffer);
+        if (Number.isSafeInteger(object.ContentLength) && object.ContentLength >= 0) {
+            res.setHeader('Content-Length', String(object.ContentLength));
+        }
+        return pipeReadableResponse(object.Body, res, error => {
+            console.error('DOCX response stream failed:', error && (error.code || error.name) || 'Error');
+            if (!res.headersSent) return res.status(500).json({ success: false, error: 'Không thể tải DOCX đơn báo chí.' });
+            return res.destroy(error);
+        });
     } catch (error) {
         console.error('Không thể tải DOCX đơn báo chí:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tải DOCX đơn báo chí.' });
@@ -9437,7 +9759,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
             try { await client.query('ROLLBACK'); } catch (_) {}
         }
         console.error('❌ [ADMIN CONFIRM] Error:', err);
-        return res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        return res.status(500).json({ success: false, error: 'L\u1ed7i server' });
     } finally {
         if (client) client.release();
     }
@@ -11398,11 +11720,23 @@ async function handleSePayWebhook(req, res) {
         }
         const timestampMs = timestamp.length === 10 ? Number(timestamp) * 1000 : Number(timestamp);
         if (!Number.isFinite(timestampMs) || Math.abs(Date.now() - timestampMs) > 300000) {
+            recordSecurityEvent(req, {
+                category: 'webhook_replay_rejected', severity: 2,
+                reason: 'A payment webhook timestamp was outside the accepted replay window.',
+                evidence: { decision: 'stale_or_invalid_timestamp' }, responseStatus: 401
+            });
             return res.status(401).json({ success: false, error: 'Webhook đã quá thời hạn xác thực.' });
         }
         const rawBody = req.body.toString('utf8');
         const expected = crypto.createHmac('sha256', SEPAY_WEBHOOK_SECRET).update(`${timestamp}.${rawBody}`).digest('hex');
-        if (!safeCompareToken(signature, expected)) return res.status(401).json({ success: false, error: 'Chữ ký webhook không hợp lệ.' });
+        if (!safeCompareToken(signature, expected)) {
+            recordSecurityEvent(req, {
+                category: 'webhook_authentication_failure', severity: 2,
+                reason: 'A payment webhook failed HMAC signature verification.',
+                evidence: { decision: 'invalid_hmac_signature' }, responseStatus: 401
+            });
+            return res.status(401).json({ success: false, error: 'Chữ ký webhook không hợp lệ.' });
+        }
 
         const data = JSON.parse(rawBody);
         if (String(data.transferType || '').toLowerCase() !== 'in') return res.status(200).json({ success: true });
@@ -11448,9 +11782,28 @@ async function handleSePayWebhook(req, res) {
                 await client.query('COMMIT');
                 return res.status(200).json({ success: true });
             }
-            const received = Number(order.paid_amount || 0) + amount;
-            const status = received >= Number(order.amount) ? 'paid' : 'underpaid';
-            const note = status === 'underpaid' ? `Thanh toán thiếu: cần ${Number(order.amount)}đ, đã nhận ${received}đ` : order.note || '';
+            const expectedAmount = Number(order.amount);
+            const previouslyReceived = Number(order.paid_amount || 0);
+            const received = previouslyReceived + amount;
+            if (!Number.isSafeInteger(expectedAmount) || expectedAmount <= 0 ||
+                !Number.isSafeInteger(previouslyReceived) || previouslyReceived < 0 ||
+                !Number.isSafeInteger(received)) {
+                await client.query(
+                    "UPDATE payment_events SET status = 'review' WHERE gateway = 'sepay' AND provider_transaction_id = $1",
+                    [transactionId]
+                );
+                await client.query('COMMIT');
+                console.warn(`SePay payment for ${order.order_code} requires review: unsafe order or cumulative payment amount.`);
+                return res.status(200).json({ success: true });
+            }
+
+            // Only an exact total is eligible for fulfillment. Both short and
+            // excess payments stay in the existing reviewable `underpaid`
+            // state so neither case can trigger the paid-order workflow.
+            const status = received === expectedAmount ? 'paid' : 'underpaid';
+            const note = status === 'underpaid'
+                ? `Thanh toán ${received < expectedAmount ? 'thiếu' : 'dư'}: cần ${expectedAmount}đ, đã nhận ${received}đ. Đơn cần admin đối soát trước khi xử lý.`
+                : order.note || '';
             await client.query(
                 "UPDATE orders SET status = $1, paid_at = CASE WHEN $1 = 'paid' THEN NOW() ELSE paid_at END, paid_amount = $2, transaction_id = $3, sepay_transaction_id = $3, note = $4 WHERE order_code = $5",
                 [status, received, transactionId, note, order.order_code]
@@ -11763,12 +12116,22 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
         const { pin, targetUsername, amount, note } = req.body;
         if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
 
-        const addAmount = parseInt(amount);
-        if (!targetUsername || !addAmount || addAmount <= 0) {
+        const amountText = typeof amount === 'string' ? amount.trim() : null;
+        const addAmount = typeof amount === 'number'
+            ? amount
+            : amountText && /^\d+$/.test(amountText)
+                ? Number(amountText)
+                : Number.NaN;
+        const adjustmentNote = typeof note === 'string' ? note.trim() : '';
+        if (typeof targetUsername !== 'string' || !targetUsername.trim() ||
+            !Number.isSafeInteger(addAmount) || addAmount <= 0) {
             return res.status(400).json({ success: false, error: 'Thiếu thông tin hoặc số tiền không hợp lệ' });
         }
         if (addAmount > 100000000) {
             return res.status(400).json({ success: false, error: 'Số tiền cộng tối đa 100.000.000đ' });
+        }
+        if (adjustmentNote.length > 500) {
+            return res.status(400).json({ success: false, error: 'Ghi chú không được vượt quá 500 ký tự.' });
         }
 
         const client = await pool.connect();
@@ -11784,15 +12147,26 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
             }
 
             const dbUser = userRows[0];
-            const oldBalance = Number(dbUser.balance) || 0;
+            const oldBalance = Number(dbUser.balance);
+            if (!Number.isSafeInteger(oldBalance) || oldBalance < 0) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ success: false, error: 'Số dư hiện tại không hợp lệ; chưa thực hiện điều chỉnh.' });
+            }
             const newBalance = oldBalance + addAmount;
+            if (!Number.isSafeInteger(newBalance)) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ success: false, error: 'Số dư sau điều chỉnh vượt giới hạn an toàn; chưa thực hiện điều chỉnh.' });
+            }
 
             const depositHistory = safeParseJSON(dbUser.deposit_history);
+            if (!Array.isArray(depositHistory)) {
+                throw new Error('Lịch sử nạp tiền không hợp lệ; từ chối điều chỉnh số dư.');
+            }
             depositHistory.push({
                 amount: addAmount,
                 method: 'admin_manual',
-                content: note || 'Admin cộng tiền thủ công',
-                transactionId: 'ADMIN_' + Date.now(),
+                content: adjustmentNote || 'Admin cộng tiền thủ công',
+                transactionId: `ADMIN_${crypto.randomUUID()}`,
                 at: new Date().toISOString(),
                 addedBy: req.admin.username,
                 ip: getClientIp(req)
@@ -11801,6 +12175,16 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
             await client.query(
                 'UPDATE users SET balance = $1, deposit_history = $2 WHERE username = $3',
                 [newBalance, JSON.stringify(depositHistory), dbUser.username]
+            );
+
+            await recordAdminActivity(
+                client,
+                req.admin.username,
+                getClientIp(req),
+                'wallet_manual_credit',
+                'user',
+                dbUser.username,
+                { amount: addAmount, previousBalance: oldBalance, resultingBalance: newBalance }
             );
 
             await client.query('COMMIT');
@@ -12220,7 +12604,7 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
         });
     } catch (err) {
         if (tokenHash) passwordResetTokens.delete(tokenHash);
-        console.error('Forgot password error:', err);
+        console.error('Forgot password request failed:', err && (err.code || err.name) || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể gửi hướng dẫn đặt lại mật khẩu. Vui lòng thử lại.' });
     }
 });
@@ -12282,7 +12666,7 @@ app.post('/api/reset-password', passwordResetApplyLimiter, async (req, res) => {
             }
         }
         if (passwordResetTokens.get(tokenHash) === record) record.busy = false;
-        console.error('Reset password error:', err);
+        console.error('Reset password operation failed:', err && (err.code || err.name) || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể đặt lại mật khẩu. Vui lòng thử lại.' });
     } finally {
         if (client) client.release();
@@ -12296,6 +12680,14 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
             !username.trim() || !password || username.length > 254 || password.length > 1024) {
             return res.status(400).json({ success: false, error: 'Thông tin đăng nhập không hợp lệ.' });
         }
+        const reportUserLoginFailure = () => recordSecurityEvent(req, {
+            category: 'user_authentication_failure',
+            severity: 1,
+            reason: 'User password authentication failed.',
+            evidence: { decision: 'invalid_credentials' },
+            recommendedAction: 'Correlate repeated failures with account and source rate-limit events.',
+            responseStatus: 401
+        });
 
         const { rows: matchedUsers } = await pool.query(
             `SELECT * FROM users
@@ -12304,7 +12696,10 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
             [String(username).trim()]
         );
         const dbUser = matchedUsers[0] || null;
-        if (!dbUser) return res.status(401).json({ success: false, error: 'Sai tài khoản hoặc mật khẩu' });
+        if (!dbUser) {
+            reportUserLoginFailure();
+            return res.status(401).json({ success: false, error: 'Sai tài khoản hoặc mật khẩu' });
+        }
 
         let passwordMatch = false;
         if (dbUser.password && dbUser.password.startsWith('$2')) {
@@ -12324,7 +12719,10 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
                 }
             }
         }
-        if (!passwordMatch) return res.status(401).json({ success: false, error: 'Sai tài khoản hoặc mật khẩu' });
+        if (!passwordMatch) {
+            reportUserLoginFailure();
+            return res.status(401).json({ success: false, error: 'Sai tài khoản hoặc mật khẩu' });
+        }
 
         await pool.query(
             `UPDATE users
@@ -13683,7 +14081,6 @@ app.get('/api/user/messages/attachments/:messageId', requireUserSession, async (
         }));
         if (!object.Body) return res.status(404).json({ success: false, error: 'Không tìm thấy ảnh đính kèm.' });
 
-        const buffer = await streamToBuffer(object.Body);
         const safeMimeType = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(attachment.attachment_mime_type)
             ? attachment.attachment_mime_type
             : 'application/octet-stream';
@@ -13697,7 +14094,14 @@ app.get('/api/user/messages/attachments/:messageId', requireUserSession, async (
             'Cache-Control': 'private, no-store',
             'X-Content-Type-Options': 'nosniff'
         });
-        return res.send(buffer);
+        if (Number.isSafeInteger(object.ContentLength) && object.ContentLength >= 0) {
+            res.set('Content-Length', String(object.ContentLength));
+        }
+        return pipeReadableResponse(object.Body, res, error => {
+            console.error('Message attachment response stream failed:', error && (error.code || error.name) || 'Error');
+            if (!res.headersSent) return handleSocialApiError(res, error, 'Tải ảnh đính kèm');
+            return res.destroy(error);
+        });
     } catch (error) {
         return handleSocialApiError(res, error, 'Tải ảnh đính kèm');
     }
@@ -14149,6 +14553,11 @@ async function requirePartnerApiKey(req, res, next) {
     res.set('Cache-Control', 'no-store');
     const key = String(req.get('X-API-Key') || '').trim();
     if (!key || key.length > 200) {
+        recordSecurityEvent(req, {
+            category: 'partner_api_authentication_failure', severity: 1,
+            reason: 'A partner endpoint received no validly-sized API key.',
+            evidence: { decision: 'missing_or_oversized_key' }, responseStatus: 401
+        });
         return res.status(401).json({ success: false, error: 'Thiếu hoặc sai X-API-Key.' });
     }
 
@@ -14163,8 +14572,20 @@ async function requirePartnerApiKey(req, res, next) {
              LIMIT 1`,
             [keyHash]
         );
-        if (!rows.length) return res.status(401).json({ success: false, error: 'API key không hợp lệ.' });
+        if (!rows.length) {
+            recordSecurityEvent(req, {
+                category: 'partner_api_authentication_failure', severity: 1,
+                reason: 'A supplied partner API key did not match an active key hash.',
+                evidence: { decision: 'unknown_key' }, responseStatus: 401
+            });
+            return res.status(401).json({ success: false, error: 'API key không hợp lệ.' });
+        }
         if (String(rows[0].status || 'active').toLowerCase() === 'banned') {
+            recordSecurityEvent(req, {
+                category: 'partner_api_authorization_failure', severity: 2,
+                reason: 'A partner API key is associated with a restricted account.',
+                evidence: { decision: 'account_restricted' }, responseStatus: 403
+            });
             return res.status(403).json({ success: false, error: 'Tài khoản đang bị khóa.' });
         }
         req.partnerUsername = rows[0].username;
@@ -16007,25 +16428,46 @@ app.post('/api/change-password', requireUserSession, distributedPasswordChangeLi
 
 app.post('/api/user/submit-kyc', requireUserSession, async (req, res) => {
     try {
-        const { username, fullName, idNumber, frontImage, backImage } = req.body;
+        const { username, fullName, idNumber, frontImage, backImage } = req.body || {};
+        const normalizedIdNumber = typeof idNumber === 'string'
+            ? idNumber
+            : Number.isSafeInteger(idNumber) ? String(idNumber) : '';
 
-        if (req.username.toLowerCase() !== (username || '').toLowerCase()) {
+        if (typeof username !== 'string' || req.username.toLowerCase() !== username.toLowerCase()) {
             return res.status(403).json({ success: false, error: 'Không có quyền' });
         }
-        if (!fullName || !idNumber || !frontImage || !backImage) {
+        if (typeof fullName !== 'string' || !fullName.trim() || fullName.length > 200 ||
+            !normalizedIdNumber.trim() || normalizedIdNumber.length > 200 ||
+            !frontImage || !backImage) {
             return res.status(400).json({ success: false, error: 'Vui lòng cung cấp đủ thông tin và ảnh' });
         }
         const isValidImageBase64 = (str) => {
-            if (typeof str !== 'string') return false;
-            if (!str.startsWith('data:image/')) return false;
-            if (str.length > 5 * 1024 * 1024) return false; 
-            return true;
+            if (typeof str !== 'string' || !str.startsWith('data:image/') || str.length > 5 * 1024 * 1024) {
+                return false;
+            }
+            try {
+                return parseSocialImageAttachment({ dataUrl: str }) !== null;
+            } catch (_) {
+                return false;
+            }
         };
 
         if (!isValidImageBase64(frontImage)) {
+            recordSecurityEvent(req, {
+                category: 'file_validation_rejected', severity: 2,
+                reason: 'KYC front image failed raster MIME, size, or file-signature validation.',
+                evidence: { uploadField: 'kyc_front_image', validation: 'raster_signature' },
+                responseStatus: 400
+            });
             return res.status(400).json({ success: false, error: 'Ảnh mặt trước không hợp lệ' });
         }
         if (!isValidImageBase64(backImage)) {
+            recordSecurityEvent(req, {
+                category: 'file_validation_rejected', severity: 2,
+                reason: 'KYC back image failed raster MIME, size, or file-signature validation.',
+                evidence: { uploadField: 'kyc_back_image', validation: 'raster_signature' },
+                responseStatus: 400
+            });
             return res.status(400).json({ success: false, error: 'Ảnh mặt sau không hợp lệ' });
         }
         await pool.query(`
@@ -16035,7 +16477,7 @@ app.post('/api/user/submit-kyc', requireUserSession, async (req, res) => {
                 kyc_front_image = $3, kyc_back_image = $4,
                 kyc_submitted_at = NOW()
             WHERE username = $5
-        `, [fullName, idNumber, frontImage, backImage, username]);
+        `, [fullName, normalizedIdNumber, frontImage, backImage, username]);
 
         res.json({ success: true, message: 'Đã gửi yêu cầu KYC, vui lòng chờ duyệt.' });
     } catch (err) {
@@ -16046,16 +16488,27 @@ app.post('/api/user/submit-kyc', requireUserSession, async (req, res) => {
 
 app.post('/api/user/update-avatar', requireUserSession, async (req, res) => {
     try {
-        const { username, avatarBase64 } = req.body;
+        const { username, avatarBase64 } = req.body || {};
         
-        if (req.username.toLowerCase() !== username.toLowerCase()) {
+        if (typeof username !== 'string' || req.username.toLowerCase() !== username.toLowerCase()) {
             return res.status(403).json({ success: false, error: 'Không có quyền' });
         }
-        if (!avatarBase64 || !avatarBase64.startsWith('data:image/')) {
+        if (typeof avatarBase64 !== 'string' || !avatarBase64.startsWith('data:image/')) {
             return res.status(400).json({ success: false, error: 'Ảnh không hợp lệ' });
         }
         if (avatarBase64.length > 2.5 * 1024 * 1024) {
             return res.status(400).json({ success: false, error: 'Ảnh quá lớn (tối đa 2MB)' });
+        }
+        try {
+            if (!parseSocialImageAttachment({ dataUrl: avatarBase64 })) throw new Error('invalid_image');
+        } catch (_) {
+            recordSecurityEvent(req, {
+                category: 'file_validation_rejected', severity: 2,
+                reason: 'Avatar failed raster MIME, size, or file-signature validation.',
+                evidence: { uploadField: 'avatar', validation: 'raster_signature' },
+                responseStatus: 400
+            });
+            return res.status(400).json({ success: false, error: 'Ảnh không hợp lệ' });
         }
 
         await pool.query('UPDATE users SET avatar_url = $1 WHERE LOWER(username) = LOWER($2)', [avatarBase64, username]);
@@ -16392,7 +16845,7 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
                 console.error('Shop Google login rollback error:', rollbackError.message);
             }
         }
-        console.error('Shop Google login error:', error.message);
+        console.error('Shop Google login failed:', error && (error.code || error.name) || 'Error');
         return res.status(500).json({ success: false, error: 'Đăng nhập Google thất bại. Vui lòng thử lại.' });
     } finally {
         if (client) client.release();
@@ -16729,7 +17182,7 @@ app.post('/api/user/google-me', async (req, res) => {
         });
         return res.json(result);
     } catch (err) {
-        console.error('Google login error:', err);
+        console.error('Google login failed:', err && (err.code || err.name) || 'Error');
         return res.status(500).json({ success: false, error: 'Lỗi server' });
     }
 });
@@ -16883,7 +17336,12 @@ app.post('/api/sepay-payment-ipn', async (req, res) => {
         return res.status(503).json({ success: false, error: 'SePay Checkout IPN chưa được cấu hình.' });
     }
     if (!safeCompareToken(String(req.get('X-Secret-Key') || ''), SEPAY_PG_IPN_SECRET)) {
-        console.warn('SePay Checkout IPN rejected: X-Secret-Key does not match the configured IPN secret.');
+        recordSecurityEvent(req, {
+            category: 'webhook_authentication_failure', severity: 2,
+            reason: 'A SePay checkout IPN failed configured shared-secret verification.',
+            evidence: { decision: 'invalid_ipn_secret' }, responseStatus: 401
+        });
+        console.warn('SePay Checkout IPN rejected: authentication failed.');
         return res.status(401).json({ success: false, error: 'Thông tin xác thực IPN không hợp lệ.' });
     }
 
@@ -17395,25 +17853,24 @@ app.get('/api/download/:productId', requireUserSession, requireActiveUser, async
             return res.status(403).send('Chưa mua sản phẩm.');
         }
 
-        const listCommand = new ListObjectsV2Command({ Bucket: process.env.R2_BUCKET_NAME });
-        const listResponse = await s3Client.send(listCommand);
-        const allR2Files = (listResponse.Contents || []).map(item => item.Key);
-        const foundFileName = allR2Files.find(f => f.startsWith(`${productId}.`));
+        const foundFileName = await findR2ProductObjectKey(productId);
         if (!foundFileName) return res.status(404).send('File không tồn tại trên hệ thống lưu trữ.');
 
         const command = new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: foundFileName });
         const r2Response = await s3Client.send(command);
         if (!r2Response.Body) return res.status(500).send('File rỗng hoặc không đọc được.');
-        const bodyBuffer = await streamToBuffer(r2Response.Body);
-
-        const archive = archiver('zip', { zlib: { level: 9 } });
-        res.attachment(`TYON_Product_${productId}.zip`);
-        archive.pipe(res);
+        const archive = archiver('zip', { zlib: { level: 6 } });
         archive.on('error', (err) => {
             console.error('Lỗi nén file:', err);
             if (!res.headersSent) res.status(500).send('Lỗi nén file');
+            else res.destroy(err);
         });
-        archive.append(bodyBuffer, { name: `TYON_${foundFileName}` });
+        res.once('close', () => {
+            if (!res.writableEnded) archive.abort();
+        });
+        res.attachment(`TYON_Product_${productId}.zip`);
+        archive.pipe(res);
+        archive.append(r2Response.Body, { name: `TYON_${path.basename(foundFileName.replace(/\\/g, '/'))}` });
         await archive.finalize();
     } catch (err) {
         console.error('Lỗi tải file từ R2:', err);
@@ -17441,38 +17898,60 @@ app.get('/api/download-all', requireUserSession, requireActiveUser, async (req, 
 
         if (targetIds.length === 0) return res.status(403).send('Không có file nào để tải.');
 
-        const listCommand = new ListObjectsV2Command({ Bucket: process.env.R2_BUCKET_NAME });
-        const listResponse = await s3Client.send(listCommand);
-        const allR2Files = (listResponse.Contents || []).map(item => item.Key);
-
-        const filesData = [];
+        const foundFiles = [];
         for (const id of targetIds) {
             if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) continue;
-            const foundFileName = allR2Files.find(f => f.startsWith(`${id}.`));
-            if (!foundFileName) continue;
+            const foundFileName = await findR2ProductObjectKey(id);
+            if (foundFileName) foundFiles.push(foundFileName);
+        }
+
+        if (foundFiles.length === 0) return res.status(404).send('Không tìm thấy file nào trên hệ thống lưu trữ.');
+
+        let firstObject = null;
+        let firstObjectIndex = -1;
+        for (let index = 0; index < foundFiles.length; index += 1) {
+            const foundFileName = foundFiles[index];
             try {
                 const command = new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: foundFileName });
                 const r2Response = await s3Client.send(command);
                 if (r2Response.Body) {
-                    const buf = await streamToBuffer(r2Response.Body);
-                    filesData.push({ fileName: foundFileName, buffer: buf });
+                    firstObject = { fileName: foundFileName, body: r2Response.Body };
+                    firstObjectIndex = index;
+                    break;
                 }
             } catch (err) {
                 console.log(`Lỗi tải file ${foundFileName} từ R2:`, err.message);
             }
         }
 
-        if (filesData.length === 0) return res.status(404).send('Không tìm thấy file nào trên hệ thống lưu trữ.');
+        if (!firstObject) return res.status(404).send('Không tìm thấy file nào trên hệ thống lưu trữ.');
 
-        const archive = archiver('zip', { zlib: { level: 9 } });
-        res.attachment(`TYON_Files_${username}_${Date.now()}.zip`);
-        archive.pipe(res);
+        const archive = archiver('zip', { zlib: { level: 6 } });
         archive.on('error', (err) => {
             console.error('Lỗi nén file:', err);
             if (!res.headersSent) res.status(500).send('Lỗi nén file');
+            else res.destroy(err);
         });
-        for (const { fileName, buffer } of filesData) {
-            archive.append(buffer, { name: `TYON_${fileName}` });
+        res.once('close', () => {
+            if (!res.writableEnded) archive.abort();
+        });
+        res.attachment(`TYON_Files_${username}_${Date.now()}.zip`);
+        archive.pipe(res);
+        archive.append(firstObject.body, {
+            name: `TYON_${path.basename(firstObject.fileName.replace(/\\/g, '/'))}`
+        });
+        for (let index = firstObjectIndex + 1; index < foundFiles.length; index += 1) {
+            const fileName = foundFiles[index];
+            try {
+                const command = new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileName });
+                const r2Response = await s3Client.send(command);
+                if (!r2Response.Body) continue;
+                archive.append(r2Response.Body, {
+                    name: `TYON_${path.basename(fileName.replace(/\\/g, '/'))}`
+                });
+            } catch (err) {
+                console.log(`Lỗi tải file ${fileName} từ R2:`, err.message);
+            }
         }
         await archive.finalize();
     } catch (error) {
@@ -17503,7 +17982,7 @@ app.post('/api/admin/users', requireAdminToken, async (req, res) => {
         res.json({ success: true, users });
     } catch (err) {
         console.error('❌ Lỗi admin users:', err.message);
-        res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        res.status(500).json({ success: false, error: 'L\u1ed7i server' });
     }
 });
 
@@ -17890,12 +18369,16 @@ app.post('/api/submit-feedback', requireUserSession, requireActiveUser, async (r
         res.json({ success: true, message: 'Cảm ơn bạn đã gửi đánh giá!', feedback: newFeedback });
     } catch (err) {
         console.error('❌ Lỗi submit-feedback:', err);
-        const status = err.status || 503;
+        const isExpectedClientError = Number.isInteger(err && err.status) && err.status >= 400 && err.status < 500;
+        const maintenance = Boolean(err && err.maintenance);
+        const status = isExpectedClientError ? err.status : 503;
         res.status(status).json({
             success: false,
-            maintenance: err.maintenance || false,
-            error: err.message || 'Hệ thống đang bảo trì phần đánh giá.',
-            retryAfter: err.maintenance ? 3600 : undefined
+            maintenance,
+            error: isExpectedClientError && typeof err.message === 'string'
+                ? err.message
+                : 'Hệ thống đang bảo trì phần đánh giá.',
+            retryAfter: maintenance ? 3600 : undefined
         });
     }
 });
@@ -17927,6 +18410,7 @@ app.get('/health/live', (req, res) => {
 
 app.get('/health/ready', async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    if (apiShutdownStarted) return res.status(503).json({ status: 'not_ready' });
     try {
         await pool.query({ text: 'SELECT 1', query_timeout: 2000 });
         return res.status(200).json({ status: 'ready' });
@@ -17952,7 +18436,17 @@ app.get('/metrics', (req, res) => {
         '# HELP tyoncao_http_errors_total HTTP 5xx responses by method, route, and status.',
         '# TYPE tyoncao_http_errors_total counter',
         '# HELP tyoncao_http_request_duration_seconds HTTP request duration histogram.',
-        '# TYPE tyoncao_http_request_duration_seconds histogram'
+        '# TYPE tyoncao_http_request_duration_seconds histogram',
+        '# HELP tyoncao_process_resident_memory_bytes Process resident memory in bytes.',
+        '# TYPE tyoncao_process_resident_memory_bytes gauge',
+        '# HELP tyoncao_process_heap_used_bytes Process heap used in bytes.',
+        '# TYPE tyoncao_process_heap_used_bytes gauge',
+        '# HELP tyoncao_process_cpu_seconds_total Process CPU time by mode.',
+        '# TYPE tyoncao_process_cpu_seconds_total counter',
+        '# HELP tyoncao_event_loop_delay_seconds Event loop delay quantiles in seconds.',
+        '# TYPE tyoncao_event_loop_delay_seconds gauge',
+        '# HELP tyoncao_postgres_pool_clients PostgreSQL pool clients by pool and state.',
+        '# TYPE tyoncao_postgres_pool_clients gauge'
     ];
     for (const metric of apiRequestMetrics.values()) {
         const labels = `method="${escapeLabel(metric.method)}",route="${escapeLabel(metric.routePath)}",status="${escapeLabel(metric.status)}"`;
@@ -17964,6 +18458,21 @@ app.get('/metrics', (req, res) => {
         lines.push(`tyoncao_http_request_duration_seconds_bucket{${labels},le="+Inf"} ${metric.count}`);
         lines.push(`tyoncao_http_request_duration_seconds_sum{${labels}} ${metric.durationSum}`);
         lines.push(`tyoncao_http_request_duration_seconds_count{${labels}} ${metric.count}`);
+    }
+    const memory = process.memoryUsage();
+    const cpu = process.cpuUsage();
+    lines.push(`tyoncao_process_resident_memory_bytes ${memory.rss}`);
+    lines.push(`tyoncao_process_heap_used_bytes ${memory.heapUsed}`);
+    lines.push(`tyoncao_process_cpu_seconds_total{mode="user"} ${(cpu.user / 1e6).toFixed(6)}`);
+    lines.push(`tyoncao_process_cpu_seconds_total{mode="system"} ${(cpu.system / 1e6).toFixed(6)}`);
+    for (const [quantile, percentile] of [['p50', 50], ['p95', 95], ['p99', 99]]) {
+        const delaySeconds = eventLoopDelayHistogram.percentile(percentile) / 1e9;
+        lines.push(`tyoncao_event_loop_delay_seconds{quantile="${quantile}"} ${Number.isFinite(delaySeconds) ? delaySeconds : 0}`);
+    }
+    for (const [poolName, databasePool] of [['api', pool], ['email_log', emailLogPool]]) {
+        lines.push(`tyoncao_postgres_pool_clients{pool="${poolName}",state="total"} ${databasePool.totalCount}`);
+        lines.push(`tyoncao_postgres_pool_clients{pool="${poolName}",state="idle"} ${databasePool.idleCount}`);
+        lines.push(`tyoncao_postgres_pool_clients{pool="${poolName}",state="waiting"} ${databasePool.waitingCount}`);
     }
     res.type('text/plain; version=0.0.4; charset=utf-8').send(`${lines.join('\n')}\n`);
 });
@@ -18380,10 +18889,11 @@ app.post('/api/admin/notifications/send', requireAdminToken, async (req, res) =>
         try { await client.query('ROLLBACK'); } catch (_) {}
         console.error('❌ [Notification] Lỗi:', err.message);
         
-        let userMessage = err.message;
+        let userMessage = '';
         if (err.code === '42P18') userMessage = 'Lỗi cấu trúc bảng. Vui lòng liên hệ admin.';
         else if (err.code === '23505') userMessage = 'Lỗi trùng lặp dữ liệu. Vui lòng thử lại.';
-        else if (err.message.includes('timeout')) userMessage = 'Quá thời gian xử lý (30s). Vui lòng giảm số lượng người nhận.';
+        else if (String(err.message || '').toLowerCase().includes('timeout')) userMessage = 'Quá thời gian xử lý (30s). Vui lòng giảm số lượng người nhận.';
+        else userMessage = 'Không thể gửi thông báo lúc này. Vui lòng thử lại sau.';
 
         res.status(500).json({ 
             success: false, 
@@ -18446,7 +18956,7 @@ app.post('/api/admin/notifications/detail', requireAdminToken, async (req, res) 
         console.error('❌ Lỗi lấy chi tiết thông báo:', err.message);
         res.status(500).json({ 
             success: false, 
-            error: 'Có lỗi xảy ra khi lấy chi tiết thông báo: ' + err.message 
+            error: 'Có lỗi xảy ra khi lấy chi tiết thông báo.'
         });
     }
 });
@@ -18593,7 +19103,7 @@ app.get('/api/unsubscribe', async (req, res) => {
              ON CONFLICT (email) DO NOTHING`,
             [String(email).toLowerCase()]
         );
-        console.log(`🚫 Unsubscribe: ${email}`);
+        console.log(`[Unsubscribe] Request recorded emailHash=${hashLogIdentifier(email)}`);
 
         res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Đã hủy</title>
 <style>body{font-family:sans-serif;background:#f4f6f8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}
@@ -18738,7 +19248,7 @@ app.post('/api/admin/band-user-warning', requireAdminToken, async (req, res) => 
 
     } catch (err) {
         console.error('band-user-warning error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        res.status(500).json({ success: false, error: 'L\u1ed7i server' });
     }
 });
 
@@ -18907,7 +19417,7 @@ app.post('/api/admin/appeals/list', requireAdminToken, async (req, res) => {
         res.json({ success: true, appeals: enriched });
     } catch (err) {
         console.error('appeals/list error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        res.status(500).json({ success: false, error: 'L\u1ed7i server' });
     }
 });
 
@@ -19062,7 +19572,7 @@ app.post('/api/admin/appeals/review', requireAdminToken, async (req, res) => {
     } catch (err) {
         try { await client.query('ROLLBACK'); } catch (_) {}
         console.error('appeals/review error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        res.status(500).json({ success: false, error: 'L\u1ed7i server' });
     } finally {
         client.release();
     }
@@ -21231,11 +21741,47 @@ app.patch('/api/admin/forum/ads/:adId/review', requireAdminToken, async (req, re
 app.use((req, res) => res.status(404).json({ error: 'API không tồn tại: ' + req.path }));
 
 app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+
     const errorName = String(err && err.name || 'Error');
     const errorCode = String(err && err.code || '');
     req.apiErrorName = /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(errorName) ? errorName : 'Error';
     req.apiErrorCode = /^[A-Z0-9_-]{1,64}$/.test(errorCode) ? errorCode : undefined;
-    return res.status(500).json({ error: 'Hệ thống đang gặp sự cố, vui lòng thử lại sau.' });
+
+    const candidateStatus = Number(err && (err.status || err.statusCode));
+    const statusCode = Number.isInteger(candidateStatus) && candidateStatus >= 400 && candidateStatus <= 599
+        ? candidateStatus
+        : 500;
+    const requestParserError = err && [
+        'entity.parse.failed', 'entity.too.large', 'charset.unsupported', 'encoding.unsupported'
+    ].includes(err.type);
+    if (statusCode >= 500 || requestParserError) {
+        recordSecurityEvent(req, {
+            category: requestParserError ? 'invalid_request_body' : 'request_processing_error',
+            severity: statusCode >= 500 ? 2 : 1,
+            reason: requestParserError ? 'The request body parser rejected the input.' : 'The API error handler caught an unhandled request failure.',
+            evidence: {
+                errorType: err && err.type,
+                bodyBytes: Number.parseInt(req.get('content-length') || '0', 10) || 0
+            },
+            recommendedAction: requestParserError
+                ? 'Review repeated malformed or oversized requests from this source.'
+                : 'Review the correlated server-side error log using the request ID.',
+            responseStatus: statusCode
+        });
+    }
+    if (statusCode >= 500) {
+        return res.status(statusCode).json({ error: 'Hệ thống đang gặp sự cố, vui lòng thử lại sau.' });
+    }
+
+    const safeClientMessage = err && err.type === 'entity.parse.failed'
+        ? 'Nội dung JSON không hợp lệ.'
+        : err && err.type === 'entity.too.large'
+            ? 'Kích thước yêu cầu vượt quá giới hạn.'
+            : err && ['charset.unsupported', 'encoding.unsupported'].includes(err.type)
+                ? 'Định dạng nội dung yêu cầu không được hỗ trợ.'
+                : 'Yêu cầu không hợp lệ.';
+    return res.status(statusCode).json({ error: safeClientMessage });
 });
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -21274,6 +21820,7 @@ async function startServer() {
 
     let sepayReconciliationInterval = null;
     const server = app.listen(PORT, async () => {
+        eventLoopDelayHistogram.enable();
         startBackgroundJobs();
         if (SEPAY_CHECKOUT_CONFIGURED) {
             runSepayReconciliationSweep();
@@ -21286,6 +21833,7 @@ async function startServer() {
         console.log(`🌐 Server: http://localhost:${PORT}`);
         console.log(`🔐 JWT Security: BẬT`);
         console.log(`🛡️  Rate Limit: distributed API/IP/account limits enabled`);
+        console.log(`[DB] pool budget per instance: API=${POSTGRES_POOL_SETTINGS.apiMax}, email-log=${POSTGRES_POOL_SETTINGS.emailLogMax}`);
         console.log(`📧 Email (Gmail API): ${process.env.GMAIL_CLIENT_ID ? '✅ Online' : '❌ Fail'}`);
         console.log(`📨 Telegram Bot: ${TELEGRAM_ENABLED ? '✅ Online' : '❌ Fail'}`);
         console.log(`☁️  Storage Keys/Feedbacks: ${USE_GIST ? 'GitHub Gist' : 'LOCAL FILE'}`);
@@ -21297,6 +21845,12 @@ async function startServer() {
         console.log(`🌐 Frontend URL: ${FRONTEND_URL}`);
         console.log(`🏦 Bank: ${SEPAY_BANK_CODE} - ${SEPAY_BANK_ACCOUNT}\n`);
 
+        if (IS_PRODUCTION && !USE_GIST) {
+            console.warn('[HA] Keys/feedback storage is local-file based; do not run multiple API instances with this storage mode.');
+        } else if (IS_PRODUCTION && USE_GIST) {
+            console.warn('[HA] GitHub Gist writes are not transactionally coordinated across API instances.');
+        }
+
         if (TELEGRAM_ENABLED) {
             const baseUrl = (process.env.BASE_URL || API_BASE).replace(/\/+$/, '');
             if (baseUrl.startsWith('https://')) {
@@ -21306,11 +21860,17 @@ async function startServer() {
             }
         }
     });
+    server.headersTimeout = 60_000;
+    server.requestTimeout = 120_000;
+    server.timeout = 120_000;
+    server.keepAliveTimeout = 5_000;
 
     let shutting = false;
-    async function shutdown(sig) {
+    async function shutdown(sig, finalExitCode = 0) {
         if (shutting) return;
         shutting = true;
+        apiShutdownStarted = true;
+        eventLoopDelayHistogram.disable();
         console.log(`\n👋 Nhận ${sig}, đang tắt server...`);
         stopBackgroundJobs();
         clearInterval(adminIpBlockRefresh);
@@ -21323,7 +21883,7 @@ async function startServer() {
                 if (closeError) throw closeError;
                 await Promise.all([pool.end(), emailLogPool.end()]);
                 clearTimeout(forceExit);
-                process.exit(0);
+                process.exit(finalExitCode);
             } catch (error) {
                 console.error('❌ Lỗi khi đóng server hoặc database pools:', error.message);
                 process.exit(1);
@@ -21334,10 +21894,14 @@ async function startServer() {
     process.on('SIGINT', () => shutdown('SIGINT'));
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('uncaughtException', (err) => {
-        console.error('❌ Uncaught:', err);
-        setTimeout(() => process.exit(1), 2000);
+        console.error('[FATAL] Uncaught exception:', err && (err.code || err.name) || 'Error');
+        shutdown('UNCAUGHT_EXCEPTION', 1).catch(() => process.exit(1));
     });
-    process.on('unhandledRejection', (err) => console.error('❌ Unhandled:', err));
+    process.on('unhandledRejection', (reason) => {
+        const error = reason instanceof Error ? reason : null;
+        console.error('[FATAL] Unhandled promise rejection:', error && (error.code || error.name) || 'Error');
+        shutdown('UNHANDLED_REJECTION', 1).catch(() => process.exit(1));
+    });
 }
 
 startServer().catch(async error => {
