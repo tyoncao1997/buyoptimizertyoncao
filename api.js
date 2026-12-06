@@ -2,6 +2,10 @@ require('dotenv').config();
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '2h';
+const ADMIN_JWT_ISSUER = 'tyoncaommo-admin';
+const ADMIN_JWT_AUDIENCE = 'tyoncaommo-api';
+const TELEGRAM_JWT_ISSUER = 'tyoncaommo-telegram-bot';
+const TELEGRAM_JWT_AUDIENCE = 'tyoncaommo-api:telegram-internal';
 
 const express = require('express');
 const cors = require('cors');
@@ -24,13 +28,201 @@ const {
 } = require('@aws-sdk/client-s3');
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
-const {
-    decryptPartnerApiKey,
-    encryptPartnerApiKey
-} = require('./lib/partner-encryption');
-const { hashSessionToken } = require('./lib/session-token');
-const { hashRegistrationOtp } = require('./lib/otp-security');
-const { generateSecureRandomToken } = require('./lib/random-token');
+
+// Keep the security-critical helpers in this entry point. The production
+// deployment runs api.js from a source bundle that may not include lib/.
+// Versioned AES-256-GCM ciphertext remains compatible with the existing
+// partner-encryption migration and stored records.
+const CIPHERTEXT_VERSION_PREFIX = 'v2:';
+const CURRENT_SECRET_ENV = 'API_KEY_ENCRYPTION_SECRET';
+const LEGACY_SECRET_ENV = 'API_KEY_ENCRYPTION_LEGACY_SECRET';
+const DEFAULT_RANDOM_TOKEN_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
+
+function isPlaceholderSecret(secret) {
+    return /(?:replace[-_ ]?with|change[-_ ]?me|your[-_ ]?(?:secret|key)|example[-_ ]?(?:secret|key))/i
+        .test(String(secret || ''));
+}
+
+const TELEGRAM_INTERNAL_SECRET_CONFIGURED = Boolean(String(process.env.TELEGRAM_INTERNAL_SECRET || '').trim());
+const TELEGRAM_INTERNAL_SECRET = (() => {
+    const configuredSecret = String(process.env.TELEGRAM_INTERNAL_SECRET || '').trim();
+    if (configuredSecret) {
+        if (Buffer.byteLength(configuredSecret, 'utf8') < 32) {
+            throw new Error('TELEGRAM_INTERNAL_SECRET must contain at least 32 bytes.');
+        }
+        if (isPlaceholderSecret(configuredSecret)) {
+            throw new Error('TELEGRAM_INTERNAL_SECRET must not contain a template or placeholder value.');
+        }
+        if (configuredSecret === String(JWT_SECRET || '').trim()) {
+            throw new Error('TELEGRAM_INTERNAL_SECRET must be independent of JWT_SECRET.');
+        }
+        return configuredSecret;
+    }
+
+    // Compatibility bridge for existing deployments: domain-separated key
+    // material prevents direct JWT key reuse. Configure an independent random
+    // TELEGRAM_INTERNAL_SECRET in production to also separate key rotation.
+    return Buffer.from(crypto.hkdfSync(
+        'sha256',
+        Buffer.from(String(JWT_SECRET || ''), 'utf8'),
+        Buffer.from('tyoncaommo-key-separation-v1', 'utf8'),
+        Buffer.from('telegram-internal-jwt-signing', 'utf8'),
+        32
+    )).toString('hex');
+})();
+
+const TELEGRAM_INTERNAL_ROUTE_RULES = [
+    ['GET', /^\/api\/admin\/dashboard\/orders$/],
+    ['GET', /^\/api\/admin\/telegram\/(?:employee-report|employee-withdrawals|settings)$/],
+    ['POST', /^\/api\/admin\/telegram\/settings$/],
+    ['POST', /^\/api\/admin\/telegram\/employees\/[^/]+\/adjust$/],
+    ['POST', /^\/api\/admin\/telegram\/employee-withdrawals\/\d+\/(?:claim|proof|complete|reject)$/],
+    ['POST', /^\/api\/admin\/(?:processing-order|complete-order|refund-order|reject-order)$/],
+    ['PATCH', /^\/api\/admin\/(?:automxh|press|tiktok)\/orders\/[^/]+$/],
+    ['POST', /^\/api\/telegram\/(?:employee\/(?:lookup|wallet|wallet-history|orders|order-detail|withdrawals)|order-offer|order-group-message)$/],
+    ['POST', /^\/api\/telegram\/orders\/[^/]+\/(?:claim|complete)$/]
+];
+
+function isAllowedTelegramInternalRoute(method, pathname) {
+    const normalizedMethod = String(method || '').toUpperCase();
+    return TELEGRAM_INTERNAL_ROUTE_RULES.some(([allowedMethod, pattern]) =>
+        normalizedMethod === allowedMethod && pattern.test(String(pathname || ''))
+    );
+}
+
+function readEncryptionSecret(name, minimumBytes = 1) {
+    const secret = String(process.env[name] || '').trim();
+    if (!secret) return null;
+    if (Buffer.byteLength(secret, 'utf8') < minimumBytes) {
+        throw new Error(`${name} must contain at least ${minimumBytes} bytes.`);
+    }
+    if (isPlaceholderSecret(secret)) {
+        throw new Error(`${name} must not contain a template or placeholder value.`);
+    }
+    return secret;
+}
+
+function deriveEncryptionKey(secret) {
+    return crypto.createHash('sha256').update(secret, 'utf8').digest();
+}
+
+function getCurrentEncryptionKey() {
+    const secret = readEncryptionSecret(CURRENT_SECRET_ENV, 32);
+    if (!secret) throw new Error(`${CURRENT_SECRET_ENV} is required for encrypted-data operations.`);
+    const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+    if (jwtSecret && secret === jwtSecret) {
+        throw new Error(`${CURRENT_SECRET_ENV} must be independent of JWT_SECRET.`);
+    }
+    return deriveEncryptionKey(secret);
+}
+
+function getExplicitLegacyEncryptionKey() {
+    const secret = readEncryptionSecret(LEGACY_SECRET_ENV);
+    return secret ? deriveEncryptionKey(secret) : null;
+}
+
+function encryptWithKey(value, key, versioned) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([
+        cipher.update(String(value), 'utf8'),
+        cipher.final()
+    ]);
+    const encryptedKey = encrypted.toString('base64');
+    return {
+        encryptedKey: versioned ? `${CIPHERTEXT_VERSION_PREFIX}${encryptedKey}` : encryptedKey,
+        iv: iv.toString('base64'),
+        tag: cipher.getAuthTag().toString('base64')
+    };
+}
+
+function encryptPartnerApiKey(value) {
+    return encryptWithKey(value, getCurrentEncryptionKey(), true);
+}
+
+function decryptWithKey(record, encryptedPayload, key) {
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encryptedPayload)) {
+        throw new Error('Encrypted value is not valid base64.');
+    }
+    const iv = Buffer.from(String(record.encryption_iv || ''), 'base64');
+    const authTag = Buffer.from(String(record.encryption_tag || ''), 'base64');
+    if (iv.length !== 12 || authTag.length !== 16) {
+        throw new Error('Encrypted value has invalid AES-GCM parameters.');
+    }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([
+        decipher.update(Buffer.from(encryptedPayload, 'base64')),
+        decipher.final()
+    ]).toString('utf8');
+}
+
+function decryptPartnerApiKey(record) {
+    const encryptedValue = String(record && record.encrypted_key || '');
+    const isCurrentVersion = encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX);
+    const hasUnknownVersion = !isCurrentVersion && /^v\d+:/.test(encryptedValue);
+    if (hasUnknownVersion) throw new Error('Encrypted value uses an unsupported key version.');
+    const payload = isCurrentVersion
+        ? encryptedValue.slice(CIPHERTEXT_VERSION_PREFIX.length)
+        : encryptedValue;
+    const currentKey = getCurrentEncryptionKey();
+    const legacyKey = isCurrentVersion ? null : getExplicitLegacyEncryptionKey();
+    const candidates = [currentKey];
+    if (legacyKey && !legacyKey.equals(currentKey)) candidates.push(legacyKey);
+    let lastError;
+    for (const key of candidates) {
+        try {
+            return decryptWithKey(record, payload, key);
+        } catch (error) {
+            lastError = error;
+        }
+    }
+    throw new Error('Encrypted value could not be authenticated with the configured key versions.', {
+        cause: lastError
+    });
+}
+
+function hashSessionToken(token) {
+    return crypto.createHash('sha256').update(String(token), 'utf8').digest('hex');
+}
+
+function hashRegistrationOtp(email, otp) {
+    const secret = String(process.env.OTP_HASH_SECRET || '').trim();
+    if (Buffer.byteLength(secret, 'utf8') < 32) {
+        throw new Error('OTP_HASH_SECRET must contain at least 32 bytes.');
+    }
+    if (isPlaceholderSecret(secret)) {
+        throw new Error('OTP_HASH_SECRET must not contain a template or placeholder value.');
+    }
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    const normalizedOtp = String(otp || '').trim();
+    return crypto.createHmac('sha256', secret)
+        .update(normalizedEmail, 'utf8')
+        .update('\0', 'utf8')
+        .update(normalizedOtp, 'utf8')
+        .digest('hex');
+}
+
+function generateSecureRandomToken(length, alphabet = DEFAULT_RANDOM_TOKEN_ALPHABET) {
+    if (!Number.isSafeInteger(length) || length < 1 || length > 1024) {
+        throw new RangeError('Random token length must be an integer from 1 to 1024.');
+    }
+    if (typeof alphabet !== 'string' || alphabet.length < 2 || alphabet.length > 256 ||
+        new Set(alphabet).size !== alphabet.length) {
+        throw new TypeError('Random token alphabet must contain 2 to 256 unique characters.');
+    }
+    const acceptedByteLimit = 256 - (256 % alphabet.length);
+    let result = '';
+    while (result.length < length) {
+        const bytesNeeded = length - result.length;
+        for (const byte of crypto.randomBytes(bytesNeeded)) {
+            if (byte >= acceptedByteLimit) continue;
+            result += alphabet[byte % alphabet.length];
+            if (result.length === length) break;
+        }
+    }
+    return result;
+}
 
 
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -54,6 +246,9 @@ const API_BASE = (process.env.API_BASE || `http://localhost:${process.env.PORT |
 
 if (!BOT_TOKEN || !TELEGRAM_ADMIN_IDS.size) {
   console.warn('⚠️ Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_ADMIN_ID — bot tắt');
+}
+if (BOT_TOKEN && !TELEGRAM_INTERNAL_SECRET_CONFIGURED) {
+  console.warn('⚠️ TELEGRAM_INTERNAL_SECRET chưa được cấu hình; API đang dùng khóa dẫn xuất tương thích. Hãy cấu hình khóa riêng tối thiểu 32 byte trong production.');
 }
 if (BOT_TOKEN && !TELEGRAM_GROUP_ID) {
   console.warn('⚠️ Thiếu TELEGRAM_GROUP_ID — bot sẽ không gửi thông báo đơn hàng');
@@ -174,19 +369,36 @@ const fmtMoney = n => new Intl.NumberFormat('vi-VN').format(n || 0) + 'đ';
 const isAdmin = id => TELEGRAM_ADMIN_IDS.has(String(id));
 
 async function callApi(endpoint, body = {}, method = 'POST') {
+  const requestMethod = String(method || 'POST').toUpperCase();
+  const targetUrl = new URL(endpoint, API_BASE);
+  const requestPath = targetUrl.pathname;
+  if (!isAllowedTelegramInternalRoute(requestMethod, requestPath)) {
+    throw new Error(`Telegram Bot không được phép gọi ${requestMethod} ${requestPath}.`);
+  }
   const token = jwt.sign(
-    { username: 'telegram-bot', role: 'admin', method: 'telegram-internal' },
-    JWT_SECRET,
-    { algorithm: 'HS256', expiresIn: '2m' }
+    {
+      username: 'telegram-bot',
+      role: 'telegram-service',
+      method: 'telegram-internal',
+      scope: `${requestMethod}:${requestPath}`
+    },
+    TELEGRAM_INTERNAL_SECRET,
+    {
+      algorithm: 'HS256',
+      expiresIn: '30s',
+      issuer: TELEGRAM_JWT_ISSUER,
+      audience: TELEGRAM_JWT_AUDIENCE,
+      jwtid: crypto.randomBytes(24).toString('hex')
+    }
   );
   const options = {
-    method,
+    method: requestMethod,
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${token}`
     }
   };
-  if (method !== 'GET') options.body = JSON.stringify(body);
+  if (requestMethod !== 'GET') options.body = JSON.stringify(body);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
   try {
@@ -2158,6 +2370,10 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD_TYONCAOMMO || process.env.ADMI
 
 if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN || !JWT_SECRET) {
     console.error('❌ LỖI BẢO MẬT: Thiếu ADMIN_TK_TYONCAOMMO / ADMIN_PASSWORD_TYONCAOMMO (hoặc ADMIN_USERNAME / ADMIN_PASSWORD cũ) / ADMIN_PIN / JWT_SECRET');
+    process.exit(1);
+}
+if (Buffer.byteLength(String(JWT_SECRET), 'utf8') < 32 || isPlaceholderSecret(JWT_SECRET)) {
+    console.error('❌ LỖI BẢO MẬT: JWT_SECRET phải là giá trị ngẫu nhiên riêng, tối thiểu 32 byte; không dùng placeholder trong .env.example.');
     process.exit(1);
 }
 
@@ -4430,9 +4646,14 @@ app.use((req, res, next) => {
     return next();
 });
 
-app.post(['/api/sepay-webhook', '/'], express.raw({ type: 'application/json' }), handleSePayWebhook);
+app.post(['/api/sepay-webhook', '/'], express.raw({ type: 'application/json', limit: '256kb' }), handleSePayWebhook);
 
-app.use(express.json({ limit: '50mb' }));
+// Keep normal API requests small. The few endpoints that accept validated
+// base64 attachments receive explicit, bounded parsers before this default.
+app.use('/api/user/submit-kyc', express.json({ limit: '11mb' }));
+app.use('/api/press/orders', express.json({ limit: '14mb' }));
+app.use('/api/admin/forum/members', express.json({ limit: '7mb' }));
+app.use(express.json({ limit: '4mb' }));
 setupTelegramWebhook(app);
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -4558,7 +4779,12 @@ async function requireActiveUser(req, res, next) {
 
 async function issueAdminToken(payload, expiresIn) {
     const jti = crypto.randomBytes(24).toString('hex');
-    const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { algorithm: 'HS256', expiresIn });
+    const token = jwt.sign({ ...payload, jti }, JWT_SECRET, {
+        algorithm: 'HS256',
+        expiresIn,
+        issuer: ADMIN_JWT_ISSUER,
+        audience: ADMIN_JWT_AUDIENCE
+    });
     const claims = jwt.decode(token);
     if (!claims || !Number.isFinite(claims.exp)) throw new Error('Admin token has no expiration.');
     await pool.query(
@@ -4570,30 +4796,83 @@ async function issueAdminToken(payload, expiresIn) {
 }
 
 async function requireAdminToken(req, res, next) {
-    let decoded;
+    let token;
     try {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
             return res.status(401).json({ error: 'Từ chối truy cập: Thiếu token' });
         }
-        const token = authHeader.substring(7);
-        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
-        if (decoded.role !== 'admin') return res.status(403).json({ error: 'Không có quyền admin' });
+        token = authHeader.substring(7);
     } catch {
         return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
     }
 
-    if (decoded.method === 'telegram-internal' &&
-        decoded.username === 'telegram-bot' &&
-        Number.isFinite(decoded.iat) &&
-        Number.isFinite(decoded.exp) &&
-        decoded.exp > decoded.iat &&
-        decoded.exp - decoded.iat <= 120) {
-        req.admin = decoded;
-        return next();
+    let untrustedClaims;
+    try {
+        untrustedClaims = jwt.decode(token);
+    } catch {
+        return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+    }
+    if (untrustedClaims && untrustedClaims.method === 'telegram-internal') {
+        let internalClaims;
+        try {
+            internalClaims = jwt.verify(token, TELEGRAM_INTERNAL_SECRET, {
+                algorithms: ['HS256'],
+                issuer: TELEGRAM_JWT_ISSUER,
+                audience: TELEGRAM_JWT_AUDIENCE,
+                clockTolerance: 5
+            });
+        } catch {
+            return res.status(401).json({ error: 'Token nội bộ không hợp lệ hoặc đã hết hạn.' });
+        }
+
+        const expectedScope = `${String(req.method || '').toUpperCase()}:${req.path}`;
+        const hasValidLifetime = Number.isFinite(internalClaims.iat) &&
+            Number.isFinite(internalClaims.exp) &&
+            internalClaims.exp > internalClaims.iat &&
+            internalClaims.exp - internalClaims.iat <= 30;
+        if (internalClaims.username !== 'telegram-bot' ||
+            internalClaims.role !== 'telegram-service' ||
+            typeof internalClaims.jti !== 'string' || !/^[a-f0-9]{48}$/i.test(internalClaims.jti) ||
+            internalClaims.scope !== expectedScope ||
+            !isAllowedTelegramInternalRoute(req.method, req.path) ||
+            !hasValidLifetime) {
+            return res.status(403).json({ error: 'Token nội bộ không có quyền cho thao tác này.' });
+        }
+
+        try {
+            // Re-use the persistent session table's unique JTI constraint for
+            // atomic, cross-instance replay prevention; the token is one-use.
+            const { rows } = await pool.query(
+                `INSERT INTO public.admin_sessions (jti, admin_username, expires_at)
+                 VALUES ($1, 'telegram-bot', TO_TIMESTAMP($2))
+                 ON CONFLICT (jti) DO NOTHING
+                 RETURNING jti`,
+                [internalClaims.jti, internalClaims.exp]
+            );
+            if (!rows.length) {
+                return res.status(401).json({ error: 'Token nội bộ đã được sử dụng.' });
+            }
+            req.admin = internalClaims;
+            return next();
+        } catch (error) {
+            console.error('Không thể xác thực token Telegram nội bộ:', error.message);
+            return res.status(503).json({ error: 'Không thể xác thực phiên Telegram lúc này.' });
+        }
     }
 
-    if (typeof decoded.jti !== 'string' || !decoded.jti) {
+    let decoded;
+    try {
+        decoded = jwt.verify(token, JWT_SECRET, {
+            algorithms: ['HS256'],
+            issuer: ADMIN_JWT_ISSUER,
+            audience: ADMIN_JWT_AUDIENCE
+        });
+    } catch {
+        return res.status(401).json({ error: 'Token không hợp lệ hoặc đã hết hạn' });
+    }
+    if (decoded.role !== 'admin') return res.status(403).json({ error: 'Không có quyền admin' });
+    if (typeof decoded.jti !== 'string' || !/^[a-f0-9]{48}$/i.test(decoded.jti)) {
         return res.status(401).json({ error: 'Phiên quản trị không hợp lệ hoặc đã bị thu hồi.' });
     }
     try {
@@ -4615,7 +4894,8 @@ async function requireAdminToken(req, res, next) {
 }
 
 function requireTelegramInternalBot(req, res, next) {
-    if (!req.admin || req.admin.method !== 'telegram-internal' || req.admin.username !== 'telegram-bot') {
+    if (!req.admin || req.admin.method !== 'telegram-internal' ||
+        req.admin.role !== 'telegram-service' || req.admin.username !== 'telegram-bot') {
         return res.status(403).json({ success: false, error: 'Thao tác này chỉ được gọi bởi Telegram Bot.' });
     }
     return next();
@@ -4703,11 +4983,27 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
         if (!username || !password) return res.status(400).json({ error: 'Thiếu thông tin đăng nhập' });
         if (!verifyAdmin(username, password)) {
             console.log(`🚫 [Login Failed] IP=${getClientIp(req)}`);
+            await recordAdminActivityAfterChange(
+                ADMIN_USERNAME,
+                getClientIp(req),
+                'admin_login_failed',
+                'admin_auth',
+                ADMIN_USERNAME,
+                { method: 'password', usernameMatched: String(username).trim() === ADMIN_USERNAME }
+            );
             return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
         }
         const token = await issueAdminToken(
             { username: ADMIN_USERNAME, role: 'admin', method: 'password' },
             JWT_EXPIRES_IN
+        );
+        await recordAdminActivityAfterChange(
+            ADMIN_USERNAME,
+            getClientIp(req),
+            'admin_login_success',
+            'admin_auth',
+            ADMIN_USERNAME,
+            { method: 'password' }
         );
         console.log(`✅ [Login Success] admin="${username}"`);
         res.json({ success: true, token, expiresIn: JWT_EXPIRES_IN });
@@ -18650,6 +18946,10 @@ setInterval(async () => {
                OR (NOW() - last_activity) > INTERVAL '60 minutes'
         `);
         if (rowCount > 0) console.log(`🧹 Đã dọn ${rowCount} session hết hạn.`);
+        await pool.query(`
+            DELETE FROM public.admin_sessions
+            WHERE expires_at < NOW() - INTERVAL '5 minutes'
+        `);
     } catch (err) {
         console.error('Lỗi cleanup sessions:', err.message);
     }
