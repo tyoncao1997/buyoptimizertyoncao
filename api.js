@@ -14,6 +14,7 @@ const path = require('path');
 const net = require('net');
 const https = require('https');
 const crypto = require('crypto');
+const tls = require('tls');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
@@ -2173,6 +2174,13 @@ const BAND_DURATION_MS = BAND_DURATION_DAYS * 24 * 60 * 60 * 1000;
 
 const BCRYPT_ROUNDS = 10;
 const PORT = process.env.PORT || 3000;
+const IS_PRODUCTION = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const METRICS_BEARER_TOKEN = String(process.env.METRICS_BEARER_TOKEN || '').trim();
+if (METRICS_BEARER_TOKEN &&
+    (Buffer.byteLength(METRICS_BEARER_TOKEN, 'utf8') < 32 || isPlaceholderSecret(METRICS_BEARER_TOKEN) ||
+        METRICS_BEARER_TOKEN === String(JWT_SECRET || '').trim())) {
+    throw new Error('METRICS_BEARER_TOKEN must be a non-placeholder value of at least 32 bytes and independent of JWT_SECRET.');
+}
 const KHOAHOC_URL = process.env.KHOAHOC_URL || 'https://caoquangtuan.net';
 const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://tyoncaommo.vn').trim().replace(/\/+$/, '');
 
@@ -2268,6 +2276,37 @@ const TIER_CONFIG = {
     }
 };
 
+// Public Supabase Root 2021 CA (valid to 2031-04-26), distributed by Supabase at:
+// https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt
+// The embedded certificate is integrity-pinned; DATABASE_SSL_CA may add a
+// project-specific/rotated CA without disabling TLS.
+const SUPABASE_ROOT_CA_SHA256 = '700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7';
+const SUPABASE_ROOT_CA_BASE64 = [
+    'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUR4RENDQXF5Z0F3SUJBZ0lVYkx4TW9kNjJQMmt0Q2lBa3huS0p3dEU5',
+    'VlBZd0RRWUpLb1pJaHZjTkFRRUwKQlFBd2F6RUxNQWtHQTFVRUJoTUNWVk14RURBT0JnTlZCQWdNQjBSbGJIZGhjbVV4RXpB',
+    'UkJnTlZCQWNNQ2s1bApkeUJEWVhOMGJHVXhGVEFUQmdOVkJBb01ERk4xY0dGaVlYTmxJRWx1WXpFZU1Cd0dBMVVFQXd3VlUz',
+    'VndZV0poCmMyVWdVbTl2ZENBeU1ESXhJRU5CTUI0WERUSXhNRFF5T0RFd05UWTFNMW9YRFRNeE1EUXlOakV3TlRZMU0xb3cK',
+    'YXpFTE1Ba0dBMVVFQmhNQ1ZWTXhFREFPQmdOVkJBZ01CMFJsYkhkaGNtVXhFekFSQmdOVkJBY01DazVsZHlCRApZWE4wYkdV',
+    'eEZUQVRCZ05WQkFvTURGTjFjR0ZpWVhObElFbHVZekVlTUJ3R0ExVUVBd3dWVTNWd1lXSmhjMlVnClVtOXZkQ0F5TURJeElF',
+    'TkJNSUlCSWpBTkJna3Foa2lHOXcwQkFRRUZBQU9DQVE4QU1JSUJDZ0tDQVFFQXFRWFcKUXlIT0IrcVIyR0pvYkNxL0NCbVE0',
+    'MEcwb0RtQ0MzbXpWbm44c3Y0WE5lV3RFNVhjRUwwdVZpaDdKbzREa3gxUQpEbUdIQkgxekRmZ3MycVhpTGI2eHB3L0NLUVB5',
+    'cFpXMUpzc09UTUlmUXBwTlE4N0s3NVlhMHAyNVkzZVBTMnQyCkd0dkh4TmpVVjZrak9aakVuMnlXRWNCZHBPVkNVWUJWRkJO',
+    'TUI0WUJIa05SRGEvK1M0dXl3QW9hVFduQ0pMVWkKY3ZUbEhtTXc2eFNRUW4xVWZSUUhrNTBETUNFSjdDeTFSeHJaSnJrWFhS',
+    'UDNMcVFMMmlqSjZGNHlNZmgrR3liNApPNFhham9Wai8rUjRHd3l3S1lyclM4UHJTTnR3eHI1U3RsUU84eklRVVNNaXEyNndN',
+    'OG1nRUxGbFMvMzJVY2x0Ck5hUTF4QlJpemt6cFpjdDlEd0lEQVFBQm8yQXdYakFMQmdOVkhROEVCQU1DQVFZd0hRWURWUjBP',
+    'QkJZRUZLalgKdVhZMzJDenRraEltbmc0eUpOVXRhVVlzTUI4R0ExVWRJd1FZTUJhQUZLalh1WFkzMkN6dGtoSW1uZzR5Sk5V',
+    'dAphVVlzTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3RFFZSktvWklodmNOQVFFTEJRQURnZ0VCQUI4c3B6Tm4rNFZVCnRWeGJk',
+    'TWFYKzM5WjUwc2M3dUFUbXVzMTZqbW1IamhJSHorbC85R2xKNUtxQU1PeDI2bVBaZ2Z6RzdvbmVMMmIKVlcrV2dZVWtUVDNY',
+    'RVBGV25UcDJSSndRYW84L3RZUFhXRUpEYzBXVlFIcnBtbldPRktVL2QzTXFCZ0JtNXkrNgpqQjgxVFUvUkcyclZlclBEV1Ar',
+    'MU1NY05OeTA0OTFDVEw1WFFaN0pmREpKOUNDbVhTZHRUbDR1VVFuU3V2L1F4CkNlYTEzQlgyWmdKYzdBdTMwdmloTGh1YjUy',
+    'RGU0UC80Z29uS3NOSFlkYldqZzdPV0t3TnYveml0R0RWREI5WTIKQ01UeVpLRzNYRXU1R2hsMUxFbkkzUW1FS3NxYUNMdjEy',
+    'Qm5WamJrU2Vac01uZXZKUHMxWWU2VGpqSndkaWs1UApvL2JLaUl6K0ZxOD0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo='
+].join('');
+const SUPABASE_ROOT_CA_PEM = Buffer.from(SUPABASE_ROOT_CA_BASE64, 'base64').toString('utf8');
+if (crypto.createHash('sha256').update(SUPABASE_ROOT_CA_PEM).digest('hex') !== SUPABASE_ROOT_CA_SHA256) {
+    throw new Error('Bundled Supabase TLS trust certificate failed its integrity check.');
+}
+
 function getPostgresConnectionOptions(connectionString) {
     const connectionUrl = String(connectionString || '').trim();
     if (!connectionUrl) {
@@ -2284,13 +2323,16 @@ function getPostgresConnectionOptions(connectionString) {
         throw new Error('DATABASE_URL must use the PostgreSQL protocol.');
     }
 
-    const ssl = { rejectUnauthorized: true };
+    const ssl = {
+        rejectUnauthorized: true,
+        ca: [...tls.rootCertificates, SUPABASE_ROOT_CA_PEM]
+    };
     const configuredCa = String(process.env.DATABASE_SSL_CA || '').trim();
     if (configuredCa) {
         if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(configuredCa)) {
             throw new Error('DATABASE_SSL_CA must contain a PEM-encoded CA certificate.');
         }
-        ssl.ca = configuredCa;
+        ssl.ca.push(configuredCa);
     }
 
     const sslPathOptions = [
@@ -2304,7 +2346,9 @@ function getPostgresConnectionOptions(connectionString) {
         if (parameter === 'sslrootcert' && configuredCa) continue;
         if (certificatePath.toLowerCase() === 'system' && parameter === 'sslrootcert') continue;
         try {
-            ssl[option] = fs.readFileSync(certificatePath, 'utf8');
+            const fileContents = fs.readFileSync(certificatePath, 'utf8');
+            if (option === 'ca') ssl.ca.push(fileContents);
+            else ssl[option] = fileContents;
         } catch {
             throw new Error(`Unable to read PostgreSQL TLS file configured by ${parameter}.`);
         }
@@ -4122,17 +4166,43 @@ async function initForumTables() {
 
 async function migratePlaintextPasswords() {
     try {
-        const { rows } = await pool.query('SELECT username, password FROM users');
+        const batchSize = 100;
         let count = 0;
-        for (const row of rows) {
-            if (row.password && !row.password.startsWith('$2')) {
+        while (true) {
+            const { rows } = await pool.query(
+                `SELECT username, password FROM users
+                 WHERE password IS NOT NULL AND password NOT LIKE '$2%'
+                 ORDER BY username
+                 LIMIT $1`,
+                [batchSize]
+            );
+            if (!rows.length) break;
+
+            const updates = [];
+            for (const row of rows) {
                 try {
-                    const hashed = await bcrypt.hash(row.password, BCRYPT_ROUNDS);
-                    await pool.query('UPDATE users SET password = $1 WHERE username = $2', [hashed, row.username]);
-                    count++;
-                } catch (e) {
-                    console.error(`  ❌ Lỗi hash user ${row.username}:`, e.message);
+                    updates.push({ username: row.username, oldPassword: row.password, passwordHash: await bcrypt.hash(row.password, BCRYPT_ROUNDS) });
+                } catch (error) {
+                    console.error('Không thể migrate một mật khẩu legacy:', error.code || error.name || 'unknown');
                 }
+            }
+            if (!updates.length) break;
+            if (updates.length) {
+                const values = [];
+                const placeholders = updates.map((update, index) => {
+                    const first = index * 3 + 1;
+                    values.push(update.passwordHash, update.username, update.oldPassword);
+                    return `($${first}, $${first + 1}, $${first + 2})`;
+                });
+                const { rowCount } = await pool.query(
+                    `UPDATE users AS target
+                     SET password = updates.password_hash
+                     FROM (VALUES ${placeholders.join(', ')}) AS updates(password_hash, username, old_password)
+                     WHERE target.username = updates.username
+                       AND target.password = updates.old_password`,
+                    values
+                );
+                count += rowCount;
             }
         }
         if (count > 0) console.log(`🔐 [MIGRATE] Đã hash ${count} mật khẩu plaintext cũ`);
@@ -4321,7 +4391,7 @@ const emailTemplates = {
           <tr>
             <td style="padding:48px 44px 32px; background-color:#ffffff;">
               <p style="margin:0 0 8px; color:#0e7490; font-size:12px; letter-spacing:2px; font-weight:600; text-transform:uppercase;">Kính gửi Quý khách</p>
-              <h2 style="margin:0 0 24px; color:#0f172a; font-size:24px; font-weight:600; line-height:1.3;">${fullName}</h2>
+              <h2 style="margin:0 0 24px; color:#0f172a; font-size:24px; font-weight:600; line-height:1.3;">${escapeHtml(fullName)}</h2>
               <p style="margin:0 0 18px; color:#475569; font-size:15px; line-height:1.8;">
                 Thay mặt <strong style="color:#0f172a;">TYONCAOMMO.VN</strong>, chúng tôi trân trọng gửi đến Quý khách lời chào mừng nồng nhiệt nhất.
               </p>
@@ -4329,7 +4399,7 @@ const emailTemplates = {
                 <tr>
                   <td style="background:linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%); border-left:3px solid #d4af37; border-radius:8px; padding:24px 28px;">
                     <p style="margin:0 0 6px; color:#64748b; font-size:11px; letter-spacing:1.5px; font-weight:600; text-transform:uppercase;">Tài khoản đã được kích hoạt</p>
-                    <p style="margin:0; color:#0f172a; font-size:18px; font-weight:600; font-family:'Courier New', monospace;">${username}</p>
+                    <p style="margin:0; color:#0f172a; font-size:18px; font-weight:600; font-family:'Courier New', monospace;">${escapeHtml(username)}</p>
                   </td>
                 </tr>
               </table>
@@ -4361,7 +4431,7 @@ const emailTemplates = {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Chúc mừng bạn đã thăng hạng ${tierDisplayName}</title>
+<title>Chúc mừng bạn đã thăng hạng ${escapeHtml(tierDisplayName)}</title>
 </head>
 <body style="margin:0; padding:0; background:#0a0e1a; font-family:'Segoe UI',Tahoma,Geneva,Verdana,Arial,sans-serif;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:linear-gradient(135deg,#0a0e1a 0%,#0f172a 50%,#0a0e1a 100%); padding:40px 16px;">
@@ -4386,16 +4456,16 @@ const emailTemplates = {
           </tr>
           <tr>
             <td style="padding:32px 44px 8px; text-align:center; background:#ffffff;">
-              <p style="margin:0 0 6px; color:#94a3b8; font-size:11px; letter-spacing:3px; font-weight:600; text-transform:uppercase;">Kính gửi Quý khách ${fullName}</p>
+              <p style="margin:0 0 6px; color:#94a3b8; font-size:11px; letter-spacing:3px; font-weight:600; text-transform:uppercase;">Kính gửi Quý khách ${escapeHtml(fullName)}</p>
               <h2 style="margin:0 0 10px; color:#0f172a; font-size:13px; font-weight:600; letter-spacing:4px; text-transform:uppercase;">Bạn đã chính thức trở thành</h2>
-              <h1 style="margin:0 0 16px; font-size:44px; font-weight:900; letter-spacing:3px; line-height:1.05; background:${metallicGradient}; -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; text-transform:uppercase;">${tierDisplayName}</h1>
-              <p style="margin:0 0 4px; color:${tierColorSecondary}; font-size:14px; font-weight:600; font-style:italic;">"${tagline}"</p>
+              <h1 style="margin:0 0 16px; font-size:44px; font-weight:900; letter-spacing:3px; line-height:1.05; background:${metallicGradient}; -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; text-transform:uppercase;">${escapeHtml(tierDisplayName)}</h1>
+              <p style="margin:0 0 4px; color:${tierColorSecondary}; font-size:14px; font-weight:600; font-style:italic;">"${escapeHtml(tagline)}"</p>
             </td>
           </tr>
           <tr>
             <td style="padding:20px 44px; text-align:center; background:#ffffff;">
               <p style="margin:0; color:#475569; font-size:15px; line-height:1.8;">
-                Với tổng nạp tích lũy <strong style="color:${tierColorSecondary};">${new Intl.NumberFormat('vi-VN').format(totalDeposit)} VNĐ</strong>, Quý khách đã chính thức bước vào hàng ngũ <strong style="color:${tierColorSecondary};">${tierDisplayName}</strong>.
+                Với tổng nạp tích lũy <strong style="color:${tierColorSecondary};">${new Intl.NumberFormat('vi-VN').format(totalDeposit)} VNĐ</strong>, Quý khách đã chính thức bước vào hàng ngũ <strong style="color:${tierColorSecondary};">${escapeHtml(tierDisplayName)}</strong>.
               </p>
             </td>
           </tr>
@@ -4413,7 +4483,7 @@ const emailTemplates = {
                   <td style="padding:20px 24px;">
                     ${benefits.map((b, i) => `
                       <div style="margin-bottom:${i === benefits.length - 1 ? '0' : '12px'}; color:#1e293b; font-size:14px; line-height:1.6; font-weight:600;">
-                        ✓ ${b}
+                        ✓ ${escapeHtml(b)}
                       </div>
                     `).join('')}
                   </td>
@@ -4452,7 +4522,7 @@ const emailTemplates = {
                         <td style="padding: 40px;">
                             <h2 style="margin: 0 0 8px; font-size: 24px; font-weight: 700; color: #0f172a;">Xác thực danh tính thành công</h2>
                             <p style="margin: 0 0 24px; font-size: 15px; line-height: 1.7; color: #334155;">
-                                Xin chào <strong>${fullName}</strong>, yêu cầu xác minh danh tính (KYC) của bạn đã được <strong style="color: #059669;">phê duyệt thành công</strong>.
+                                Xin chào <strong>${escapeHtml(fullName)}</strong>, yêu cầu xác minh danh tính (KYC) của bạn đã được <strong style="color: #059669;">phê duyệt thành công</strong>.
                             </p>
                         </td>
                     </tr>
@@ -4520,16 +4590,16 @@ const emailTemplates = {
       <div style="padding:28px 24px;">
         <div style="background:#f8fafc; border:1px dashed #cbd5e1; border-radius:12px; padding:14px 18px; text-align:center; margin-bottom:24px;">
           <p style="margin:0 0 4px; font-size:10px; text-transform:uppercase; color:#64748b; font-weight:600;">Mã đơn hàng</p>
-          <p style="margin:0; font-size:18px; font-weight:800; color:#1e3a5f;">#${order.orderCode}</p>
+          <p style="margin:0; font-size:18px; font-weight:800; color:#1e3a5f;">#${escapeHtml(order.orderCode)}</p>
         </div>
         <table style="width:100%; border-collapse:separate; border-spacing:0; font-size:14px; border:1px solid #e2e8f0; border-radius:12px; overflow:hidden;">
           <tr>
             <td style="padding:13px 16px; background:#f8fafc; color:#64748b; font-weight:600; width:42%;">Tên khách hàng</td>
-            <td style="padding:13px 16px; color:#0f172a; font-weight:600;">${order.customerName}</td>
+            <td style="padding:13px 16px; color:#0f172a; font-weight:600;">${escapeHtml(order.customerName)}</td>
           </tr>
           <tr>
             <td style="padding:13px 16px; background:#f8fafc; color:#64748b; font-weight:600;">Gói dịch vụ</td>
-            <td style="padding:13px 16px; color:#0f172a; font-weight:600;">${order.planName}</td>
+            <td style="padding:13px 16px; color:#0f172a; font-weight:600;">${escapeHtml(order.planName)}</td>
           </tr>
           <tr>
             <td style="padding:13px 16px; background:#f8fafc; color:#64748b; font-weight:600;">Số tiền</td>
@@ -4540,7 +4610,7 @@ const emailTemplates = {
           <tr>
             <td style="padding:13px 16px; background:#f8fafc; color:#64748b; font-weight:600;">Key kích hoạt</td>
             <td style="padding:13px 16px;">
-              <span style="display:inline-block; background:#eff6ff; color:#1d4ed8; font-family:'Courier New',monospace; font-weight:700; padding:6px 12px; border-radius:8px;">${order.key}</span>
+              <span style="display:inline-block; background:#eff6ff; color:#1d4ed8; font-family:'Courier New',monospace; font-weight:700; padding:6px 12px; border-radius:8px;">${escapeHtml(order.key)}</span>
             </td>
           </tr>
         </table>
@@ -4559,6 +4629,66 @@ const emailTemplates = {
 const app = express();
 app.set('trust proxy', address => ipMatchesBlockList(address, trustedProxyIpBlockList));
 const activeAdminIpBlocks = new Set();
+const API_METRIC_LATENCY_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+const API_METRIC_ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const API_METRIC_ALLOWED_STATUSES = new Set([
+    200, 201, 202, 204, 301, 302, 304, 400, 401, 403, 404, 405, 408, 409,
+    410, 413, 415, 422, 423, 429, 500, 501, 502, 503, 504
+]);
+const apiRequestMetrics = new Map();
+
+function normalizeApiMetricMethod(method) {
+    const normalizedMethod = String(method || '').toUpperCase();
+    return normalizedMethod.length <= 7 && API_METRIC_ALLOWED_METHODS.has(normalizedMethod)
+        ? normalizedMethod
+        : 'OTHER';
+}
+
+function normalizeApiMetricStatus(status) {
+    const numericStatus = Number(status);
+    return API_METRIC_ALLOWED_STATUSES.has(numericStatus) ? String(numericStatus) : 'other';
+}
+
+app.use((req, res, next) => {
+    req.requestId = crypto.randomBytes(16).toString('hex');
+    res.setHeader('X-Request-ID', req.requestId);
+    if (String(req.path || '').toLowerCase() === '/metrics') return next();
+    const startedAt = process.hrtime.bigint();
+    res.once('finish', () => {
+        const durationSeconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+        const routePath = req.route && typeof req.route.path === 'string' ? req.route.path : 'unmatched';
+        const method = normalizeApiMetricMethod(req.method);
+        const status = normalizeApiMetricStatus(res.statusCode);
+        const metricKey = JSON.stringify([method, routePath, status]);
+        let metric = apiRequestMetrics.get(metricKey);
+        if (!metric) {
+            metric = { method, routePath, status, count: 0, errors: 0, durationSum: 0, buckets: Array(API_METRIC_LATENCY_BUCKETS_SECONDS.length).fill(0) };
+            apiRequestMetrics.set(metricKey, metric);
+        }
+        metric.count += 1;
+        if (res.statusCode >= 500) metric.errors += 1;
+        metric.durationSum += durationSeconds;
+        API_METRIC_LATENCY_BUCKETS_SECONDS.forEach((bound, index) => {
+            if (durationSeconds <= bound) metric.buckets[index] += 1;
+        });
+        if (res.statusCode >= 500) {
+            const failureLog = {
+                timestamp: new Date().toISOString(),
+                level: 'error',
+                event: 'http_request_failed',
+                requestId: req.requestId,
+                method,
+                route: routePath,
+                status: Number(res.statusCode),
+                durationMs: Number((durationSeconds * 1000).toFixed(2))
+            };
+            if (req.apiErrorName) failureLog.errorName = req.apiErrorName;
+            if (req.apiErrorCode) failureLog.errorCode = req.apiErrorCode;
+            console.error(JSON.stringify(failureLog));
+        }
+    });
+    return next();
+});
 
 app.use(helmet({
     contentSecurityPolicy: {
@@ -4576,6 +4706,128 @@ app.use(helmet({
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 18: RATE LIMITERS
    ═══════════════════════════════════════════════════════════════════════════ */
+
+async function initApiRateLimitTables() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.api_rate_limit_buckets (
+            bucket_hash CHAR(64) PRIMARY KEY,
+            window_started_at TIMESTAMPTZ NOT NULL,
+            hit_count INTEGER NOT NULL CHECK (hit_count > 0),
+            expires_at TIMESTAMPTZ NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS api_rate_limit_buckets_expiry_idx
+        ON public.api_rate_limit_buckets (expires_at)
+    `);
+    await pool.query('DELETE FROM public.api_rate_limit_buckets WHERE expires_at <= NOW()');
+}
+
+function createDistributedRateLimiter({ scope, maxRequests, windowMs, keyResolver, message }) {
+    return async function distributedRateLimiter(req, res, next) {
+        try {
+            const identity = String(await keyResolver(req) || 'unknown').trim().slice(0, 512) || 'unknown';
+            const bucketHash = crypto.createHmac('sha256', JWT_SECRET)
+                .update(`${scope}\0${identity}`, 'utf8')
+                .digest('hex');
+            const now = Date.now();
+            const windowStartedAt = new Date(Math.floor(now / windowMs) * windowMs);
+            const expiresAt = new Date(windowStartedAt.getTime() + windowMs * 2);
+            const { rows } = await pool.query(
+                `INSERT INTO public.api_rate_limit_buckets AS current_bucket
+                    (bucket_hash, window_started_at, hit_count, expires_at, updated_at)
+                 VALUES ($1, $2, 1, $3, NOW())
+                 ON CONFLICT (bucket_hash) DO UPDATE SET
+                    window_started_at = GREATEST(current_bucket.window_started_at, EXCLUDED.window_started_at),
+                    hit_count = CASE
+                        WHEN current_bucket.window_started_at < EXCLUDED.window_started_at THEN 1
+                        ELSE current_bucket.hit_count + 1
+                    END,
+                    expires_at = GREATEST(current_bucket.expires_at, EXCLUDED.expires_at),
+                    updated_at = NOW()
+                 RETURNING hit_count, window_started_at`,
+                [bucketHash, windowStartedAt, expiresAt]
+            );
+            const hitCount = Number(rows[0] && rows[0].hit_count);
+            const actualWindowStart = new Date(rows[0] && rows[0].window_started_at).getTime();
+            const retryAfterSeconds = Number.isFinite(actualWindowStart)
+                ? Math.max(1, Math.ceil((actualWindowStart + windowMs - now) / 1000))
+                : Math.ceil(windowMs / 1000);
+            res.set('RateLimit-Limit', String(maxRequests));
+            res.set('RateLimit-Remaining', String(Math.max(0, maxRequests - hitCount)));
+            res.set('RateLimit-Reset', String(retryAfterSeconds));
+            if (hitCount > maxRequests) {
+                res.set('Retry-After', String(retryAfterSeconds));
+                res.set('Cache-Control', 'no-store');
+                return res.status(429).json({ success: false, error: message });
+            }
+            return next();
+        } catch (error) {
+            // Fail closed: an unavailable shared limiter must not silently
+            // disable brute-force or global API controls on one instance.
+            console.error(`[SECURITY] Distributed rate limiter unavailable (${scope}):`, error.code || error.name || 'unknown');
+            res.set('Cache-Control', 'no-store');
+            return res.status(503).json({ success: false, error: 'Bộ điều khiển lưu lượng tạm thời không khả dụng.' });
+        }
+    };
+}
+
+const getRateLimitClientIdentity = req =>
+    getClientIp(req) || normalizeAdminIp(req.socket && req.socket.remoteAddress) || 'unresolved-client';
+const globalApiRateLimiter = createDistributedRateLimiter({
+    scope: 'api-global-ip',
+    maxRequests: IS_PRODUCTION ? 600 : 1800,
+    windowMs: 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Quá nhiều yêu cầu từ địa chỉ mạng này. Vui lòng thử lại sau.'
+});
+const distributedUserLoginIpLimiter = createDistributedRateLimiter({
+    scope: 'user-login-ip', maxRequests: 10, windowMs: 15 * 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Quá nhiều lần đăng nhập. Vui lòng thử lại sau 15 phút.'
+});
+const distributedUserLoginAccountLimiter = createDistributedRateLimiter({
+    scope: 'user-login-account', maxRequests: 10, windowMs: 15 * 60 * 1000,
+    keyResolver: async req => {
+        const identifier = typeof req.body?.username === 'string'
+            ? req.body.username.trim().toLowerCase().slice(0, 254)
+            : '';
+        if (!identifier) return 'missing-identifier';
+        const { rows } = await pool.query(
+            `SELECT username FROM public.users
+             WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1`,
+            [identifier]
+        );
+        return `account:${String(rows[0]?.username || identifier).toLowerCase()}`;
+    },
+    message: 'Tài khoản đã vượt quá số lần đăng nhập cho phép. Vui lòng thử lại sau 15 phút.'
+});
+const distributedAdminLoginIpLimiter = createDistributedRateLimiter({
+    scope: 'admin-login-ip', maxRequests: 5, windowMs: 15 * 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Quá nhiều lần xác thực quản trị. Vui lòng thử lại sau 15 phút.'
+});
+const distributedAdminLoginAccountLimiter = createDistributedRateLimiter({
+    scope: 'admin-login-account', maxRequests: 5, windowMs: 15 * 60 * 1000,
+    keyResolver: req => req.path === '/api/admin/login'
+        ? `password:${ADMIN_USERNAME.toLowerCase()}`
+        : 'google-admin-authentication',
+    message: 'Tài khoản quản trị đã vượt quá số lần xác thực cho phép. Vui lòng thử lại sau 15 phút.'
+});
+const distributedRegistrationEmailLimiter = createDistributedRateLimiter({
+    scope: 'registration-otp-email', maxRequests: 5, windowMs: 15 * 60 * 1000,
+    keyResolver: req => typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase().slice(0, 254)
+        : 'missing-email',
+    message: 'Email đã vượt quá số lần yêu cầu hoặc kiểm tra OTP cho phép. Vui lòng thử lại sau 15 phút.'
+});
+const distributedPasswordChangeLimiter = createDistributedRateLimiter({
+    scope: 'password-change-account', maxRequests: 5, windowMs: 15 * 60 * 1000,
+    keyResolver: req => `account:${String(req.username || 'unknown').toLowerCase()}`,
+    message: 'Quá nhiều lần đổi mật khẩu. Vui lòng thử lại sau 15 phút.'
+});
+let apiRateLimitCleanupInterval = null;
 
 const adminLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, max: 2400,
@@ -4668,34 +4920,60 @@ app.use('/api/admin/', adminLimiter);
    SECTION 19: CORS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const CORS_ALLOWED_ORIGINS = [
+function normalizeCorsOrigin(value) {
+    try {
+        const parsed = new URL(String(value || '').trim());
+        const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase());
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+            (IS_PRODUCTION && (parsed.protocol !== 'https:' || isLocalhost)) ||
+            (!IS_PRODUCTION && parsed.protocol === 'http:' && !isLocalhost)) {
+            return null;
+        }
+        return parsed.origin;
+    } catch (_) {
+        return null;
+    }
+}
+
+const CORS_ALLOWED_ORIGIN_VALUES = [
     FRONTEND_URL,
+    ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()),
     'https://buyoptimizertc.infinityfreeapp.com',
     'https://tcgmmo.infinityfreeapp.com',
     'https://buyoptimizertyoncao.onrender.com',
-    'https://tyoncaommotesting.vercel.app',
     'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    'http://localhost:5500',
-    'http://127.0.0.1:5500',
-    'http://localhost:8765',
-    'http://127.0.0.1:8765'
-].map(origin => origin.replace(/\/+$/, ''));
+    ...(!IS_PRODUCTION ? [
+        'http://localhost:3000', 'http://127.0.0.1:3000',
+        'http://localhost:5500', 'http://127.0.0.1:5500',
+        'http://localhost:8765', 'http://127.0.0.1:8765'
+    ] : [])
+].map(normalizeCorsOrigin).filter(Boolean);
+const CORS_ALLOWED_ORIGINS = [...new Set(CORS_ALLOWED_ORIGIN_VALUES)];
 const CORS_ALLOWED_ORIGIN_SET = new Set(CORS_ALLOWED_ORIGINS);
 
 app.use(cors({
     origin: CORS_ALLOWED_ORIGINS,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Idempotency-Key']
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Idempotency-Key'],
+    exposedHeaders: ['X-Request-ID']
 }));
 
 app.use((req, res, next) => {
     const requestIp = getClientIp(req);
     if (requestIp && activeAdminIpBlocks.has(requestIp)) {
         return res.status(403).json({ success: false, error: 'Địa chỉ IP này đã bị chặn bởi quản trị viên.' });
+    }
+    return next();
+});
+
+app.use((req, res, next) => {
+    if (req.method === 'OPTIONS') return next();
+    const requestPath = String(req.path || '').toLowerCase();
+    if (requestPath === '/api' || requestPath.startsWith('/api/') ||
+        (requestPath === '/' && req.method === 'POST')) {
+        return globalApiRateLimiter(req, res, next);
     }
     return next();
 });
@@ -4737,14 +5015,17 @@ async function requireUserSession(req, res, next) {
         const lastActivity = new Date(session.last_activity).getTime();
         const createdAt = new Date(session.created_at).getTime();
         const expiresAt = session.expires_at ? new Date(session.expires_at).getTime() : null;
-        const isRememberedSession = expiresAt && (expiresAt - createdAt > 2 * 24 * 60 * 60 * 1000);
+        if (session.last_activity == null || session.created_at == null ||
+            !Number.isFinite(lastActivity) || !Number.isFinite(createdAt) ||
+            !Number.isFinite(expiresAt) || createdAt > now || lastActivity > now + 5 * 60 * 1000 ||
+            now >= expiresAt) {
+            await pool.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
+            return res.status(401).json({ success: false, error: 'Phiên đã hết hạn hoặc không hợp lệ.', code: 'ABSOLUTE_TIMEOUT' });
+        }
+        const isRememberedSession = expiresAt - createdAt > 2 * 24 * 60 * 60 * 1000;
 
         if (!isRememberedSession && (now - lastActivity > SESSION_IDLE_TIMEOUT_MS)) {
             return res.status(401).json({ success: false, error: 'Phiên đã hết hạn do không hoạt động quá 60 phút.', code: 'IDLE_TIMEOUT' });
-        }
-        if (now > expiresAt) {
-            await pool.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
-            return res.status(401).json({ success: false, error: 'Phiên đã hết hạn tuyệt đối.', code: 'ABSOLUTE_TIMEOUT' });
         }
         if (session.token === token) {
             await pool.query(
@@ -4789,10 +5070,14 @@ async function requireAuthOnly(req, res, next) {
         const session = rows[0];
         const now = Date.now();
         const expiresAt = session.expires_at ? new Date(session.expires_at).getTime() : null;
-
-        if (now > expiresAt) {
+        const createdAt = new Date(session.created_at).getTime();
+        const lastActivity = new Date(session.last_activity).getTime();
+        if (session.created_at == null || session.last_activity == null ||
+            !Number.isFinite(expiresAt) || !Number.isFinite(createdAt) ||
+            !Number.isFinite(lastActivity) || createdAt > now ||
+            lastActivity > now + 5 * 60 * 1000 || now >= expiresAt) {
             await pool.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
-            return res.status(401).json({ success: false, error: 'Phiên đã hết hạn tuyệt đối.', code: 'ABSOLUTE_TIMEOUT' });
+            return res.status(401).json({ success: false, error: 'Phiên đã hết hạn hoặc không hợp lệ.', code: 'ABSOLUTE_TIMEOUT' });
         }
         if (session.token === token) {
             await pool.query(
@@ -5004,7 +5289,7 @@ app.get('/api/config', (req, res) => {
     });
 });
 
-app.post('/api/admin/google-login', loginLimiter, async (req, res) => {
+app.post('/api/admin/google-login', loginLimiter, distributedAdminLoginIpLimiter, distributedAdminLoginAccountLimiter, async (req, res) => {
     try {
         const { credential } = req.body;
         if (!credential) return res.status(400).json({ success: false, error: 'Thiếu credential' });
@@ -5031,7 +5316,7 @@ app.post('/api/admin/google-login', loginLimiter, async (req, res) => {
     }
 });
 
-app.post('/api/admin/login', loginLimiter, async (req, res) => {
+app.post('/api/admin/login', loginLimiter, distributedAdminLoginIpLimiter, distributedAdminLoginAccountLimiter, async (req, res) => {
     try {
         const { username, password } = req.body;
         if (!username || !password) return res.status(400).json({ error: 'Thiếu thông tin đăng nhập' });
@@ -5096,7 +5381,7 @@ app.post('/api/admin/logout', requireAdminToken, async (req, res) => {
     }
 });
 
-app.post('/api/admin/google-token', loginLimiter, async (req, res) => {
+app.post('/api/admin/google-token', loginLimiter, distributedAdminLoginIpLimiter, distributedAdminLoginAccountLimiter, async (req, res) => {
     try {
         const { code, redirectUri } = req.body;
         if (!code) return res.status(400).json({ success: false, error: 'Thiếu code' });
@@ -6024,11 +6309,17 @@ async function createPcmbOrder(req, res) {
 app.post('/api/create-order', requireUserSession, requireActiveUser, createPcmbOrder);
 app.post('/api/create-optimizer-order', requireUserSession, requireActiveUser, createPcmbOrder);
 
-app.get('/api/order-status/:orderCode', async (req, res) => {
+app.get('/api/order-status/:orderCode', requireUserSession, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         const { orderCode } = req.params;
-        const { rows } = await pool.query('SELECT * FROM orders WHERE order_code = $1', [orderCode]);
+        const { rows } = await pool.query(
+            `SELECT order_code, status, key, amount, paid_amount, paid_at, plan_name, note
+             FROM orders
+             WHERE order_code = $1 AND LOWER(customer_username) = LOWER($2)
+             LIMIT 1`,
+            [orderCode, req.username]
+        );
         if (rows.length === 0) {
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
         }
@@ -10139,6 +10430,14 @@ app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegra
             transactionOpen = false;
             return res.status(403).json({ success: false, error: 'Telegram ID không thuộc thành viên group nhân viên.' });
         }
+        // Serialize balance check + reservation against every other wallet
+        // writer using the employee row as the ledger account lock.
+        const lockedEmployee = await lockEmployeeAccount(client, employee.username);
+        if (!lockedEmployee) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(403).json({ success: false, error: 'Tài khoản nhân viên không còn hoạt động.' });
+        }
         const withdrawalsEnabled = await getEmployeeSetting(client, 'withdrawals_enabled', true);
         if (withdrawalsEnabled !== true) {
             await client.query('ROLLBACK');
@@ -10154,7 +10453,7 @@ app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegra
                 ? `Số tiền rút phải từ ${minimum.toLocaleString('vi-VN')}đ đến ${maximum.toLocaleString('vi-VN')}đ.`
                 : `Số tiền rút tối thiểu là ${minimum.toLocaleString('vi-VN')}đ.` });
         }
-        const wallet = await getEmployeeWalletSummary(client, employee.username);
+        const wallet = await getEmployeeWalletSummary(client, lockedEmployee.username);
         if (wallet.available < amount) {
             await client.query('ROLLBACK');
             transactionOpen = false;
@@ -11526,7 +11825,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
    SECTION 28: USER AUTH (Register / Login / Reset)
    ═══════════════════════════════════════════════════════════════════════════ */
 
-app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, async (req, res) => {
+app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distributedRegistrationEmailLimiter, async (req, res) => {
     try {
         const { email } = req.body || {};
         if (!email || !isValidEmail(email)) {
@@ -11608,7 +11907,7 @@ app.post('/api/send-register-otp', (req, res, next) => {
     app._router.handle(req, res, next);
 });
 
-app.post('/api/register', checkRegistrationIpLock, async (req, res) => {
+app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailLimiter, async (req, res) => {
     let client;
     let transactionOpen = false;
     try {
@@ -11984,10 +12283,13 @@ app.post('/api/reset-password', passwordResetApplyLimiter, async (req, res) => {
     }
 });
 
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccountLimiter, async (req, res) => {
     try {
-        const { username, password, rememberMe } = req.body;
-        if (!username || !password) return res.status(400).json({ success: false, error: 'Thiếu thông tin' });
+        const { username, password, rememberMe } = req.body || {};
+        if (typeof username !== 'string' || typeof password !== 'string' ||
+            !username.trim() || !password || username.length > 254 || password.length > 1024) {
+            return res.status(400).json({ success: false, error: 'Thông tin đăng nhập không hợp lệ.' });
+        }
 
         const { rows: matchedUsers } = await pool.query(
             `SELECT * FROM users
@@ -12006,8 +12308,14 @@ app.post('/api/login', async (req, res) => {
             if (passwordMatch) {
                 try {
                     const hashed = await bcrypt.hash(password, BCRYPT_ROUNDS);
-                    await pool.query('UPDATE users SET password = $1 WHERE username = $2', [hashed, dbUser.username]);
-                } catch (_) {}
+                    const { rowCount } = await pool.query(
+                        'UPDATE users SET password = $1 WHERE username = $2 AND password = $3',
+                        [hashed, dbUser.username, dbUser.password]
+                    );
+                    if (rowCount !== 1) passwordMatch = false;
+                } catch (_) {
+                    passwordMatch = false;
+                }
             }
         }
         if (!passwordMatch) return res.status(401).json({ success: false, error: 'Sai tài khoản hoặc mật khẩu' });
@@ -15638,20 +15946,22 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
     }
 });
 
-app.post('/api/change-password', requireUserSession, async (req, res) => {
-    try {
-        const { username, oldPassword, newPassword } = req.body;
-        if (!username || !oldPassword || !newPassword) {
-            return res.status(400).json({ success: false, error: 'Vui lòng nhập đầy đủ thông tin' });
-        }
-        if (newPassword.length < 6) {
-            return res.status(400).json({ success: false, error: 'Mật khẩu mới phải có ít nhất 6 ký tự' });
-        }
-        if (req.username.toLowerCase() !== username.trim().toLowerCase()) {
-            return res.status(403).json({ success: false, error: 'Không có quyền' });
-        }
+app.post('/api/change-password', requireUserSession, distributedPasswordChangeLimiter, async (req, res) => {
+    const body = req.body || {};
+    const oldPassword = body.oldPassword;
+    const newPassword = body.newPassword;
+    if (typeof oldPassword !== 'string' || typeof newPassword !== 'string' ||
+        !oldPassword || !newPassword || oldPassword.length > 1024 || newPassword.length > 1024) {
+        return res.status(400).json({ success: false, error: 'Vui lòng nhập thông tin mật khẩu hợp lệ.' });
+    }
+    if (newPassword.length < 6) {
+        return res.status(400).json({ success: false, error: 'Mật khẩu mới phải có ít nhất 6 ký tự' });
+    }
 
-        const dbUser = await getUserByUsername(username);
+    let client;
+    let transactionOpen = false;
+    try {
+        const dbUser = await getUserByUsername(req.username);
         if (!dbUser) return res.status(404).json({ success: false, error: 'Không tìm thấy người dùng' });
 
         let oldMatch = false;
@@ -15663,17 +15973,29 @@ app.post('/api/change-password', requireUserSession, async (req, res) => {
         if (!oldMatch) return res.status(400).json({ success: false, error: 'Mật khẩu cũ không chính xác' });
 
         const newHashed = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-        await pool.query(
-            'UPDATE users SET password = $1 WHERE LOWER(username) = LOWER($2)',
-            [newHashed, username.trim()]
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rowCount } = await client.query(
+            `UPDATE users SET password = $1
+             WHERE LOWER(username) = LOWER($2) AND password = $3`,
+            [newHashed, req.username, dbUser.password]
         );
-
-        await pool.query('DELETE FROM sessions WHERE LOWER(username) = LOWER($1)', [username.trim()]);
-
-        res.json({ success: true, message: 'Đổi mật khẩu thành công! Vui lòng đăng nhập lại.' });
+        if (rowCount !== 1) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(409).json({ success: false, error: 'Thông tin tài khoản vừa thay đổi. Vui lòng đăng nhập lại.' });
+        }
+        await client.query('DELETE FROM sessions WHERE LOWER(username) = LOWER($1)', [req.username]);
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return res.json({ success: true, message: 'Đổi mật khẩu thành công! Vui lòng đăng nhập lại.' });
     } catch (err) {
-        console.error('Change password error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        if (client && transactionOpen) await client.query('ROLLBACK').catch(() => {});
+        console.error('Change password error:', err.code || err.name || 'unknown');
+        return res.status(500).json({ success: false, error: 'Không thể đổi mật khẩu lúc này.' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -16366,48 +16688,7 @@ app.get('/api/auth/google/callback', async (req, res) => {
         }
     }
 
-    const { code } = req.query;
-    if (!code) return res.redirect(`${FRONTEND_URL}?error=GoogleAuthFailed`);
-
-    try {
-        const baseUrl = process.env.BASE_URL || 'https://buyoptimizertyoncao.onrender.com';
-        const redirectUri = `${baseUrl}/api/auth/google/callback`;
-        
-        const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                code,
-                client_id: GOOGLE_CLIENT_ID,
-                client_secret: process.env.GOOGLE_CLIENT_SECRET,
-                redirect_uri: redirectUri,
-                grant_type: 'authorization_code'
-            })
-        });
-        const tokenData = await tokenRes.json();
-
-        if (tokenData.error) throw new Error(tokenData.error_description);
-        
-        const userRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-            headers: { Authorization: `Bearer ${tokenData.access_token}` }
-        });
-        const googleUser = await userRes.json();
-        const email = (googleUser.email || '').toLowerCase();
-        const fullName = googleUser.name || email.split('@')[0];
-
-        const tempToken = crypto.randomBytes(32).toString('hex');
-        const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-        await pool.query(
-            `INSERT INTO google_temp_tokens (token, email, full_name, expires_at)
-             VALUES ($1, $2, $3, $4)`,
-            [tempToken, email, fullName, expiresAt]
-        );
-        
-        res.redirect(`${FRONTEND_URL}/?google_token=${tempToken}`);
-    } catch (err) {
-        console.error('Google callback error:', err);
-        res.redirect(`${FRONTEND_URL}?error=GoogleAuthFailed`);
-    }
+    return res.status(400).type('text').send('Yêu cầu đăng nhập Google cần state hợp lệ và gắn với phiên trình duyệt.');
 });
 
 app.post('/api/user/google-me', async (req, res) => {
@@ -17450,19 +17731,23 @@ app.post('/api/admin/confirm-key', requireAdminToken, async (req, res) => {
 app.post('/api/check-key', publicKeyLookupLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-        const { key } = req.body;
-        if (!key) return res.status(400).json({ error: 'Thiếu key' });
+        const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+        if (!key || key.length > 256) return res.status(400).json({ error: 'Key không hợp lệ.' });
 
         await cleanupExpiredKeys();
         const db = await readStorage();
-        const k = db.keys.find(x => x.key.toUpperCase() === key.trim().toUpperCase());
+        const k = db.keys.find(x => typeof x.key === 'string' && x.key.toUpperCase() === key.toUpperCase());
         if (!k) return res.status(404).json({ error: 'Key không tồn tại' });
 
         const rem = calcRemainingTime(k.createdAt, k.status);
         res.json({
             success: true,
             keyData: {
-                ...k,
+                key: k.key,
+                plan: k.plan,
+                status: k.status,
+                createdAt: k.createdAt,
+                expiresAt: k.expiresAt,
                 remainingTime: rem && !rem.isExpired ? { hours: rem.hours, minutes: rem.minutes } : null
             }
         });
@@ -17472,11 +17757,11 @@ app.post('/api/check-key', publicKeyLookupLimiter, async (req, res) => {
     }
 });
 
-app.post('/api/search-keys', publicKeyLookupLimiter, async (req, res) => {
+app.post('/api/search-keys', requireAdminToken, publicKeyLookupLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-        const { query } = req.body;
-        if (!query) return res.status(400).json({ error: 'Nhập từ khóa' });
+        const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+        if (!query || query.length > 256) return res.status(400).json({ error: 'Từ khóa không hợp lệ.' });
         const term = query.trim().toUpperCase();
 
         await cleanupExpiredKeys();
@@ -17502,7 +17787,7 @@ app.post('/api/search-keys', publicKeyLookupLimiter, async (req, res) => {
     }
 });
 
-app.get('/api/confirmed-keys', publicKeyLookupLimiter, async (req, res) => {
+app.get('/api/confirmed-keys', requireAdminToken, publicKeyLookupLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         await cleanupExpiredKeys();
@@ -17546,13 +17831,17 @@ app.get('/api/feedbacks', async (req, res) => {
     }
 });
 
-app.post('/api/submit-feedback', async (req, res) => {
+app.post('/api/submit-feedback', requireUserSession, requireActiveUser, async (req, res) => {
     try {
-        const { username, rating, content, images } = req.body;
+        const { rating, content, images } = req.body || {};
+        const username = req.username;
 
-        if (!username) return res.status(400).json({ error: 'Thiếu thông tin người dùng!' });
-        if (!rating || rating < 1 || rating > 5) return res.status(400).json({ error: 'Đánh giá phải từ 1 đến 5 sao!' });
-        if (!content || content.trim().length === 0) return res.status(400).json({ error: 'Nội dung đánh giá không được để trống!' });
+        if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) {
+            return res.status(400).json({ error: 'Đánh giá phải từ 1 đến 5 sao!' });
+        }
+        if (typeof content !== 'string' || !content.trim() || content.length > 5000) {
+            return res.status(400).json({ error: 'Nội dung đánh giá không hợp lệ.' });
+        }
         if (!pool) return res.status(500).json({ error: 'DB chưa sẵn sàng' });
 
         const user = await getUserByUsername(username);
@@ -17624,6 +17913,54 @@ app.post('/api/admin/feedbacks', requireAdminToken, async (req, res) => {
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 37: HEALTH
    ═══════════════════════════════════════════════════════════════════════════ */
+
+app.get('/health/live', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({ status: 'live' });
+});
+
+app.get('/health/ready', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        await pool.query({ text: 'SELECT 1', query_timeout: 2000 });
+        return res.status(200).json({ status: 'ready' });
+    } catch (_) {
+        return res.status(503).json({ status: 'not_ready' });
+    }
+});
+
+app.get('/metrics', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (IS_PRODUCTION && !METRICS_BEARER_TOKEN) return res.sendStatus(404);
+    if (METRICS_BEARER_TOKEN &&
+        !safeCompareToken(String(req.get('Authorization') || ''), `Bearer ${METRICS_BEARER_TOKEN}`)) {
+        return res.sendStatus(401);
+    }
+    const escapeLabel = value => String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/\n/g, '\\n')
+        .replace(/"/g, '\\"');
+    const lines = [
+        '# HELP tyoncao_http_requests_total HTTP requests by method, route, and status.',
+        '# TYPE tyoncao_http_requests_total counter',
+        '# HELP tyoncao_http_errors_total HTTP 5xx responses by method, route, and status.',
+        '# TYPE tyoncao_http_errors_total counter',
+        '# HELP tyoncao_http_request_duration_seconds HTTP request duration histogram.',
+        '# TYPE tyoncao_http_request_duration_seconds histogram'
+    ];
+    for (const metric of apiRequestMetrics.values()) {
+        const labels = `method="${escapeLabel(metric.method)}",route="${escapeLabel(metric.routePath)}",status="${escapeLabel(metric.status)}"`;
+        lines.push(`tyoncao_http_requests_total{${labels}} ${metric.count}`);
+        lines.push(`tyoncao_http_errors_total{${labels}} ${metric.errors}`);
+        API_METRIC_LATENCY_BUCKETS_SECONDS.forEach((bound, index) => {
+            lines.push(`tyoncao_http_request_duration_seconds_bucket{${labels},le="${bound}"} ${metric.buckets[index]}`);
+        });
+        lines.push(`tyoncao_http_request_duration_seconds_bucket{${labels},le="+Inf"} ${metric.count}`);
+        lines.push(`tyoncao_http_request_duration_seconds_sum{${labels}} ${metric.durationSum}`);
+        lines.push(`tyoncao_http_request_duration_seconds_count{${labels}} ${metric.count}`);
+    }
+    res.type('text/plain; version=0.0.4; charset=utf-8').send(`${lines.join('\n')}\n`);
+});
 
 app.get('/api/health', async (req, res) => {
     let orderStats = { total: 0, pending: 0, paid: 0, underpaid: 0 };
@@ -18404,61 +18741,76 @@ app.post('/api/admin/band-user-warning', requireAdminToken, async (req, res) => 
    ═══════════════════════════════════════════════════════════════════════════ */
 
 app.post('/api/user/appeal-band', requireAuthOnly, async (req, res) => {
+    let client;
+    let transactionOpen = false;
+    let appealId = null;
     try {
-        const { bandId, content, confirmed } = req.body;
+        const { bandId: rawBandId, content, confirmed } = req.body || {};
+        const bandId = String(rawBandId || '').trim();
         const username = req.username;
 
-        if (!confirmed) {
+        if (!bandId || bandId.length > 64 || !confirmed) {
             return res.status(400).json({ success: false, error: 'Bạn phải xác nhận nội dung là sự thật' });
         }
 
-        if (!content || content.trim().length < 20) {
+        if (typeof content !== 'string' || content.trim().length < 20 || content.length > 4000) {
             return res.status(400).json({ success: false, error: 'Nội dung kháng cáo phải ít nhất 20 ký tự' });
         }
 
-        const { rows: bandRows } = await pool.query(
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows: bandRows } = await client.query(
             `SELECT * FROM ${BAND_SCHEDULES_TABLE}
-             WHERE id = $1 AND LOWER(username) = LOWER($2)`,
+             WHERE id = $1 AND LOWER(username) = LOWER($2)
+             FOR UPDATE`,
             [bandId, username]
         );
 
         if (bandRows.length === 0) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(404).json({ success: false, error: 'Không tìm thấy cảnh báo band' });
         }
 
         const band = bandRows[0];
         if (band.status !== 'pending') {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Cảnh báo này đã được xử lý' });
         }
 
-        const { rows: existingRows } = await pool.query(
+        const { rows: existingRows } = await client.query(
             `SELECT id FROM ${BAND_APPEALS_TABLE}
              WHERE band_id = $1 AND LOWER(username) = LOWER($2) AND status = 'pending'`,
             [bandId, username]
         );
 
         if (existingRows.length > 0) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Bạn đã gửi kháng cáo, vui lòng chờ xử lý' });
         }
 
-        const appealId = `appeal_${Date.now()}_${generateSecureRandomToken(6)}`;
+        appealId = `appeal_${Date.now()}_${generateSecureRandomToken(6)}`;
         const now = Date.now();
 
-        await pool.query(
+        await client.query(
             `INSERT INTO ${BAND_APPEALS_TABLE}
              (id, band_id, username, content, confirmed, status, created_at)
              VALUES ($1, $2, $3, $4, TRUE, 'pending', $5)`,
             [appealId, bandId, username, content.trim(), now]
         );
 
-        await pool.query(
+        const { rowCount } = await client.query(
             `UPDATE ${BAND_SCHEDULES_TABLE}
              SET status = 'appealing', appeal_id = $1
-             WHERE id = $2`,
+             WHERE id = $2 AND status = 'pending'`,
             [appealId, bandId]
         );
+        if (rowCount !== 1) throw new Error('Band schedule changed while filing appeal.');
 
-        await pool.query(
+        await client.query(
             `UPDATE notification_recipients
              SET appeal_status = 'pending', has_appealed = TRUE
              WHERE notification_id IN (
@@ -18467,12 +18819,15 @@ app.post('/api/user/appeal-band', requireAuthOnly, async (req, res) => {
             [bandId, username]
         );
 
-        await createUserNotification({
+        await client.query('COMMIT');
+        transactionOpen = false;
+
+        createUserNotification({
             username,
             title: '📩 Đã nhận kháng cáo của bạn',
             contentHtml: `<p>Kháng cáo của bạn đã được ghi nhận. Chúng tôi sẽ xem xét trong thời gian sớm nhất.</p><p>Mã kháng cáo: <strong>${appealId}</strong></p>`,
             type: 'appeal_received'
-        });
+        }).catch(error => console.error('Appeal notification failed:', error.message));
 
         console.log(`📩 [APPEAL] User ${username} đã kháng cáo band ${bandId}`);
 
@@ -18483,8 +18838,11 @@ app.post('/api/user/appeal-band', requireAuthOnly, async (req, res) => {
         });
 
     } catch (err) {
-        console.error('appeal-band error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server: ' + err.message });
+        if (client && transactionOpen) await client.query('ROLLBACK').catch(() => {});
+        console.error('appeal-band error:', err.code || err.name || 'unknown');
+        res.status(500).json({ success: false, error: 'Không thể gửi kháng cáo lúc này.' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -18773,19 +19131,17 @@ async function initNotificationTables() {
 
             if (missingCols.length > 0) {
                 console.warn(`⚠️ [Notification] Bảng notification_recipients thiếu cột: ${missingCols.join(', ')}`);
-                console.warn('🔄 [Notification] Đang xóa và tạo lại bảng notification_recipients...');
-                await client.query(`DROP TABLE IF EXISTS notification_recipients CASCADE;`);
+                console.warn('🔄 [Notification] Đang bổ sung cột thiếu mà không xóa dữ liệu notification_recipients...');
                 await client.query(`
-                    CREATE TABLE notification_recipients (
-                        id SERIAL PRIMARY KEY,
-                        notification_id INTEGER REFERENCES notifications(id) ON DELETE CASCADE,
-                        username TEXT NOT NULL,
-                        email TEXT NOT NULL,
-                        read_status VARCHAR(20) DEFAULT 'unread',
-                        email_status VARCHAR(20) DEFAULT 'pending',
-                        error_message TEXT,
-                        sent_at TIMESTAMP
-                    );
+                    ALTER TABLE notification_recipients
+                        ADD COLUMN IF NOT EXISTS id BIGSERIAL,
+                        ADD COLUMN IF NOT EXISTS notification_id INTEGER,
+                        ADD COLUMN IF NOT EXISTS username TEXT,
+                        ADD COLUMN IF NOT EXISTS email TEXT,
+                        ADD COLUMN IF NOT EXISTS read_status VARCHAR(20) DEFAULT 'unread',
+                        ADD COLUMN IF NOT EXISTS email_status VARCHAR(20) DEFAULT 'pending',
+                        ADD COLUMN IF NOT EXISTS error_message TEXT,
+                        ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP;
                 `);
             } else {
                 console.log('✅ [Notification] Bảng notification_recipients đã đúng cấu trúc.');
@@ -18883,6 +19239,7 @@ async function initNotificationTables() {
     } catch (err) {
         console.error('❌ [Notification] Lỗi khởi tạo bảng:', err.message);
         console.error('❌ Chi tiết:', err.stack);
+        throw err;
     } finally {
         client.release();
     }
@@ -18897,9 +19254,10 @@ async function checkAndExecuteBands() {
         const now = Date.now();
 
         const { rows: dueBands } = await pool.query(
-            `SELECT * FROM ${BAND_SCHEDULES_TABLE}
+            `SELECT id FROM ${BAND_SCHEDULES_TABLE}
              WHERE status IN ('pending', 'appealing')
-               AND scheduled_at <= $1`,
+               AND scheduled_at <= $1
+             ORDER BY scheduled_at, id`,
             [now]
         );
 
@@ -18907,62 +19265,90 @@ async function checkAndExecuteBands() {
 
         console.log(`⏰ [BAND CRON] Có ${dueBands.length} band đến hạn xử lý`);
 
-        for (const band of dueBands) {
-            const { rows: appealRows } = await pool.query(
-                `SELECT status FROM ${BAND_APPEALS_TABLE}
-                 WHERE band_id = $1 AND status IN ('pending', 'approved')`,
-                [band.id]
-            );
-
-            if (appealRows.length > 0) {
-                const appealStatus = appealRows[0].status;
-                if (appealStatus === 'approved') {
-                    await pool.query(
-                        `UPDATE ${BAND_SCHEDULES_TABLE} 
-                         SET status = 'cancelled', cancelled_reason = 'appeal_approved'
-                         WHERE id = $1`,
-                        [band.id]
-                    );
-                }
-                // Nếu appealStatus === 'pending' → chờ admin duyệt, chưa band
-                continue;
-            }
-
+        for (const candidate of dueBands) {
             const client = await pool.connect();
+            let transactionOpen = false;
+            let executedBand = null;
             try {
                 await client.query('BEGIN');
+                transactionOpen = true;
+                const { rows: bandRows } = await client.query(
+                    `SELECT id, username, reason, status, scheduled_at
+                     FROM ${BAND_SCHEDULES_TABLE}
+                     WHERE id = $1 AND status IN ('pending', 'appealing')
+                       AND scheduled_at <= $2
+                     FOR UPDATE`,
+                    [candidate.id, now]
+                );
+                const band = bandRows[0];
+                if (!band) {
+                    await client.query('ROLLBACK');
+                    transactionOpen = false;
+                    continue;
+                }
+
+                // Read the appeal after locking the schedule row. Appeal creation
+                // takes the same row lock, preventing a late appeal from racing
+                // with the ban transaction.
+                const { rows: appealRows } = await client.query(
+                    `SELECT id, status FROM ${BAND_APPEALS_TABLE}
+                     WHERE band_id = $1 AND status IN ('pending', 'approved')
+                     ORDER BY created_at DESC LIMIT 1`,
+                    [band.id]
+                );
+                if (appealRows[0]?.status === 'pending') {
+                    await client.query(
+                        `UPDATE ${BAND_SCHEDULES_TABLE}
+                         SET status = 'appealing', appeal_id = $1 WHERE id = $2`,
+                        [appealRows[0].id, band.id]
+                    );
+                    await client.query('COMMIT');
+                    transactionOpen = false;
+                    continue;
+                }
+                if (appealRows[0]?.status === 'approved') {
+                    await client.query(
+                        `UPDATE ${BAND_SCHEDULES_TABLE}
+                         SET status = 'cancelled', cancelled_at = $1,
+                             cancelled_reason = 'appeal_approved'
+                         WHERE id = $2`,
+                        [now, band.id]
+                    );
+                    await client.query('COMMIT');
+                    transactionOpen = false;
+                    continue;
+                }
 
                 await client.query(
                     `UPDATE users SET status = 'banned' WHERE LOWER(username) = LOWER($1)`,
                     [band.username]
                 );
-
                 await client.query(
                     `DELETE FROM sessions WHERE LOWER(username) = LOWER($1)`,
                     [band.username]
                 );
-
                 await client.query(
                     `UPDATE ${BAND_SCHEDULES_TABLE} SET status = 'executed' WHERE id = $1`,
                     [band.id]
                 );
-
                 await client.query('COMMIT');
-
-                await createUserNotification({
-                    username: band.username,
-                    title: '🚫 Tài khoản của bạn đã bị khóa',
-                    contentHtml: `<p>Tài khoản của bạn đã bị khóa vì vi phạm chính sách.</p><p>Lý do: ${escapeHtml(band.reason)}</p>`,
-                    type: 'band_executed'
-                });
-
-                console.log(`🔒 [BAND] Đã tự động khóa tài khoản ${band.username} (quá hạn 7 ngày)`);
-
+                transactionOpen = false;
+                executedBand = band;
             } catch (err) {
-                await client.query('ROLLBACK');
-                console.error(`❌ [BAND] Lỗi xử lý band ${band.id}:`, err.message);
+                if (transactionOpen) await client.query('ROLLBACK').catch(() => {});
+                console.error(`❌ [BAND] Lỗi xử lý band ${candidate.id}:`, err.message);
             } finally {
                 client.release();
+            }
+
+            if (executedBand) {
+                await createUserNotification({
+                    username: executedBand.username,
+                    title: '🚫 Tài khoản của bạn đã bị khóa',
+                    contentHtml: `<p>Tài khoản của bạn đã bị khóa vì vi phạm chính sách.</p><p>Lý do: ${escapeHtml(executedBand.reason)}</p>`,
+                    type: 'band_executed'
+                }).catch(error => console.error('Band notification failed:', error.message));
+                console.log(`🔒 [BAND] Đã tự động khóa tài khoản ${executedBand.username} (quá hạn 7 ngày)`);
             }
         }
     } catch (err) {
@@ -18978,22 +19364,42 @@ let backgroundJobsStarted = false;
 const backgroundJobIntervals = [];
 const backgroundJobTimeouts = [];
 
+async function runWithDistributedJobLock(jobName, callback) {
+    const lockName = `tyoncaommo-job:${String(jobName)}`;
+    const client = await pool.connect();
+    let acquired = false;
+    try {
+        const { rows } = await client.query(
+            'SELECT pg_try_advisory_lock(hashtext($1)) AS acquired',
+            [lockName]
+        );
+        acquired = rows[0]?.acquired === true;
+        if (!acquired) return false;
+        return await callback();
+    } finally {
+        if (acquired) {
+            await client.query('SELECT pg_advisory_unlock(hashtext($1))', [lockName])
+                .catch(error => console.error(`[OPS] Could not release distributed job lock (${jobName}):`, error.code || error.name || 'unknown'));
+        }
+        client.release();
+    }
+}
+
 function startBackgroundJobs() {
     if (backgroundJobsStarted) return;
     backgroundJobsStarted = true;
 
     backgroundJobIntervals.push(
         setInterval(() => {
-            checkAndExecuteBands().catch(err => console.error('Band cron error:', err.message));
+            runWithDistributedJobLock('band-enforcement', checkAndExecuteBands)
+                .catch(err => console.error('Band cron error:', err.message));
         }, 60 * 60 * 1000),
         setInterval(() => {
-            cleanupExpiredKeys().catch(err => console.error('cleanupExpiredKeys error:', err.message));
+            runWithDistributedJobLock('legacy-key-cleanup', cleanupExpiredKeys)
+                .catch(err => console.error('cleanupExpiredKeys error:', err.message));
         }, CLEANUP_INTERVAL_MS),
-        setInterval(() => {
-            migratePlaintextPasswords().catch(err => console.error('migratePassword error:', err.message));
-        }, 60 * 60 * 1000),
         setInterval(async () => {
-            try {
+            await runWithDistributedJobLock('session-cleanup', async () => {
                 const { rowCount } = await pool.query(`
                     DELETE FROM sessions
                     WHERE expires_at < NOW()
@@ -19004,14 +19410,17 @@ function startBackgroundJobs() {
                     DELETE FROM public.admin_sessions
                     WHERE expires_at < NOW() - INTERVAL '5 minutes'
                 `);
-            } catch (err) {
-                console.error('Lỗi cleanup sessions:', err.message);
-            }
+            }).catch(err => console.error('Lỗi cleanup sessions:', err.message));
         }, 10 * 60 * 1000)
     );
     backgroundJobTimeouts.push(setTimeout(() => {
-        checkAndExecuteBands().catch(err => console.error('Band init check error:', err.message));
+        runWithDistributedJobLock('band-enforcement', checkAndExecuteBands)
+            .catch(err => console.error('Band init check error:', err.message));
     }, 30000));
+    backgroundJobTimeouts.push(setTimeout(() => {
+        runWithDistributedJobLock('legacy-password-migration', migratePlaintextPasswords)
+            .catch(err => console.error('migratePassword error:', err.message));
+    }, 5000));
     backgroundJobIntervals.concat(backgroundJobTimeouts).forEach(timer => timer.unref());
 }
 
@@ -20816,8 +21225,11 @@ app.patch('/api/admin/forum/ads/:adId/review', requireAdminToken, async (req, re
 app.use((req, res) => res.status(404).json({ error: 'API không tồn tại: ' + req.path }));
 
 app.use((err, req, res, next) => {
-    console.error('❌ Server error:', err);
-    res.status(500).json({ error: 'Hệ thống đang gặp sự cố, vui lòng thử lại sau.' });
+    const errorName = String(err && err.name || 'Error');
+    const errorCode = String(err && err.code || '');
+    req.apiErrorName = /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(errorName) ? errorName : 'Error';
+    req.apiErrorCode = /^[A-Z0-9_-]{1,64}$/.test(errorCode) ? errorCode : undefined;
+    return res.status(500).json({ error: 'Hệ thống đang gặp sự cố, vui lòng thử lại sau.' });
 });
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -20826,6 +21238,7 @@ app.use((err, req, res, next) => {
 
 async function startServer() {
     await initDB();
+    await initApiRateLimitTables();
     await initSePayPaymentIndexes();
     await initAdminDashboardTables();
     await initEmployeeTelegramTables();
@@ -20847,6 +21260,11 @@ async function startServer() {
         });
     }, 15000);
     adminIpBlockRefresh.unref();
+    apiRateLimitCleanupInterval = setInterval(() => {
+        pool.query('DELETE FROM public.api_rate_limit_buckets WHERE expires_at <= NOW()')
+            .catch(error => console.error('[SECURITY] Rate-limit bucket cleanup failed:', error.code || error.name || 'unknown'));
+    }, 15 * 60 * 1000);
+    apiRateLimitCleanupInterval.unref();
 
     let sepayReconciliationInterval = null;
     const server = app.listen(PORT, async () => {
@@ -20861,7 +21279,7 @@ async function startServer() {
         console.log(`╚══════════════════════════════════════════════════════════════╝`);
         console.log(`🌐 Server: http://localhost:${PORT}`);
         console.log(`🔐 JWT Security: BẬT`);
-        console.log(`🛡️  Rate Limit: giới hạn chung API đã tắt; giới hạn đăng nhập/OTP riêng vẫn bật`);
+        console.log(`🛡️  Rate Limit: distributed API/IP/account limits enabled`);
         console.log(`📧 Email (Gmail API): ${process.env.GMAIL_CLIENT_ID ? '✅ Online' : '❌ Fail'}`);
         console.log(`📨 Telegram Bot: ${TELEGRAM_ENABLED ? '✅ Online' : '❌ Fail'}`);
         console.log(`☁️  Storage Keys/Feedbacks: ${USE_GIST ? 'GitHub Gist' : 'LOCAL FILE'}`);
@@ -20890,6 +21308,7 @@ async function startServer() {
         console.log(`\n👋 Nhận ${sig}, đang tắt server...`);
         stopBackgroundJobs();
         clearInterval(adminIpBlockRefresh);
+        if (apiRateLimitCleanupInterval) clearInterval(apiRateLimitCleanupInterval);
         if (sepayReconciliationInterval) clearInterval(sepayReconciliationInterval);
         const forceExit = setTimeout(() => process.exit(1), 10000);
         forceExit.unref();
