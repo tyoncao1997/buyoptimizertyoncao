@@ -122,6 +122,12 @@ function getExplicitLegacyEncryptionKey() {
     return secret ? deriveEncryptionKey(secret) : null;
 }
 
+try {
+    getCurrentEncryptionKey();
+} catch (error) {
+    console.error(`[CONFIG] ${CURRENT_SECRET_ENV} is unavailable; encrypted-data features are disabled: ${error.message}`);
+}
+
 function encryptWithKey(value, key, versioned) {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -435,9 +441,9 @@ function isTelegramOrderDetailLine(line) {
 function maskTelegramOrderDetailLine(line) {
   const source = String(line || '');
   const separator = source.indexOf(':');
-  if (separator < 0) return '<tg-spoiler>••••••••</tg-spoiler>';
-  const label = source.slice(0, separator + 1);
-  return `${label} <tg-spoiler>••••••••</tg-spoiler>`;
+  const label = separator >= 0 ? source.slice(0, separator + 1) : '';
+  const hiddenLine = label ? `${label} ••••••••` : '••••••••';
+  return `<tg-spoiler>${escapeTelegramHtml(hiddenLine)}</tg-spoiler>`;
 }
 
 function telegramContactKeyboard() {
