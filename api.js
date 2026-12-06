@@ -8021,7 +8021,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                     order_row.paid_at, order_row.confirmed_by, order_row.note,
                     order_row.transaction_id, order_row.sepay_transaction_id,
                     order_row.remote_tool, order_row.remote_id, order_row.remote_pass,
-                    order_row.assigned_employee,
+                     COALESCE(order_row.assigned_employee, employee_assignment.username) AS assigned_employee,
                     archive.archived_by, archive.archived_at, archive.reason AS archive_reason,
                     CASE
                         WHEN telegram.status = 'sending'
@@ -8040,6 +8040,8 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
              LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
              LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
              LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = order_row.order_code
+             LEFT JOIN public.telegram_employees AS employee_assignment
+                    ON employee_assignment.telegram_id = order_row.assigned_employee_telegram_id
              WHERE ${whereClause}
              ORDER BY CASE
                           WHEN order_row.status = 'processing' THEN 0
@@ -8935,7 +8937,7 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
             if (employee) {
                 if (order.status === 'processing' && String(order.assigned_employee_telegram_id || '') === telegramId) {
                     alreadyAssigned = true;
-                } else if (order.status !== 'paid' || order.assigned_employee) {
+                } else if (order.status !== 'paid' || order.assigned_employee || order.assigned_employee_telegram_id != null) {
                     return res.status(409).json({ success: false, error: 'Đơn đã được tiếp nhận hoặc không còn khả dụng.' });
                 } else {
                     const active = await pool.query(
@@ -9077,14 +9079,17 @@ app.post('/api/telegram/employee/wallet-history', requireAdminToken, requireTele
 
 app.post('/api/telegram/employee/orders', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     try {
-        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        const telegramId = String(req.body && req.body.telegramId || '').trim();
+        const employee = await getTelegramEmployee(pool, telegramId);
         if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
             `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
                     customer_name, customer_username, customer_phone
-             FROM public.orders WHERE LOWER(assigned_employee) = LOWER($1)
+             FROM public.orders
+             WHERE assigned_employee_telegram_id = $1
+                OR (assigned_employee_telegram_id IS NULL AND LOWER(assigned_employee) = LOWER($2))
              ORDER BY employee_claimed_at DESC NULLS LAST, created_at DESC LIMIT 100`,
-            [employee.username]
+            [telegramId, employee.username]
         );
         return res.json({ success: true, data: { orders: rows.map(row => ({
             orderCode: row.order_code, plan: row.plan, planName: row.plan_name,
@@ -9102,15 +9107,18 @@ app.post('/api/telegram/employee/orders', requireAdminToken, requireTelegramInte
 app.post('/api/telegram/employee/order-detail', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     const orderCode = String(req.body && req.body.orderCode || '').trim();
     try {
-        const employee = await getTelegramEmployee(pool, req.body && req.body.telegramId);
+        const telegramId = String(req.body && req.body.telegramId || '').trim();
+        const employee = await getTelegramEmployee(pool, telegramId);
         if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
             `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
                     customer_name, customer_username, customer_phone, remote_tool, remote_id,
                     remote_pass, assigned_employee, employee_commission_rate_bps, employee_commission_amount
              FROM public.orders
-             WHERE order_code = $1 AND LOWER(assigned_employee) = LOWER($2)`,
-            [orderCode, employee.username]
+             WHERE order_code = $1
+               AND (assigned_employee_telegram_id = $2
+                    OR (assigned_employee_telegram_id IS NULL AND LOWER(assigned_employee) = LOWER($3)))`,
+            [orderCode, telegramId, employee.username]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Đơn không tồn tại hoặc chưa được giao cho bạn.' });
         const row = rows[0];
@@ -9212,7 +9220,7 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
                 'Đơn chưa thanh toán đủ hoặc không còn khả dụng.', 409, 'ORDER_NOT_CLAIMABLE'
             );
         }
-        if (order.assigned_employee) {
+        if (order.assigned_employee || order.assigned_employee_telegram_id != null) {
             throw createTelegramClaimError(
                 'Đơn này đã được một nhân viên khác tiếp nhận.', 409, 'ORDER_ALREADY_ASSIGNED'
             );
@@ -9236,13 +9244,13 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
 
         claimStage = 'order-assignment-update';
         const { rows: updated } = await client.query(
-            `UPDATE public.orders SET status = 'processing', assigned_employee = $1,
-                    assigned_employee_telegram_id = $2,
-                    employee_claimed_at = NOW(), note = CONCAT(COALESCE(note, ''), $3)
-             WHERE order_code = $4 AND status = 'paid' AND assigned_employee IS NULL
+            `UPDATE public.orders SET status = 'processing',
+                    assigned_employee_telegram_id = $1, employee_claimed_at = NOW()
+             WHERE order_code = $2 AND status = 'paid'
+               AND NULLIF(BTRIM(assigned_employee), '') IS NULL
+               AND assigned_employee_telegram_id IS NULL
              RETURNING order_code, status, employee_claimed_at`,
-            [employee.username, normalizedTelegramId,
-                ` | Nhân viên ${employee.username} (Telegram ID ${normalizedTelegramId}) đã tiếp nhận.`, normalizedOrderCode]
+            [normalizedTelegramId, normalizedOrderCode]
         );
         if (!updated.length) {
             throw createTelegramClaimError('Đơn vừa được nhân viên khác tiếp nhận.', 409, 'ORDER_ALREADY_ASSIGNED');
@@ -9955,11 +9963,14 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
         }
-        if (rows[0].status === 'processing' && rows[0].assigned_employee) {
+        if (rows[0].status === 'processing' &&
+            (rows[0].assigned_employee || rows[0].assigned_employee_telegram_id != null)) {
             await client.query('ROLLBACK');
+            const assignedEmployee = rows[0].assigned_employee ||
+                `Telegram ID ${rows[0].assigned_employee_telegram_id}`;
             return res.status(409).json({
                 success: false,
-                error: `Đơn đã giao cho nhân viên ${rows[0].assigned_employee}; chỉ nhân viên đó mới được hoàn tất.`
+                error: `Đơn đã giao cho nhân viên ${assignedEmployee}; chỉ nhân viên đó mới được hoàn tất.`
             });
         }
         const isOptimizerOrder = ['basic', 'advanced', 'pro'].includes(String(rows[0].plan || '').toLowerCase());
