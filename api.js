@@ -2268,9 +2268,61 @@ const TIER_CONFIG = {
     }
 };
 
+function getPostgresConnectionOptions(connectionString) {
+    const connectionUrl = String(connectionString || '').trim();
+    if (!connectionUrl) {
+        return { connectionString: connectionUrl, ssl: { rejectUnauthorized: true } };
+    }
+
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(connectionUrl);
+    } catch {
+        throw new Error('DATABASE_URL must be a valid PostgreSQL connection URL.');
+    }
+    if (!['postgres:', 'postgresql:'].includes(parsedUrl.protocol)) {
+        throw new Error('DATABASE_URL must use the PostgreSQL protocol.');
+    }
+
+    const ssl = { rejectUnauthorized: true };
+    const configuredCa = String(process.env.DATABASE_SSL_CA || '').trim();
+    if (configuredCa) {
+        if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(configuredCa)) {
+            throw new Error('DATABASE_SSL_CA must contain a PEM-encoded CA certificate.');
+        }
+        ssl.ca = configuredCa;
+    }
+
+    const sslPathOptions = [
+        ['sslrootcert', 'ca'],
+        ['sslcert', 'cert'],
+        ['sslkey', 'key']
+    ];
+    for (const [parameter, option] of sslPathOptions) {
+        const certificatePath = parsedUrl.searchParams.get(parameter);
+        if (!certificatePath) continue;
+        if (parameter === 'sslrootcert' && configuredCa) continue;
+        if (certificatePath.toLowerCase() === 'system' && parameter === 'sslrootcert') continue;
+        try {
+            ssl[option] = fs.readFileSync(certificatePath, 'utf8');
+        } catch {
+            throw new Error(`Unable to read PostgreSQL TLS file configured by ${parameter}.`);
+        }
+    }
+    const keyPassphrase = parsedUrl.searchParams.get('sslpassword');
+    if (keyPassphrase) ssl.passphrase = keyPassphrase;
+
+    // node-postgres replaces the `ssl` object when SSL parameters remain in
+    // the URL. Translate them above, then remove them and always require
+    // verified TLS; a URL's sslmode must never silently disable verification.
+    for (const parameter of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword']) {
+        parsedUrl.searchParams.delete(parameter);
+    }
+    return { connectionString: parsedUrl.toString(), ssl };
+}
+
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: true },
+    ...getPostgresConnectionOptions(process.env.DATABASE_URL),
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000
@@ -2303,8 +2355,7 @@ async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messa
 }
 
 const emailLogPool = new Pool({
-    connectionString: process.env.EMAIL_LOG_DATABASE_URL || process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: true },
+    ...getPostgresConnectionOptions(process.env.EMAIL_LOG_DATABASE_URL || process.env.DATABASE_URL),
     max: 5,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000
@@ -2893,6 +2944,9 @@ async function initDB() {
         console.log(`✅ Đã kết nối Supabase. Tổng số Users: ${rows[0].count}`);
     } catch (err) {
         console.error('❌ Lỗi kết nối Supabase:', err.message);
+        if (['SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED'].includes(err.code)) {
+            console.error('TLS của PostgreSQL vẫn được xác minh. Tải CA certificate trong Supabase > Database > SSL Configuration và cấu hình biến DATABASE_SSL_CA trên Render.');
+        }
         throw err;
     }
 }
@@ -18916,44 +18970,58 @@ async function checkAndExecuteBands() {
     }
 }
 
-// Chạy cron mỗi 1 giờ
-setInterval(() => {
-    checkAndExecuteBands().catch(err => console.error('Band cron error:', err.message));
-}, 60 * 60 * 1000);
-
-// Chạy lần đầu sau 30s khi server start
-setTimeout(() => {
-    checkAndExecuteBands().catch(err => console.error('Band init check error:', err.message));
-}, 30000);
-
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 50: GLOBAL CLEANUP CRONS
    ═══════════════════════════════════════════════════════════════════════════ */
 
-setInterval(() => {
-    cleanupExpiredKeys().catch(err => console.error('cleanupExpiredKeys error:', err.message));
-}, CLEANUP_INTERVAL_MS);
+let backgroundJobsStarted = false;
+const backgroundJobIntervals = [];
+const backgroundJobTimeouts = [];
 
-setInterval(() => {
-    migratePlaintextPasswords().catch(err => console.error('migratePassword error:', err.message));
-}, 60 * 60 * 1000);
+function startBackgroundJobs() {
+    if (backgroundJobsStarted) return;
+    backgroundJobsStarted = true;
 
-setInterval(async () => {
-    try {
-        const { rowCount } = await pool.query(`
-            DELETE FROM sessions
-            WHERE expires_at < NOW()
-               OR (NOW() - last_activity) > INTERVAL '60 minutes'
-        `);
-        if (rowCount > 0) console.log(`🧹 Đã dọn ${rowCount} session hết hạn.`);
-        await pool.query(`
-            DELETE FROM public.admin_sessions
-            WHERE expires_at < NOW() - INTERVAL '5 minutes'
-        `);
-    } catch (err) {
-        console.error('Lỗi cleanup sessions:', err.message);
-    }
-}, 10 * 60 * 1000);
+    backgroundJobIntervals.push(
+        setInterval(() => {
+            checkAndExecuteBands().catch(err => console.error('Band cron error:', err.message));
+        }, 60 * 60 * 1000),
+        setInterval(() => {
+            cleanupExpiredKeys().catch(err => console.error('cleanupExpiredKeys error:', err.message));
+        }, CLEANUP_INTERVAL_MS),
+        setInterval(() => {
+            migratePlaintextPasswords().catch(err => console.error('migratePassword error:', err.message));
+        }, 60 * 60 * 1000),
+        setInterval(async () => {
+            try {
+                const { rowCount } = await pool.query(`
+                    DELETE FROM sessions
+                    WHERE expires_at < NOW()
+                       OR (NOW() - last_activity) > INTERVAL '60 minutes'
+                `);
+                if (rowCount > 0) console.log(`🧹 Đã dọn ${rowCount} session hết hạn.`);
+                await pool.query(`
+                    DELETE FROM public.admin_sessions
+                    WHERE expires_at < NOW() - INTERVAL '5 minutes'
+                `);
+            } catch (err) {
+                console.error('Lỗi cleanup sessions:', err.message);
+            }
+        }, 10 * 60 * 1000)
+    );
+    backgroundJobTimeouts.push(setTimeout(() => {
+        checkAndExecuteBands().catch(err => console.error('Band init check error:', err.message));
+    }, 30000));
+    backgroundJobIntervals.concat(backgroundJobTimeouts).forEach(timer => timer.unref());
+}
+
+function stopBackgroundJobs() {
+    backgroundJobIntervals.forEach(clearInterval);
+    backgroundJobTimeouts.forEach(clearTimeout);
+    backgroundJobIntervals.length = 0;
+    backgroundJobTimeouts.length = 0;
+    backgroundJobsStarted = false;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 51: FORUM API
@@ -20782,6 +20850,7 @@ async function startServer() {
 
     let sepayReconciliationInterval = null;
     const server = app.listen(PORT, async () => {
+        startBackgroundJobs();
         if (SEPAY_CHECKOUT_CONFIGURED) {
             runSepayReconciliationSweep();
             sepayReconciliationInterval = setInterval(runSepayReconciliationSweep, 60000);
@@ -20819,6 +20888,7 @@ async function startServer() {
         if (shutting) return;
         shutting = true;
         console.log(`\n👋 Nhận ${sig}, đang tắt server...`);
+        stopBackgroundJobs();
         clearInterval(adminIpBlockRefresh);
         if (sepayReconciliationInterval) clearInterval(sepayReconciliationInterval);
         const forceExit = setTimeout(() => process.exit(1), 10000);
