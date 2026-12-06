@@ -212,6 +212,11 @@ function isTelegramOrderDetailLine(line) {
   return /^(👤|📲|🔗|🖥|🆔|🔐|📎|📝|Tài khoản:)/u.test(String(line || ''));
 }
 
+function hiddenTelegramOrderDetailLine() {
+  // Never put hidden personal data in the group message; spoiler only this neutral mask.
+  return '<tg-spoiler>░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓░▒▓</tg-spoiler>';
+}
+
 function telegramContactKeyboard() {
   return {
     inline_keyboard: [[{
@@ -223,10 +228,15 @@ function telegramContactKeyboard() {
 
 function renderTelegramOrderText(messageText, { detailsHidden = false, statusLabel = null, parseMarkup = false } = {}) {
   return String(messageText || '').split('\n').map(line => {
-    const renderedLine = statusLabel && line.startsWith('📌 Trạng thái:')
-      ? `📌 Trạng thái: ${statusLabel}`
+    const statusPrefix = line.startsWith('📌 Trạng thái:')
+      ? '📌 Trạng thái:'
+      : line.startsWith('Trạng thái:') ? 'Trạng thái:' : null;
+    const renderedLine = statusLabel && statusPrefix
+      ? `${statusPrefix} ${statusLabel}`
       : line;
-    if (detailsHidden && isTelegramOrderDetailLine(renderedLine)) return null;
+    if (detailsHidden && isTelegramOrderDetailLine(renderedLine)) {
+      return hiddenTelegramOrderDetailLine();
+    }
     const safeLine = parseMarkup
       ? escapeTelegramHtmlPreservingMarkup(renderedLine)
       : escapeTelegramHtml(renderedLine);
@@ -236,7 +246,7 @@ function renderTelegramOrderText(messageText, { detailsHidden = false, statusLab
 
 function hideTelegramOrderDetails(messageText) {
   return String(messageText || '').split('\n')
-    .filter(line => !isTelegramOrderDetailLine(line))
+    .map(line => isTelegramOrderDetailLine(line) ? hiddenTelegramOrderDetailLine() : line)
     .join('\n');
 }
 
@@ -1316,14 +1326,15 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
 
   const completed = action === 'done';
   const status = completed ? 'completed' : 'rejected';
+  let employeeOrderWasCompleted = false;
   try {
     let result;
     if (orderType === 'ord') {
       result = employee
         ? completed
-          ? await callApi(`/api/telegram/orders/${encodeURIComponent(orderId)}/complete`, {
-              telegramId: String(ctx.from.id),
-              startKey
+          ? await completeTelegramEmployeeOrder({
+              orderCode: orderId,
+              telegramId: String(ctx.from.id)
             })
           : { success: false, error: 'Nhân viên không được tự hủy hoặc hoàn tiền đơn.' }
         : await callApi(
@@ -1354,6 +1365,7 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
       const errorMessage = result && result.error ? String(result.error) : 'Không thể cập nhật đơn hàng.';
       return ctx.answerCbQuery(errorMessage.slice(0, 180));
     }
+    employeeOrderWasCompleted = Boolean(employee && orderType === 'ord' && completed);
 
     const finalStatus = orderType === 'pr' && completed
       ? 'Đã đăng bài'
@@ -1409,7 +1421,9 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done):([^:]+)(?::([a
     return ctx.answerCbQuery(String(successMessage).slice(0, 180));
   } catch (error) {
     console.error(`[TG] Không thể cập nhật đơn ${orderId}:`, error.message);
-    return ctx.answerCbQuery('Lỗi kết nối hoặc cập nhật đơn thất bại.');
+    return ctx.answerCbQuery(employeeOrderWasCompleted
+      ? 'Đơn đã hoàn tất và hoa hồng đã ghi nhận; mở /orders để kiểm tra.'
+      : String(error && error.message || 'Lỗi kết nối hoặc cập nhật đơn thất bại.').slice(0, 180));
   }
 });
 
@@ -9354,99 +9368,189 @@ app.post('/api/telegram/orders/:orderCode/claim', requireAdminToken, requireTele
     }
 });
 
-app.post('/api/telegram/orders/:orderCode/complete', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
-    const orderCode = String(req.params.orderCode || '').trim();
-    const telegramId = String(req.body && req.body.telegramId || '').trim();
+async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
+    const normalizedOrderCode = String(orderCode || '').trim();
+    const normalizedTelegramId = String(telegramId || '').trim();
     let client;
+    let transactionOpen = false;
+    let stage = 'employee-membership-check';
     try {
+        const employee = await getTelegramEmployee(pool, normalizedTelegramId);
+        if (!employee) {
+            throw createTelegramClaimError('Chỉ thành viên group nhân viên mới dùng được.', 403, 'EMPLOYEE_NOT_GROUP_MEMBER');
+        }
+
+        stage = 'database-connect';
         client = await pool.connect();
+        stage = 'transaction-begin';
         await client.query('BEGIN');
+        transactionOpen = true;
+
+        stage = 'order-lock';
         const { rows: orders } = await client.query(
-                    `SELECT order_code, plan, plan_name, amount, paid_amount, status, assigned_employee,
-                            assigned_employee_telegram_id,
-                    customer_username, employee_commission_amount
+            `SELECT order_code, plan, plan_name, amount, paid_amount, status,
+                    assigned_employee_telegram_id, customer_username
              FROM public.orders WHERE order_code = $1 FOR UPDATE`,
-            [orderCode]
+            [normalizedOrderCode]
         );
         if (!orders.length) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
-        }
-        const employee = await getTelegramEmployee(client, telegramId);
-        if (!employee || String(orders[0].assigned_employee_telegram_id || '') !== telegramId) {
-            await client.query('ROLLBACK');
-            return res.status(403).json({ success: false, error: 'Chỉ nhân viên được giao đơn mới có thể hoàn tất.' });
+            throw createTelegramClaimError('Không tìm thấy đơn hàng.', 404, 'ORDER_NOT_FOUND');
         }
         const order = orders[0];
+        if (String(order.assigned_employee_telegram_id || '') !== normalizedTelegramId) {
+            throw createTelegramClaimError('Đơn này không được giao cho Telegram ID của bạn.', 403, 'ORDER_NOT_ASSIGNED_TO_EMPLOYEE');
+        }
+
+        stage = 'commission-idempotency-check';
+        const { rows: existingCommissions } = await client.query(
+            `SELECT employee_telegram_id, employee_username, gross_amount, rate_bps, amount
+             FROM public.employee_commissions WHERE order_code = $1 FOR UPDATE`,
+            [normalizedOrderCode]
+        );
+        if (order.status === 'completed' && existingCommissions.length) {
+            const existing = existingCommissions[0];
+            const ownerId = String(existing.employee_telegram_id || '');
+            const sameEmployee = ownerId
+                ? ownerId === normalizedTelegramId
+                : String(existing.employee_username || '').toLowerCase() === String(employee.username || '').toLowerCase();
+            if (!sameEmployee) {
+                throw createTelegramClaimError('Đơn đã hoàn tất bởi nhân viên khác.', 409, 'ORDER_ALREADY_COMPLETED');
+            }
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return {
+                success: true,
+                message: `Đơn ${normalizedOrderCode} đã hoàn tất trước đó.`,
+                data: { commission: {
+                    amount: Number(existing.amount),
+                    rateBps: Number(existing.rate_bps),
+                    grossAmount: Number(existing.gross_amount)
+                }, employee: employee.username, alreadyCompleted: true }
+            };
+        }
         if (order.status !== 'processing') {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ success: false, error: 'Đơn phải ở trạng thái đang xử lý và chưa hoàn tất.' });
+            throw createTelegramClaimError('Đơn phải ở trạng thái đang xử lý mới hoàn tất được.', 409, 'ORDER_NOT_PROCESSING');
         }
         if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ success: false, error: 'Đơn chưa được thanh toán đủ.' });
+            throw createTelegramClaimError('Đơn chưa được thanh toán đủ.', 409, 'ORDER_NOT_FULLY_PAID');
         }
-        const existingCommission = await client.query(
-            `SELECT 1 FROM public.employee_commissions WHERE order_code = $1`, [orderCode]
-        );
-        if (existingCommission.rows.length) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ success: false, error: 'Đơn đã ghi nhận hoa hồng trước đó.' });
+        if (existingCommissions.length) {
+            throw createTelegramClaimError('Đơn đã có hoa hồng nhưng trạng thái chưa đồng bộ; cần Admin kiểm tra.', 409, 'COMMISSION_ALREADY_EXISTS');
         }
-        // Hoa hồng cố định 20%, gắn với Telegram ID của người hoàn tất đơn.
+
+        // Hoa hồng 20% được ghi nhận theo Telegram ID của nhân viên nhận đơn.
         const rateBps = 2000;
         const grossAmount = Number(order.amount);
         const commissionAmount = Math.floor(grossAmount * rateBps / 10000);
-        if (!Number.isSafeInteger(commissionAmount) || commissionAmount <= 0) throw new Error('Tiền hoa hồng tính được không hợp lệ.');
+        if (!Number.isSafeInteger(commissionAmount) || commissionAmount <= 0) {
+            throw createTelegramClaimError('Tiền hoa hồng tính được không hợp lệ.', 409, 'INVALID_COMMISSION_AMOUNT');
+        }
+
+        stage = 'order-completion-update';
         await client.query(
             `UPDATE public.orders
              SET status = 'completed', employee_completed_at = NOW(),
-                 employee_commission_rate_bps = $1, employee_commission_amount = $2,
-                 note = CONCAT(COALESCE(note, ''), $3)
-             WHERE order_code = $4`,
-            [rateBps, commissionAmount, ` | Nhân viên ${employee.username} đã hoàn tất.`, orderCode]
+                 employee_commission_rate_bps = $1, employee_commission_amount = $2
+             WHERE order_code = $3 AND status = 'processing'
+               AND assigned_employee_telegram_id = $4`,
+            [rateBps, commissionAmount, normalizedOrderCode, normalizedTelegramId]
         );
+        stage = 'commission-insert';
         await client.query(
             `INSERT INTO public.employee_commissions
                  (order_code, employee_username, employee_telegram_id, gross_amount, rate_bps, amount)
              VALUES ($1,$2,$3,$4,$5,$6)`,
-            [orderCode, employee.username, telegramId, grossAmount, rateBps, commissionAmount]
+            [normalizedOrderCode, employee.username, normalizedTelegramId, grossAmount, rateBps, commissionAmount]
         );
-        const inserted = await writeEmployeeWalletTransaction(client, {
+        stage = 'wallet-credit';
+        const walletInserted = await writeEmployeeWalletTransaction(client, {
             username: employee.username,
             type: 'commission',
             availableDelta: commissionAmount,
-            referenceKey: `commission:${orderCode}`,
-            description: `Hoa hồng đơn ${orderCode}`,
+            referenceKey: `commission:${normalizedOrderCode}`,
+            description: `Hoa hồng đơn ${normalizedOrderCode}`,
             createdBy: `employee:${employee.username}`
         });
-        if (!inserted) throw new Error('Giao dịch hoa hồng của đơn đã tồn tại.');
-        if (order.customer_username) {
-            const notice = `Đơn ${orderCode} đã hoàn thành.`;
-            await insertUserNotification(client, {
-                username: order.customer_username,
-                title: 'Đơn hàng đã hoàn thành',
-                contentHtml: `<p>${escapeHtml(notice)}</p>`,
-                contentText: notice,
-                type: 'order',
-                targetUrl: '/user/orders.html'
-            });
+        if (!walletInserted) {
+            throw createTelegramClaimError('Giao dịch hoa hồng đã tồn tại; cần Admin kiểm tra trạng thái đơn.', 409, 'COMMISSION_WALLET_ALREADY_EXISTS');
         }
-        await recordAdminActivity(client, `employee:${employee.username}`, null,
-            'employee_order_completed', 'order', orderCode,
-            { grossAmount, commissionRateBps: rateBps, commissionAmount, telegramId });
+
+        if (order.customer_username) {
+            stage = 'completion-customer-notification';
+            await client.query('SAVEPOINT employee_complete_notification');
+            try {
+                const notice = `Đơn ${normalizedOrderCode} đã hoàn thành.`;
+                await insertUserNotification(client, {
+                    username: order.customer_username,
+                    title: 'Đơn hàng đã hoàn thành',
+                    contentHtml: `<p>${escapeHtml(notice)}</p>`,
+                    contentText: notice,
+                    type: 'order',
+                    targetUrl: '/user/orders.html'
+                });
+                await client.query('RELEASE SAVEPOINT employee_complete_notification');
+            } catch (notificationError) {
+                await client.query('ROLLBACK TO SAVEPOINT employee_complete_notification');
+                await client.query('RELEASE SAVEPOINT employee_complete_notification');
+                console.warn(`[TG] Bỏ qua thông báo hoàn tất cho khách của đơn ${normalizedOrderCode}:`, notificationError.message);
+            }
+        }
+
+        stage = 'completion-audit';
+        await client.query('SAVEPOINT employee_complete_audit');
+        try {
+            await recordAdminActivity(client, `employee:${employee.username}`, null,
+                'employee_order_completed', 'order', normalizedOrderCode,
+                { grossAmount, commissionRateBps: rateBps, commissionAmount, telegramId: normalizedTelegramId });
+            await client.query('RELEASE SAVEPOINT employee_complete_audit');
+        } catch (auditError) {
+            await client.query('ROLLBACK TO SAVEPOINT employee_complete_audit');
+            await client.query('RELEASE SAVEPOINT employee_complete_audit');
+            console.warn(`[TG] Bỏ qua audit hoàn tất đơn ${normalizedOrderCode}:`, auditError.message);
+        }
+
+        stage = 'transaction-commit';
         await client.query('COMMIT');
-        return res.json({ success: true, message: `Đã hoàn tất đơn ${orderCode}.`, data: {
-            commission: { amount: commissionAmount, rateBps, grossAmount },
-            employee: employee.username
-        } });
+        transactionOpen = false;
+        return {
+            success: true,
+            message: `Đã hoàn tất đơn ${normalizedOrderCode}.`,
+            data: { commission: { amount: commissionAmount, rateBps, grossAmount }, employee: employee.username }
+        };
     } catch (error) {
-        if (client) { try { await client.query('ROLLBACK'); } catch (_) {} }
-        if (error.code === '23505') return res.status(409).json({ success: false, error: 'Hoa hồng đơn này đã được ghi nhận.' });
-        console.error('Nhân viên hoàn tất đơn thất bại:', error.message);
-        return res.status(500).json({ success: false, error: 'Không thể hoàn tất đơn lúc này.' });
+        if (client && transactionOpen) await client.query('ROLLBACK').catch(() => {});
+        if (error && Number.isInteger(error.statusCode)) throw error;
+        const errorReference = crypto.randomBytes(4).toString('hex').toUpperCase();
+        console.error('[TG] Nhân viên hoàn tất đơn thất bại:', {
+            errorReference,
+            stage,
+            orderCode: normalizedOrderCode,
+            telegramId: normalizedTelegramId,
+            error: error && error.message,
+            code: error && error.code,
+            stack: error && error.stack
+        });
+        throw createTelegramClaimError(
+            `Không thể hoàn tất đơn ở bước ${stage}. Mã lỗi: ${errorReference}.`, 500, 'EMPLOYEE_COMPLETE_FAILED'
+        );
     } finally {
         if (client) client.release();
+    }
+}
+
+app.post('/api/telegram/orders/:orderCode/complete', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    try {
+        const result = await completeTelegramEmployeeOrder({
+            orderCode: req.params.orderCode,
+            telegramId: req.body && req.body.telegramId
+        });
+        return res.json(result);
+    } catch (error) {
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            code: error.apiCode || 'EMPLOYEE_COMPLETE_FAILED',
+            error: error.message || 'Không thể hoàn tất đơn lúc này.'
+        });
     }
 });
 
