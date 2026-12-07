@@ -3827,10 +3827,6 @@ const TIER_CONFIG = {
     }
 };
 
-// Public Supabase Root 2021 CA (valid to 2031-04-26), distributed by Supabase at:
-// https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt
-// The embedded certificate is integrity-pinned; DATABASE_SSL_CA may add a
-// project-specific/rotated CA without disabling TLS.
 const SUPABASE_ROOT_CA_SHA256 = '700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7';
 const SUPABASE_ROOT_CA_BASE64 = [
     'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUR4RENDQXF5Z0F3SUJBZ0lVYkx4TW9kNjJQMmt0Q2lBa3huS0p3dEU5',
@@ -3908,9 +3904,6 @@ function getPostgresConnectionOptions(connectionString) {
     if (keyPassphrase) ssl.passphrase = keyPassphrase;
     const configuredStartupOptions = parsedUrl.searchParams.get('options') || '';
 
-    // node-postgres replaces the `ssl` object when SSL parameters remain in
-    // the URL. Translate them above, then remove them and always require
-    // verified TLS; a URL's sslmode must never silently disable verification.
     for (const parameter of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword', 'options']) {
         parsedUrl.searchParams.delete(parameter);
     }
@@ -3934,9 +3927,6 @@ function readBoundedIntegerEnvironmentVariable(name, fallback, minimum, maximum)
     return value;
 }
 
-// Pool limits are per process. Set them from the shared PostgreSQL connection
-// budget: instance count * (API_DB_POOL_MAX + EMAIL_LOG_DB_POOL_MAX), plus workers.
-// Defaults preserve the previous 10 API + 5 email-log clients per instance.
 const POSTGRES_POOL_SETTINGS = Object.freeze({
     apiMax: readBoundedIntegerEnvironmentVariable('API_DB_POOL_MAX', 10, 1, 100),
     emailLogMax: readBoundedIntegerEnvironmentVariable('EMAIL_LOG_DB_POOL_MAX', 5, 1, 50),
@@ -4052,9 +4042,6 @@ if (process.env.GMAIL_REFRESH_TOKEN) {
 const ALLOWED_ADMIN_EMAILS = (process.env.ALLOWED_ADMIN_EMAILS || '')
     .split(',').map(e => e.trim().toLowerCase()).filter(Boolean);
 
-/* ═══════════════════════════════════════════════════════════════════════════
-   SECTION 5: CLOUDFLARE R2
-   ═══════════════════════════════════════════════════════════════════════════ */
 
 const s3Client = new S3Client({
     region: 'auto',
@@ -9203,92 +9190,54 @@ const emailTemplates = {
 `,
 
     otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
-        const copyByLang = {
-            en: {
-                title: 'Verify your email address',
-                description: 'Use the verification code below to complete your account registration.',
-                security: 'If you did not attempt to create an account, you can safely ignore this email.',
-                locationPrefix: ' from ',
-                subject: includeCodeInSubject ? 'Your verification code: {code}' : 'Your verification code',
-                footer: 'This is an automated security message. Please do not reply to this email.'
-            },
-            vi: {
-                title: 'Xác minh địa chỉ email',
-                description: 'Sử dụng mã xác minh bên dưới để hoàn tất đăng ký tài khoản.',
-                security: 'Nếu bạn không yêu cầu tạo tài khoản, bạn có thể an tâm bỏ qua email này.',
-                locationPrefix: ' từ ',
-                subject: includeCodeInSubject ? 'Mã xác minh email của bạn: {code}' : 'Mã xác minh email của bạn',
-                footer: 'Đây là email bảo mật tự động. Vui lòng không trả lời email này.'
-            }
-        };
-        const copy = copyByLang[lang === 'en' ? 'en' : 'vi'];
+        const isEnglish = lang === 'en';
         const safeOtp = String(otp || '').trim();
         const safeLocation = sanitizeGeoLocationPart(location);
         const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
         const safeBrandName = sanitizeEmailHeaderValue(brandName || process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
-        const codeDigits = /^[0-9]{6}$/.test(safeOtp) ? safeOtp.split('') : Array.from({ length: 6 }, (_, index) => safeOtp[index] || '•');
-        const digitCells = codeDigits.map(digit => `<td class="otp-digit" width="42" align="center" style="width:42px;height:52px;padding:0;background:#ffffff;border:1px solid #dbe3ee;border-radius:8px;color:#14213d;font-family:Arial,Helvetica,sans-serif;font-size:27px;font-weight:700;line-height:52px;">${escapeHtml(digit)}</td>`).join('');
-        const locationText = safeLocation ? `${copy.locationPrefix}${safeLocation}` : '';
-        const locationHtml = safeLocation ? `<p style="margin:0 0 18px;color:#64748b;font-size:12px;line-height:1.6;">Request${escapeHtml(copy.locationPrefix)}<strong>${escapeHtml(safeLocation)}</strong>.</p>` : '';
-        const expirationText = `This verification code expires in ${expiresInMinutes} minutes.`;
-        const expirationHtml = lang === 'en'
-            ? expirationText
-            : `Mã xác minh này hết hạn sau ${expiresInMinutes} phút.`;
-        const subject = copy.subject.replace('{code}', safeOtp);
-        const logSubject = copy.subject.replace('{code}', '******');
+        const defaultAction = isEnglish ? 'create an account' : 'tạo tài khoản';
+        const safeAction = String(action || defaultAction).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const locationPhrase = safeLocation
+            ? isEnglish ? ` from ${safeLocation}` : ` từ ${safeLocation}`
+            : '';
+        const requestText = isEnglish
+            ? `We received a request${locationPhrase} to confirm this action on your ${safeBrandName} account: ${safeAction}. Use this code:`
+            : `Chúng tôi nhận được yêu cầu${locationPhrase} xác nhận thao tác trên tài khoản ${safeBrandName}: ${safeAction}. Hãy sử dụng mã này:`;
+        const expirationText = isEnglish
+            ? `This code expires in ${expiresInMinutes} minutes.`
+            : `Mã này sẽ hết hạn sau ${expiresInMinutes} phút.`;
+        const securityText = isEnglish
+            ? 'If you did not request this, you can safely ignore this email.'
+            : 'Nếu bạn không yêu cầu thao tác này, bạn có thể an tâm bỏ qua email.';
+        const subject = includeCodeInSubject
+            ? `Your ${safeBrandName} security code: ${safeOtp}`
+            : `Your ${safeBrandName} security code`;
+        const logSubject = includeCodeInSubject
+            ? `Your ${safeBrandName} security code: ******`
+            : `Your ${safeBrandName} security code`;
 
         return {
             subject,
             logSubject,
-            text: `${copy.title}\n\n${copy.description}\n\n${safeOtp}\n\n${expirationHtml}\n${copy.security}${locationText ? `\n${locationText}.` : ''}\n\n${copy.footer}`,
+            text: `${requestText}\n\n${safeOtp}\n\n${expirationText} ${securityText}`,
             html: `<!DOCTYPE html>
-<html lang="${lang === 'en' ? 'en' : 'vi'}">
+<html lang="${isEnglish ? 'en' : 'vi'}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(copy.title)}</title>
-  <style>
-    @media only screen and (max-width: 620px) {
-      .otp-shell { padding: 20px 10px !important; }
-      .otp-card-content { padding: 28px 20px !important; }
-      .otp-digit { width: 38px !important; height: 48px !important; font-size: 23px !important; line-height: 48px !important; }
-    }
-  </style>
+  <title>${escapeHtml(subject)}</title>
 </head>
-<body style="margin:0;padding:0;background:#f5f7fb;color:#14213d;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f5f7fb;">
+<body style="margin:0;padding:0;background:#ffffff;color:#202124;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#ffffff;">
     <tr>
-      <td class="otp-shell" align="center" style="padding:36px 12px;">
-        <table class="otp-card" role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+      <td align="left" style="padding:32px 16px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">
           <tr>
-            <td style="padding:27px 36px 24px;border-bottom:1px solid #e8edf3;text-align:left;">
-              <div style="color:#14213d;font-size:16px;font-weight:800;letter-spacing:1.8px;line-height:1.4;text-transform:uppercase;">${escapeHtml(safeBrandName)}</div>
-              <div style="margin-top:5px;color:#64748b;font-size:11px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;">ACCOUNT SECURITY</div>
-            </td>
-          </tr>
-          <tr>
-            <td class="otp-card-content" style="padding:36px;">
-              <h1 style="margin:0 0 14px;color:#14213d;font-size:26px;font-weight:700;line-height:1.25;">${escapeHtml(copy.title)}</h1>
-              <p style="margin:0 0 24px;color:#475569;font-size:15px;line-height:1.7;">${escapeHtml(copy.description)}</p>
-              ${locationHtml}
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:14px;">
-                <tr>
-                  <td align="center" style="padding:22px 12px 24px;">
-                    <div style="margin:0 0 15px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;">VERIFICATION CODE</div>
-                    <table role="presentation" cellpadding="0" cellspacing="6" border="0" style="margin:0 auto;">
-                      <tr>${digitCells}</tr>
-                    </table>
-                    <div style="margin:16px 0 0;color:#475569;font-size:13px;line-height:1.6;">Code: <strong style="color:#14213d;font-family:Consolas,'Courier New',monospace;letter-spacing:2px;">${escapeHtml(safeOtp)}</strong></div>
-                  </td>
-                </tr>
-              </table>
-              <p style="margin:20px 0 0;color:#475569;font-size:14px;line-height:1.7;">${escapeHtml(expirationHtml)}</p>
-              <p style="margin:12px 0 0;color:#64748b;font-size:13px;line-height:1.7;">${escapeHtml(copy.security)}</p>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:20px 36px;background:#f8fafc;border-top:1px solid #e8edf3;text-align:center;">
-              <p style="margin:0;color:#94a3b8;font-size:11px;line-height:1.6;">${escapeHtml(safeBrandName)} · ${escapeHtml(copy.footer)}</p>
+            <td style="color:#202124;font-size:14px;line-height:1.65;">
+              <p style="margin:0 0 18px;">${escapeHtml(requestText)}</p>
+              <p style="margin:0 0 18px;color:#202124;font-family:Arial,Helvetica,sans-serif;font-size:22px;font-weight:700;letter-spacing:2px;line-height:1.5;">${escapeHtml(safeOtp)}</p>
+              <p style="margin:0 0 10px;">${escapeHtml(expirationText)}</p>
+              <p style="margin:0;color:#202124;">${escapeHtml(securityText)}</p>
             </td>
           </tr>
         </table>
