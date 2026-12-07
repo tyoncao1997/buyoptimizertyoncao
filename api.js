@@ -9195,19 +9195,22 @@ const emailTemplates = {
         const safeLocation = sanitizeGeoLocationPart(location);
         const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
         const safeBrandName = sanitizeEmailHeaderValue(brandName || process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
-        const defaultAction = isEnglish ? 'create an account' : 'tạo tài khoản';
+        const defaultAction = isEnglish ? 'create account' : 'tạo tài khoản';
         const safeAction = String(action || defaultAction).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
         const locationPhrase = safeLocation
             ? isEnglish ? ` from ${safeLocation}` : ` từ ${safeLocation}`
             : '';
         const requestText = isEnglish
-            ? `We received a request${locationPhrase} to confirm this action on your ${safeBrandName} account: ${safeAction}. Use this code:`
+            ? `We received a request${locationPhrase} to confirm the following action on your ${safeBrandName} account: ${safeAction}. Use this code:`
             : `Chúng tôi nhận được yêu cầu${locationPhrase} xác nhận thao tác trên tài khoản ${safeBrandName}: ${safeAction}. Hãy sử dụng mã này:`;
+        const requestHtml = isEnglish
+            ? `We received a request${safeLocation ? ` from <strong>${escapeHtml(safeLocation)}</strong>` : ''} to confirm the following action on your ${escapeHtml(safeBrandName)} account: <strong>${escapeHtml(safeAction)}</strong>. Use this code:`
+            : escapeHtml(requestText);
         const expirationText = isEnglish
             ? `This code expires in ${expiresInMinutes} minutes.`
             : `Mã này sẽ hết hạn sau ${expiresInMinutes} phút.`;
         const securityText = isEnglish
-            ? 'If you did not request this, you can safely ignore this email.'
+            ? 'If you did not request it, you can safely ignore this email.'
             : 'Nếu bạn không yêu cầu thao tác này, bạn có thể an tâm bỏ qua email.';
         const subject = includeCodeInSubject
             ? `Your ${safeBrandName} security code: ${safeOtp}`
@@ -9234,7 +9237,7 @@ const emailTemplates = {
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">
           <tr>
             <td style="color:#202124;font-size:14px;line-height:1.65;">
-              <p style="margin:0 0 18px;">${escapeHtml(requestText)}</p>
+              <p style="margin:0 0 18px;">${requestHtml}</p>
               <p style="margin:0 0 18px;color:#202124;font-family:Arial,Helvetica,sans-serif;font-size:22px;font-weight:700;letter-spacing:2px;line-height:1.5;">${escapeHtml(safeOtp)}</p>
               <p style="margin:0 0 10px;">${escapeHtml(expirationText)}</p>
               <p style="margin:0;color:#202124;">${escapeHtml(securityText)}</p>
