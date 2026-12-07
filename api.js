@@ -3729,9 +3729,13 @@ const SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 const SESSION_ABSOLUTE_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const SHOP_GOOGLE_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
-const OTP_TTL_MS = 5 * 60 * 1000;
-const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
-const OTP_MAX_ATTEMPTS = 5;
+const OTP_TTL_MS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_TTL_SECONDS', 300, 60, 900) * 1000;
+const OTP_RESEND_COOLDOWN_MS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS', 60, 30, 3600) * 1000;
+const OTP_MAX_ATTEMPTS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_MAX_ATTEMPTS', 5, 1, 5);
+const REGISTRATION_OTP_EMAIL_HOURLY_LIMIT = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_EMAIL_HOURLY_LIMIT', 5, 1, 100);
+const REGISTRATION_OTP_EMAIL_DAILY_LIMIT = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_EMAIL_DAILY_LIMIT', 20, 1, 500);
+const REGISTRATION_OTP_IP_HOURLY_LIMIT = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_IP_HOURLY_LIMIT', 20, 1, 500);
+const REGISTRATION_OTP_IP_DAILY_LIMIT = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_IP_DAILY_LIMIT', 50, 1, 2000);
 const REGISTRATION_AUTH_HEALTH = {
     state: 'INITIALIZING',
     checkedAt: null,
@@ -5552,23 +5556,76 @@ async function initRegistrationOtpStorage() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS public.registration_otps (
             email_hash CHAR(64) PRIMARY KEY,
+            challenge_id VARCHAR(64),
+            purpose VARCHAR(32) NOT NULL DEFAULT 'registration',
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
             otp_hash CHAR(64) NOT NULL,
             expires_at TIMESTAMPTZ NOT NULL,
             last_sent_at TIMESTAMPTZ NOT NULL,
             attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0 AND attempts <= 5),
+            resend_count SMALLINT NOT NULL DEFAULT 0 CHECK (resend_count >= 0),
+            pending_username VARCHAR(100),
+            pending_full_name VARCHAR(200),
+            pending_password_hash TEXT,
+            pending_referral_code VARCHAR(20),
+            pending_referral_token_hash CHAR(64),
+            created_ip_hash CHAR(64),
+            verified_at TIMESTAMPTZ,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             CHECK (email_hash ~ '^[a-f0-9]{64}$'),
-            CHECK (otp_hash ~ '^[a-f0-9]{64}$')
+            CHECK (otp_hash ~ '^[a-f0-9]{64}$'),
+            CHECK (purpose = 'registration'),
+            CHECK (status IN ('pending', 'verified')),
+            CHECK (pending_referral_token_hash IS NULL OR pending_referral_token_hash ~ '^[a-f0-9]{64}$')
         )
+    `);
+    await pool.query(`
+        ALTER TABLE public.registration_otps
+            ADD COLUMN IF NOT EXISTS challenge_id VARCHAR(64),
+            ADD COLUMN IF NOT EXISTS purpose VARCHAR(32) NOT NULL DEFAULT 'registration',
+            ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            ADD COLUMN IF NOT EXISTS resend_count SMALLINT NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS pending_username VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS pending_full_name VARCHAR(200),
+            ADD COLUMN IF NOT EXISTS pending_password_hash TEXT,
+            ADD COLUMN IF NOT EXISTS pending_referral_code VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS pending_referral_token_hash CHAR(64),
+            ADD COLUMN IF NOT EXISTS created_ip_hash CHAR(64),
+            ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ
+    `);
+    await pool.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS registration_otps_challenge_idx
+        ON public.registration_otps (challenge_id)
+        WHERE challenge_id IS NOT NULL
     `);
     await pool.query(`
         CREATE INDEX IF NOT EXISTS registration_otps_expiration_idx
         ON public.registration_otps (expires_at)
     `);
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS registration_otps_status_idx
+        ON public.registration_otps (status, expires_at)
+    `);
     await pool.query('DELETE FROM public.registration_otps WHERE expires_at <= NOW()');
 }
 
-async function reserveRegistrationOtp(emailHash, otpHash) {
+async function reserveRegistrationOtp(emailHash, otpHash, pendingRegistration = null) {
+    const pending = pendingRegistration && typeof pendingRegistration === 'object'
+        ? pendingRegistration
+        : {};
+    const challengeId = crypto.randomUUID();
+    const pendingPasswordHash = typeof pending.passwordHash === 'string' && pending.passwordHash
+        ? pending.passwordHash
+        : null;
+    const pendingUsername = pendingPasswordHash ? String(pending.username || '').trim() || null : null;
+    const pendingFullName = pendingPasswordHash ? String(pending.fullName || '').trim() || null : null;
+    const pendingReferralCode = pendingPasswordHash ? String(pending.referralCode || '').trim().toUpperCase() || null : null;
+    const pendingReferralTokenHash = pendingPasswordHash && /^[a-f0-9]{64}$/.test(String(pending.referralTokenHash || ''))
+        ? String(pending.referralTokenHash)
+        : null;
+    const createdIpHash = pendingPasswordHash && /^[a-f0-9]{64}$/.test(String(pending.createdIpHash || ''))
+        ? String(pending.createdIpHash)
+        : null;
     const client = await pool.connect();
     let transactionOpen = false;
     try {
@@ -5576,7 +5633,7 @@ async function reserveRegistrationOtp(emailHash, otpHash) {
         transactionOpen = true;
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [emailHash]);
         const { rows } = await client.query(
-            `SELECT last_sent_at
+            `SELECT last_sent_at, challenge_id, expires_at
              FROM public.registration_otps
              WHERE email_hash = $1
              FOR UPDATE`,
@@ -5587,24 +5644,64 @@ async function reserveRegistrationOtp(emailHash, otpHash) {
             if (elapsedMs < OTP_RESEND_COOLDOWN_MS) {
                 await client.query('COMMIT');
                 transactionOpen = false;
-                return { waitSeconds: Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000)) };
+                return {
+                    waitSeconds: Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000)),
+                    challengeId: rows[0].challenge_id || null,
+                    expiresAt: rows[0].expires_at,
+                    resendAvailableAt: new Date(new Date(rows[0].last_sent_at).getTime() + OTP_RESEND_COOLDOWN_MS).toISOString()
+                };
             }
         }
         await client.query(
-            `INSERT INTO public.registration_otps
-                (email_hash, otp_hash, expires_at, last_sent_at, attempts, created_at)
-             VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 millisecond'), NOW(), 0, NOW())
+            `INSERT INTO public.registration_otps AS current_registration_otp
+                (email_hash, challenge_id, purpose, status, otp_hash, expires_at, last_sent_at,
+                 attempts, resend_count, pending_username, pending_full_name, pending_password_hash,
+                 pending_referral_code, pending_referral_token_hash, created_ip_hash, verified_at, created_at)
+             VALUES ($1, $2, 'registration', 'pending', $3,
+                     NOW() + ($4 * INTERVAL '1 millisecond'), NOW(), 0, 0,
+                     $5, $6, $7, $8, $9, $10, NULL, NOW())
              ON CONFLICT (email_hash) DO UPDATE SET
-                otp_hash = EXCLUDED.otp_hash,
-                expires_at = EXCLUDED.expires_at,
-                last_sent_at = EXCLUDED.last_sent_at,
-                attempts = 0,
-                created_at = NOW()`,
-            [emailHash, otpHash, OTP_TTL_MS]
+                 challenge_id = EXCLUDED.challenge_id,
+                 purpose = EXCLUDED.purpose,
+                 status = EXCLUDED.status,
+                 otp_hash = EXCLUDED.otp_hash,
+                 expires_at = EXCLUDED.expires_at,
+                 last_sent_at = EXCLUDED.last_sent_at,
+                 attempts = 0,
+                 resend_count = current_registration_otp.resend_count + 1,
+                 pending_username = COALESCE(EXCLUDED.pending_username, current_registration_otp.pending_username),
+                 pending_full_name = COALESCE(EXCLUDED.pending_full_name, current_registration_otp.pending_full_name),
+                 pending_password_hash = COALESCE(EXCLUDED.pending_password_hash, current_registration_otp.pending_password_hash),
+                 pending_referral_code = CASE WHEN EXCLUDED.pending_password_hash IS NOT NULL
+                                              THEN EXCLUDED.pending_referral_code
+                                              ELSE current_registration_otp.pending_referral_code END,
+                 pending_referral_token_hash = CASE WHEN EXCLUDED.pending_password_hash IS NOT NULL
+                                                    THEN EXCLUDED.pending_referral_token_hash
+                                                    ELSE current_registration_otp.pending_referral_token_hash END,
+                 created_ip_hash = COALESCE(EXCLUDED.created_ip_hash, current_registration_otp.created_ip_hash),
+                 verified_at = NULL,
+                 created_at = NOW()`,
+            [
+                emailHash,
+                challengeId,
+                otpHash,
+                OTP_TTL_MS,
+                pendingUsername,
+                pendingFullName,
+                pendingPasswordHash,
+                pendingReferralCode,
+                pendingReferralTokenHash,
+                createdIpHash
+            ]
         );
         await client.query('COMMIT');
         transactionOpen = false;
-        return { waitSeconds: 0 };
+        return {
+            waitSeconds: 0,
+            challengeId,
+            expiresAt: new Date(Date.now() + OTP_TTL_MS).toISOString(),
+            resendAvailableAt: new Date(Date.now() + OTP_RESEND_COOLDOWN_MS).toISOString()
+        };
     } catch (error) {
         if (transactionOpen) {
             try { await client.query('ROLLBACK'); } catch (_) { /* Preserve the original error. */ }
@@ -5615,10 +5712,12 @@ async function reserveRegistrationOtp(emailHash, otpHash) {
     }
 }
 
-async function deleteRegistrationOtp(emailHash, otpHash) {
+async function deleteRegistrationOtp(emailHash, otpHash, challengeId = null) {
     await pool.query(
-        'DELETE FROM public.registration_otps WHERE email_hash = $1 AND otp_hash = $2',
-        [emailHash, otpHash]
+        `DELETE FROM public.registration_otps
+         WHERE email_hash = $1 AND otp_hash = $2
+           AND ($3::VARCHAR IS NULL OR challenge_id = $3)`,
+        [emailHash, otpHash, challengeId]
     );
 }
 
@@ -9106,18 +9205,20 @@ const emailTemplates = {
     otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
         const copyByLang = {
             en: {
-                defaultAction: 'create account',
-                subject: (brand, code) => `Your ${brand} security code: ${code}`,
+                title: 'Verify your email address',
+                description: 'Use the verification code below to complete your account registration.',
+                security: 'If you did not attempt to create an account, you can safely ignore this email.',
                 locationPrefix: ' from ',
-                intro: (loc, brand, act) => `We received a request${loc} to confirm the following action on your ${brand} account: ${act}. Use this code:`,
-                outro: (minutes) => `This code expires in ${minutes} minutes. If you did not request it, you can safely ignore this email.`
+                subject: includeCodeInSubject ? 'Your verification code: {code}' : 'Your verification code',
+                footer: 'This is an automated security message. Please do not reply to this email.'
             },
             vi: {
-                defaultAction: 'đăng ký tài khoản',
-                subject: (brand, code) => `Mã bảo mật ${brand} của bạn: ${code}`,
+                title: 'Xác minh địa chỉ email',
+                description: 'Sử dụng mã xác minh bên dưới để hoàn tất đăng ký tài khoản.',
+                security: 'Nếu bạn không yêu cầu tạo tài khoản, bạn có thể an tâm bỏ qua email này.',
                 locationPrefix: ' từ ',
-                intro: (loc, brand, act) => `Chúng tôi nhận được yêu cầu${loc} để xác nhận hành động sau trên tài khoản ${brand} của bạn: ${act}. Sử dụng mã này:`,
-                outro: (minutes) => `Mã này hết hạn sau ${minutes} phút. Nếu bạn không yêu cầu thao tác này, bạn có thể bỏ qua email này.`
+                subject: includeCodeInSubject ? 'Mã xác minh email của bạn: {code}' : 'Mã xác minh email của bạn',
+                footer: 'Đây là email bảo mật tự động. Vui lòng không trả lời email này.'
             }
         };
         const copy = copyByLang[lang === 'en' ? 'en' : 'vi'];
@@ -9125,17 +9226,77 @@ const emailTemplates = {
         const safeLocation = sanitizeGeoLocationPart(location);
         const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
         const safeBrandName = sanitizeEmailHeaderValue(brandName || process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
-        const safeAction = sanitizeEmailHeaderValue(action || copy.defaultAction);
-
+        const codeDigits = /^[0-9]{6}$/.test(safeOtp) ? safeOtp.split('') : Array.from({ length: 6 }, (_, index) => safeOtp[index] || '•');
+        const digitCells = codeDigits.map(digit => `<td class="otp-digit" width="42" align="center" style="width:42px;height:52px;padding:0;background:#ffffff;border:1px solid #dbe3ee;border-radius:8px;color:#14213d;font-family:Arial,Helvetica,sans-serif;font-size:27px;font-weight:700;line-height:52px;">${escapeHtml(digit)}</td>`).join('');
         const locationText = safeLocation ? `${copy.locationPrefix}${safeLocation}` : '';
-        const locationHtml = safeLocation ? `${copy.locationPrefix}<strong>${escapeHtml(safeLocation)}</strong>` : '';
-        const outro = copy.outro(expiresInMinutes);
+        const locationHtml = safeLocation ? `<p style="margin:0 0 18px;color:#64748b;font-size:12px;line-height:1.6;">Request${escapeHtml(copy.locationPrefix)}<strong>${escapeHtml(safeLocation)}</strong>.</p>` : '';
+        const expirationText = `This verification code expires in ${expiresInMinutes} minutes.`;
+        const expirationHtml = lang === 'en'
+            ? expirationText
+            : `Mã xác minh này hết hạn sau ${expiresInMinutes} phút.`;
+        const subject = copy.subject.replace('{code}', safeOtp);
+        const logSubject = copy.subject.replace('{code}', '******');
 
         return {
-            subject: copy.subject(safeBrandName, includeCodeInSubject ? safeOtp : '').replace(/:\s*$/, ''),
-            logSubject: copy.subject(safeBrandName, includeCodeInSubject ? '******' : '').replace(/:\s*$/, ''),
-            text: `${copy.intro(locationText, safeBrandName, safeAction)}\n\n${safeOtp}\n\n${outro}`,
-            html: `<p>${copy.intro(locationHtml, escapeHtml(safeBrandName), `<strong>${escapeHtml(safeAction)}</strong>`)}</p><p><strong style="font-size:20px;letter-spacing:2px">${escapeHtml(safeOtp)}</strong></p><p>${escapeHtml(outro)}</p>`
+            subject,
+            logSubject,
+            text: `${copy.title}\n\n${copy.description}\n\n${safeOtp}\n\n${expirationHtml}\n${copy.security}${locationText ? `\n${locationText}.` : ''}\n\n${copy.footer}`,
+            html: `<!DOCTYPE html>
+<html lang="${lang === 'en' ? 'en' : 'vi'}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(copy.title)}</title>
+  <style>
+    @media only screen and (max-width: 620px) {
+      .otp-shell { padding: 20px 10px !important; }
+      .otp-card-content { padding: 28px 20px !important; }
+      .otp-digit { width: 38px !important; height: 48px !important; font-size: 23px !important; line-height: 48px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background:#f5f7fb;color:#14213d;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f5f7fb;">
+    <tr>
+      <td class="otp-shell" align="center" style="padding:36px 12px;">
+        <table class="otp-card" role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="padding:27px 36px 24px;border-bottom:1px solid #e8edf3;text-align:left;">
+              <div style="color:#14213d;font-size:16px;font-weight:800;letter-spacing:1.8px;line-height:1.4;text-transform:uppercase;">${escapeHtml(safeBrandName)}</div>
+              <div style="margin-top:5px;color:#64748b;font-size:11px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;">ACCOUNT SECURITY</div>
+            </td>
+          </tr>
+          <tr>
+            <td class="otp-card-content" style="padding:36px;">
+              <h1 style="margin:0 0 14px;color:#14213d;font-size:26px;font-weight:700;line-height:1.25;">${escapeHtml(copy.title)}</h1>
+              <p style="margin:0 0 24px;color:#475569;font-size:15px;line-height:1.7;">${escapeHtml(copy.description)}</p>
+              ${locationHtml}
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:14px;">
+                <tr>
+                  <td align="center" style="padding:22px 12px 24px;">
+                    <div style="margin:0 0 15px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;">VERIFICATION CODE</div>
+                    <table role="presentation" cellpadding="0" cellspacing="6" border="0" style="margin:0 auto;">
+                      <tr>${digitCells}</tr>
+                    </table>
+                    <div style="margin:16px 0 0;color:#475569;font-size:13px;line-height:1.6;">Code: <strong style="color:#14213d;font-family:Consolas,'Courier New',monospace;letter-spacing:2px;">${escapeHtml(safeOtp)}</strong></div>
+                  </td>
+                </tr>
+              </table>
+              <p style="margin:20px 0 0;color:#475569;font-size:14px;line-height:1.7;">${escapeHtml(expirationHtml)}</p>
+              <p style="margin:12px 0 0;color:#64748b;font-size:13px;line-height:1.7;">${escapeHtml(copy.security)}</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px 36px;background:#f8fafc;border-top:1px solid #e8edf3;text-align:center;">
+              <p style="margin:0;color:#94a3b8;font-size:11px;line-height:1.6;">${escapeHtml(safeBrandName)} · ${escapeHtml(copy.footer)}</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`
         };
     }
 };
@@ -9561,6 +9722,37 @@ const distributedRegistrationEmailLimiter = createDistributedRateLimiter({
         ? req.body.email.trim().toLowerCase().slice(0, 254)
         : 'missing-email',
     message: 'Email đã vượt quá số lần yêu cầu hoặc kiểm tra OTP cho phép. Vui lòng thử lại sau 15 phút.'
+});
+const registrationOtpEmailKeyResolver = req => typeof req.body?.email === 'string'
+    ? req.body.email.trim().toLowerCase().slice(0, 254)
+    : 'missing-email';
+const distributedRegistrationOtpEmailHourlyLimiter = createDistributedRateLimiter({
+    scope: 'registration-otp-email-hourly',
+    maxRequests: REGISTRATION_OTP_EMAIL_HOURLY_LIMIT,
+    windowMs: 60 * 60 * 1000,
+    keyResolver: registrationOtpEmailKeyResolver,
+    message: 'Registration email hourly send limit reached. Please try again later.'
+});
+const distributedRegistrationOtpEmailDailyLimiter = createDistributedRateLimiter({
+    scope: 'registration-otp-email-daily',
+    maxRequests: REGISTRATION_OTP_EMAIL_DAILY_LIMIT,
+    windowMs: 24 * 60 * 60 * 1000,
+    keyResolver: registrationOtpEmailKeyResolver,
+    message: 'Registration email daily send limit reached. Please try again later.'
+});
+const distributedRegistrationOtpIpHourlyLimiter = createDistributedRateLimiter({
+    scope: 'registration-otp-ip-hourly',
+    maxRequests: REGISTRATION_OTP_IP_HOURLY_LIMIT,
+    windowMs: 60 * 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Registration IP hourly send limit reached. Please try again later.'
+});
+const distributedRegistrationOtpIpDailyLimiter = createDistributedRateLimiter({
+    scope: 'registration-otp-ip-daily',
+    maxRequests: REGISTRATION_OTP_IP_DAILY_LIMIT,
+    windowMs: 24 * 60 * 60 * 1000,
+    keyResolver: req => getRateLimitClientIdentity(req),
+    message: 'Registration IP daily send limit reached. Please try again later.'
 });
 const distributedTelegramOtpVerificationLimiter = createDistributedRateLimiter({
     scope: 'telegram-otp-verify-ip', maxRequests: 10, windowMs: 15 * 60 * 1000,
@@ -17387,13 +17579,45 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
    SECTION 28: USER AUTH (Register / Login / Reset)
    ═══════════════════════════════════════════════════════════════════════════ */
 
-app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distributedRegistrationEmailLimiter, async (req, res) => {
+app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
+    distributedRegistrationEmailLimiter,
+    distributedRegistrationOtpEmailHourlyLimiter,
+    distributedRegistrationOtpEmailDailyLimiter,
+    distributedRegistrationOtpIpHourlyLimiter,
+    distributedRegistrationOtpIpDailyLimiter,
+    async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
-        const { email, lang: requestedLang } = req.body || {};
-        if (typeof email !== 'string' || email.length > 254 || !isValidEmail(email)) {
+        const requestBody = req.body && typeof req.body === 'object' ? req.body : {};
+        const { email, lang: requestedLang } = requestBody;
+        const hasPendingRegistration = ['username', 'password', 'fullName']
+            .some(field => Object.prototype.hasOwnProperty.call(requestBody, field));
+        const pendingUsername = typeof requestBody.username === 'string' ? requestBody.username.trim() : '';
+        const pendingFullName = typeof requestBody.fullName === 'string' ? requestBody.fullName.trim() : '';
+        const pendingPassword = typeof requestBody.password === 'string' ? requestBody.password : '';
+        const pendingReferralCode = String(requestBody.referralCode || '').trim().toUpperCase();
+        const pendingReferralToken = String(requestBody.referralToken || '').trim().toLowerCase();
+        if (typeof email !== 'string' || email.trim().length > 254 || !isValidEmail(email.trim())) {
             return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Email không hợp lệ' });
         }
         const emailKey = email.trim().toLowerCase();
+        if (hasPendingRegistration) {
+            if (!pendingUsername || !pendingFullName || !pendingPassword) {
+                return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Registration details are incomplete.' });
+            }
+            if (!isValidUsername(pendingUsername) || pendingUsername.length > 100) {
+                return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Username is invalid.' });
+            }
+            if (pendingPassword.length < 8 || Buffer.byteLength(pendingPassword, 'utf8') > 72) {
+                return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Password requirements were not met.' });
+            }
+            if (pendingFullName.length < 2 || pendingFullName.length > 200) {
+                return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Full name is invalid.' });
+            }
+            if (requestBody.termsAccepted === false) {
+                return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Terms acceptance is required.' });
+            }
+        }
         const configuredDefaultLang = String(process.env.OTP_EMAIL_DEFAULT_LANG || 'en').trim().toLowerCase();
         const defaultEmailLang = configuredDefaultLang === 'vi' ? 'vi' : 'en';
         const normalizedRequestedLang = typeof requestedLang === 'string' ? requestedLang.trim().toLowerCase() : '';
@@ -17406,17 +17630,19 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
         const otpBrand = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
         const includeOtpInSubject = !/^(?:false|0|no|off)$/i.test(String(process.env.OTP_EMAIL_INCLUDE_CODE_IN_SUBJECT || 'true').trim());
 
-        const { rows: dup } = await pool.query(
-            'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1)',
-            [emailKey]
-        );
+        const duplicateQuery = hasPendingRegistration
+            ? 'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(username) = LOWER($2) LIMIT 1'
+            : 'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1';
+        const duplicateValues = hasPendingRegistration ? [emailKey, pendingUsername] : [emailKey];
+        const { rows: dup } = await pool.query(duplicateQuery, duplicateValues);
         if (dup.length > 0) {
-            return res.status(400).json({ success: false, error: 'Email đã được đăng ký' });
+            return res.status(400).json({ success: false, code: 'REGISTRATION_REQUEST_UNAVAILABLE', error: 'Unable to continue registration with these details.' });
         }
 
         const otp = generateOtp();
         let otpHash;
         let emailHash;
+        let pendingRegistration = null;
         try {
             otpHash = hashRegistrationOtp(emailKey, otp);
             emailHash = hashRegistrationEmail(emailKey);
@@ -17430,6 +17656,19 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             });
         }
 
+        if (hasPendingRegistration) {
+            pendingRegistration = {
+                username: pendingUsername,
+                fullName: pendingFullName,
+                passwordHash: await bcrypt.hash(pendingPassword, BCRYPT_ROUNDS),
+                referralCode: /^[A-Z0-9_-]{4,20}$/.test(pendingReferralCode) ? pendingReferralCode : '',
+                referralTokenHash: /^[a-f0-9]{64}$/.test(pendingReferralToken)
+                    ? hashShopGoogleValue(pendingReferralToken)
+                    : '',
+                createdIpHash: hashRegistrationIp(getClientIp(req))
+            };
+        }
+
         const requestLocation = await resolveRequestLocation(req, emailLang);
         const otpEmail = emailTemplates.otpSecurityCode({
             otp,
@@ -17440,10 +17679,13 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             includeCodeInSubject: includeOtpInSubject
         });
 
-        const reservation = await reserveRegistrationOtp(emailHash, otpHash);
+        const reservation = await reserveRegistrationOtp(emailHash, otpHash, pendingRegistration);
         if (reservation.waitSeconds > 0) {
             return res.status(429).json({
                 success: false,
+                code: 'REGISTRATION_OTP_RESEND_COOLDOWN',
+                retryAfterSeconds: reservation.waitSeconds,
+                resendAvailableAt: reservation.resendAvailableAt || null,
                 error: `Vui lòng chờ ${reservation.waitSeconds}s để gửi lại OTP`
             });
         }
@@ -17465,7 +17707,7 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
 
         if (!mailSent) {
             registrationOtpEmailDeliveryFailureObserved = true;
-            await deleteRegistrationOtp(emailHash, otpHash).catch(error => {
+            await deleteRegistrationOtp(emailHash, otpHash, reservation.challengeId).catch(error => {
                 console.error('[AUTH] failed_otp_reservation_cleanup code=' + (error.code || error.name || 'UNKNOWN'));
             });
             REGISTRATION_AUTH_HEALTH.state = 'DEGRADED';
@@ -17501,6 +17743,11 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
         });
         return res.json({
             success: true,
+            challengeId: reservation.challengeId,
+            expiresAt: reservation.expiresAt instanceof Date
+                ? reservation.expiresAt.toISOString()
+                : String(reservation.expiresAt || new Date(Date.now() + OTP_TTL_MS).toISOString()),
+            resendAvailableAt: reservation.resendAvailableAt,
             message: 'Đã gửi OTP tới email của bạn',
             telegramAvailable: TELEGRAM_ENABLED,
             telegramDeepLink: TELEGRAM_ENABLED
@@ -17535,10 +17782,11 @@ app.post('/api/send-register-otp', (req, res, next) => {
 app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailLimiter, async (req, res) => {
     let client;
     let transactionOpen = false;
+    res.set('Cache-Control', 'no-store');
     try {
-        const { username, password, fullName, email, otp } = req.body || {};
-        const referralCode = String(req.body && req.body.referralCode || '').trim().toUpperCase();
-        const referralToken = String(req.body && req.body.referralToken || '').trim().toLowerCase();
+        const { username, password, fullName, email, otp, challengeId } = req.body || {};
+        let referralCode = String(req.body && req.body.referralCode || '').trim().toUpperCase();
+        let referralToken = String(req.body && req.body.referralToken || '').trim().toLowerCase();
 
         if (typeof username !== 'string' || typeof password !== 'string' ||
             typeof fullName !== 'string' || typeof email !== 'string' ||
@@ -17551,11 +17799,12 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
             });
         }
 
-        const usernameTrim = username.trim();
-        const fullNameTrim = fullName.trim();
-        const emailTrim = email.trim();
+        let usernameTrim = username.trim();
+        let fullNameTrim = fullName.trim();
+        let emailTrim = email.trim();
         const emailKey = emailTrim.toLowerCase();
         const otpTrim = String(otp).trim();
+        const registrationChallengeId = typeof challengeId === 'string' ? challengeId.trim() : '';
 
         if (emailTrim.length > 254 || !isValidEmail(emailTrim)) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Email không hợp lệ' });
         if (!isValidUsername(usernameTrim) || usernameTrim.length > 100) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Username không hợp lệ (4–100 ký tự, chỉ chữ/số/_)' });
@@ -17565,6 +17814,10 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
         if (fullNameTrim.length < 2 || fullNameTrim.length > 200) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Họ tên phải có từ 2 đến 200 ký tự.' });
         if (!/^\d{6}$/.test(otpTrim)) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Mã xác thực phải gồm 6 chữ số' });
 
+        if (registrationChallengeId && !/^[0-9a-f-]{36}$/i.test(registrationChallengeId)) {
+            return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Registration challenge is invalid.' });
+        }
+
         const emailHash = hashRegistrationEmail(emailKey);
         const submittedOtpHash = hashRegistrationOtp(emailKey, otpTrim);
 
@@ -17573,7 +17826,9 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
         transactionOpen = true;
 
         const { rows: otpRows } = await client.query(
-            `SELECT otp_hash, expires_at, attempts
+            `SELECT otp_hash, challenge_id, purpose, status, expires_at, attempts,
+                    pending_username, pending_full_name, pending_password_hash,
+                    pending_referral_code, pending_referral_token_hash
              FROM public.registration_otps
              WHERE email_hash = $1
              FOR UPDATE`,
@@ -17587,6 +17842,14 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
                 success: false,
                 error: 'Mã xác thực không tồn tại hoặc đã hết hạn. Vui lòng yêu cầu gửi mã mới.'
             });
+        }
+        const storedChallengeId = String(storedOtp.challenge_id || '').trim();
+        const hasPendingRegistration = Boolean(storedOtp.pending_password_hash);
+        if (storedOtp.purpose !== 'registration' || storedOtp.status !== 'pending' ||
+            (registrationChallengeId && storedChallengeId !== registrationChallengeId)) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(400).json({ success: false, code: 'REGISTRATION_CHALLENGE_INVALID', error: 'Registration verification is no longer valid. Please request a new code.' });
         }
         if (Date.now() >= new Date(storedOtp.expires_at).getTime()) {
             await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
@@ -17638,6 +17901,38 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
                 error: `Mã xác thực không chính xác. Bạn còn ${OTP_MAX_ATTEMPTS - attempts} lần thử.`
             });
         }
+
+        let hashedPassword = null;
+        let referralTokenHash = /^[a-f0-9]{64}$/.test(referralToken)
+            ? hashShopGoogleValue(referralToken)
+            : '';
+        if (hasPendingRegistration) {
+            const pendingUsername = String(storedOtp.pending_username || '').trim();
+            const pendingFullName = String(storedOtp.pending_full_name || '').trim();
+            const passwordMatches = await bcrypt.compare(password, String(storedOtp.pending_password_hash || ''));
+            if (!pendingUsername || !pendingFullName ||
+                usernameTrim.toLowerCase() !== pendingUsername.toLowerCase() ||
+                fullNameTrim !== pendingFullName || !passwordMatches) {
+                await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
+                await client.query('COMMIT');
+                transactionOpen = false;
+                return res.status(400).json({ success: false, code: 'REGISTRATION_CHALLENGE_INVALID', error: 'Registration details no longer match this verification request.' });
+            }
+            usernameTrim = pendingUsername;
+            fullNameTrim = pendingFullName;
+            emailTrim = emailKey;
+            hashedPassword = String(storedOtp.pending_password_hash);
+            referralCode = String(storedOtp.pending_referral_code || '').trim().toUpperCase();
+            referralToken = '';
+            referralTokenHash = String(storedOtp.pending_referral_token_hash || '').trim().toLowerCase();
+        } else {
+            hashedPassword = await bcrypt.hash(password, BCRYPT_ROUNDS);
+        }
+
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1)), pg_advisory_xact_lock(hashtext($2))',
+            [`registration-account-email\0${emailKey}`, `registration-account-username\0${usernameTrim.toLowerCase()}`]
+        );
 
         const registrationIpHash = hashRegistrationIp(getClientIp(req));
         await client.query(
@@ -17713,8 +18008,6 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
             });
         }
 
-        const hashedPassword = await bcrypt.hash(password, BCRYPT_ROUNDS);
-
         await client.query(
             `INSERT INTO users
                 (username, password, full_name, email, balance, purchase_history, deposit_history, created_at, last_login_at)
@@ -17723,8 +18016,8 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
         );
 
         let referralAttributed = false;
-        if (/^[A-Z0-9_-]{4,20}$/.test(referralCode) && /^[a-f0-9]{64}$/.test(referralToken)) {
-            const tokenHash = hashShopGoogleValue(referralToken);
+        if (/^[A-Z0-9_-]{4,20}$/.test(referralCode) && /^[a-f0-9]{64}$/.test(referralTokenHash)) {
+            const tokenHash = referralTokenHash;
             const { rows: clickRows } = await client.query(
                 `SELECT click.code, click.affiliate_username
                  FROM public.affiliate_clicks click
