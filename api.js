@@ -6660,6 +6660,7 @@ function serializeUnifiedOrderForAdmin(row) {
         refundedAt: row.refunded_at,
         transactionId: row.legacy_transaction_id || row.payment_reference || '',
         sepayTransactionId: row.legacy_sepay_transaction_id || '',
+        hasLegacyOrder: Boolean(row.has_legacy_order),
         confirmedBy: row.legacy_confirmed_by || '',
         note: row.legacy_note || row.system_note || row.admin_note || '',
         archived: !!row.archived_at,
@@ -12569,6 +12570,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
         const listValues = [...values, limit, offset];
         const { rows } = await pool.query(
             `SELECT u_order.*,
+                    (legacy_order.order_code IS NOT NULL) AS has_legacy_order,
                     legacy_order.transaction_id AS legacy_transaction_id,
                     legacy_order.sepay_transaction_id AS legacy_sepay_transaction_id,
                     legacy_order.confirmed_by AS legacy_confirmed_by,
@@ -14721,26 +14723,55 @@ app.post('/api/admin/telegram/employee-withdrawals/:id/reject', requireAdminToke
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const { orderCode } = req.body || {};
-        if (typeof orderCode !== 'string' || !orderCode.trim()) {
+        const orderCode = typeof (req.body && req.body.orderCode) === 'string'
+            ? req.body.orderCode.trim()
+            : '';
+        if (!orderCode || orderCode.length > 120) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
 
         client = await pool.connect();
         await client.query('BEGIN');
         const { rows } = await client.query(
-            'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
+            'SELECT * FROM public.orders WHERE order_code = $1 FOR UPDATE',
             [orderCode]
         );
         if (!rows.length) {
+            const { rows: unifiedRows } = await client.query(
+                'SELECT source FROM public.unified_orders WHERE order_code = $1 LIMIT 1',
+                [orderCode]
+            );
             await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
+            if (unifiedRows.length) {
+                return res.status(409).json({
+                    success: false,
+                    code: 'ORDER_SOURCE_HANDLER_REQUIRED',
+                    requestId: req.requestId || null,
+                    retryable: false,
+                    error: 'Đơn này được quản lý ở phân hệ riêng; hãy dùng thao tác của phân hệ đó.',
+                    source: unifiedRows[0].source
+                });
+            }
+            return res.status(404).json({
+                success: false,
+                code: 'ORDER_NOT_FOUND',
+                requestId: req.requestId || null,
+                retryable: false,
+                error: 'Không tìm thấy đơn hàng.'
+            });
         }
 
         const order = rows[0];
         if (order.status !== 'paid') {
             await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: 'Chỉ có thể tiếp nhận đơn đã thanh toán.' });
+            return res.status(409).json({
+                success: false,
+                code: 'ORDER_NOT_ACCEPTABLE',
+                requestId: req.requestId || null,
+                retryable: false,
+                error: 'Đơn không còn ở trạng thái có thể tiếp nhận. Hãy tải lại danh sách đơn.',
+                currentStatus: order.status
+            });
         }
 
         const now = new Date().toISOString();
@@ -14749,10 +14780,10 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             `Admin ${req.admin.username} đã nhận xử lý lúc ${new Date(now).toLocaleString('vi-VN')}`
         ].filter(Boolean).join(' | ');
         await client.query(
-            `UPDATE orders SET status = 'processing', note = $1 WHERE order_code = $2`,
+            `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
             [note, orderCode]
         );
-        await transitionUnifiedOrderStatusTx(client, {
+        const unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
             orderCode,
             nextLifecycleStatus: 'PROCESSING',
             nextLegacyStatus: 'processing',
@@ -14761,6 +14792,12 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             actorId: req.admin.username,
             reason: `Admin ${req.admin.username} tiếp nhận xử lý`
         });
+        if (!unifiedOrder) {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
         await client.query('COMMIT');
 
         const auditWarning = await recordAdminActivityAfterChange(
@@ -14797,7 +14834,21 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                 console.error('Không thể rollback cập nhật trạng thái đơn:', rollbackError.message);
             }
         }
-            console.error('Lỗi tiếp nhận đơn hàng:', error);
+        if (error && error.statusCode === 409) {
+            return res.status(409).json({
+                success: false,
+                code: error.code || 'ORDER_STATE_CONFLICT',
+                requestId: req.requestId || null,
+                retryable: false,
+                error: error.code === 'ORDER_SYNC_REQUIRED'
+                    ? 'Đơn chưa đồng bộ với dữ liệu quản trị. Chưa có thay đổi nào được lưu; hãy đồng bộ dữ liệu đơn rồi thử lại.'
+                    : 'Trạng thái đơn đã thay đổi. Hãy tải lại danh sách đơn trước khi thử lại.'
+            });
+        }
+        console.error('Lỗi tiếp nhận đơn hàng:', {
+            requestId: req.requestId || null,
+            code: error && (error.code || error.name) || 'Error'
+        });
         return res.status(500).json({ success: false, error: 'Không thể cập nhật trạng thái đơn hàng.' });
     } finally {
         if (client) client.release();
