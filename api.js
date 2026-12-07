@@ -1,4 +1,34 @@
-require('dotenv').config();
+const path = require('path');
+const dotenv = require('dotenv');
+const dotenvPathMode = process.env.DOTENV_CONFIG_PATH ? 'explicit_path' : 'api_directory';
+const bankKeyReferenceBeforeDotenv = String(process.env.BANK_ENCRYPTION_KEY_REFERENCE || 'BANK_DATA_ENCRYPTION_KEY').trim();
+const bankKeyWasInProcessEnvironment = Object.prototype.hasOwnProperty.call(process.env, bankKeyReferenceBeforeDotenv);
+const dotenvPath = process.env.DOTENV_CONFIG_PATH
+    ? path.resolve(process.env.DOTENV_CONFIG_PATH)
+    : path.resolve(__dirname, '.env');
+const dotenvResult = dotenv.config({ path: dotenvPath });
+const dotenvLoadErrorCode = dotenvResult.error && dotenvResult.error.code !== 'ENOENT'
+    ? String(dotenvResult.error.code || 'DOTENV_LOAD_FAILED')
+    : null;
+const activeBankKeyEnvironmentName = String(process.env.BANK_ENCRYPTION_KEY_REFERENCE || 'BANK_DATA_ENCRYPTION_KEY').trim();
+const bankKeyLoadedFromDotenv = Boolean(
+    !bankKeyWasInProcessEnvironment &&
+    dotenvResult.parsed &&
+    Object.prototype.hasOwnProperty.call(dotenvResult.parsed, activeBankKeyEnvironmentName)
+);
+const bankEncryptionEnvironmentDiagnostics = Object.freeze({
+    dotenvPathMode,
+    dotenvFileLoaded: Boolean(dotenvResult.parsed),
+    dotenvLoadErrorCode,
+    bankKeySource: bankKeyWasInProcessEnvironment
+        ? 'process_environment'
+        : bankKeyLoadedFromDotenv
+            ? 'dotenv_file'
+            : 'missing'
+});
+if (dotenvLoadErrorCode) {
+    console.error(`[CONFIG] dotenv_load_failed code=${dotenvLoadErrorCode}`);
+}
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '2h';
@@ -10,7 +40,6 @@ const TELEGRAM_JWT_AUDIENCE = 'tyoncaommo-api:telegram-internal';
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
-const path = require('path');
 const net = require('net');
 const https = require('https');
 const crypto = require('crypto');
@@ -82,6 +111,7 @@ const TELEGRAM_INTERNAL_ROUTE_RULES = [
     ['POST', /^\/api\/admin\/(?:processing-order|complete-order|refund-order|reject-order)$/],
     ['PATCH', /^\/api\/admin\/(?:automxh|press|tiktok)\/orders\/[^/]+$/],
     ['POST', /^\/api\/telegram\/(?:employee\/(?:lookup|wallet|wallet-history|orders|order-detail|withdrawals)|order-offer|order-group-message)$/],
+    ['GET', /^\/api\/telegram\/bank-encryption\/health$/],
     ['POST', /^\/api\/telegram\/orders\/[^/]+\/(?:claim|complete)$/]
 ];
 
@@ -215,6 +245,14 @@ const bankEncryptionRuntime = {
     unavailableStoredKeyReferences: 0,
     storedCiphertextRowsChecked: 0,
     storedCiphertextFailures: 0,
+    keyPresent: false,
+    keyFormatValid: false,
+    keyLengthValid: false,
+    keyFormat: 'unknown',
+    selfTestPassed: false,
+    botEncryptionConnection: 'NOT_CHECKED',
+    botEncryptionReadiness: 'NOT_CHECKED',
+    botEncryptionErrorCode: null,
     legacyRecordsObserved: 0,
     encryptionFailures: 0,
     decryptionFailures: 0,
@@ -264,26 +302,28 @@ function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}
     if (!keyVersion && !keyReference && resolvedKeyReference === 'API_KEY_ENCRYPTION_SECRET') {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_key_must_be_dedicated');
     }
-    let secret;
+    let secretMaterial;
     try {
-        secret = readBankEncryptionKeySecret(resolvedKeyReference);
+        secretMaterial = readBankEncryptionKeySecret(resolvedKeyReference, !keyVersion && !keyReference);
     } catch (error) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_invalid', error);
     }
-    if (!secret) {
+    if (!secretMaterial) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_missing');
     }
-    if (secret === String(JWT_SECRET || '').trim()) {
+    const secretBytes = secretMaterial.bytes;
+    const jwtSecret = String(JWT_SECRET || '').trim();
+    if (isSameBankKeyMaterial(secretMaterial, jwtSecret)) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_reuses_jwt_secret');
     }
-    if (resolvedKeyReference === BANK_DATA_ENCRYPTION_KEY_ENV &&
-        secret === String(process.env.API_KEY_ENCRYPTION_SECRET || '').trim()) {
+    if (resolvedKeyReference !== 'API_KEY_ENCRYPTION_SECRET' &&
+        isSameBankKeyMaterial(secretMaterial, String(process.env.API_KEY_ENCRYPTION_SECRET || '').trim())) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_key_reuses_partner_encryption_secret');
     }
 
     const kek = Buffer.from(crypto.hkdfSync(
         'sha256',
-        Buffer.from(secret, 'utf8'),
+        secretBytes,
         Buffer.from('tyoncaommo-bank-envelope-encryption-v1', 'utf8'),
         Buffer.from(`${resolvedKeyReference}:${resolvedKeyVersion}:KEK`, 'utf8'),
         32
@@ -293,29 +333,88 @@ function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}
         algorithm,
         keyVersion: resolvedKeyVersion,
         keyReference: resolvedKeyReference,
+        keyFormat: secretMaterial.format,
         kek
     };
 }
 
-function readBankEncryptionKeySecret(keyReference) {
+function readBankEncryptionKeySecret(keyReference, trackPrimaryDiagnostics = false) {
     if (keyReference === 'API_KEY_ENCRYPTION_SECRET') {
         // Historical key reference only. New bank ciphertext must use a
         // dedicated 256-bit bank key or a versioned bank KEK reference.
-        return readEncryptionSecret(keyReference, 32);
+        const legacySecret = readEncryptionSecret(keyReference, 32);
+        return legacySecret
+            ? { bytes: Buffer.from(legacySecret, 'utf8'), raw: legacySecret, format: 'legacy-text' }
+            : null;
     }
     if (keyReference === BANK_DATA_ENCRYPTION_KEY_ENV || /^BANK_ENCRYPTION_KEK(?:_[A-Z0-9_]{1,32})?$/.test(keyReference)) {
-        const keyValue = keyReference === BANK_DATA_ENCRYPTION_KEY_ENV
-            ? String(process.env[BANK_DATA_ENCRYPTION_KEY_ENV] || '').trim()
-            : String(process.env[keyReference] || '').trim();
-        if (!keyValue) return null;
-        if (!/^[a-f0-9]{64}$/i.test(keyValue) || isPlaceholderSecret(keyValue)) {
-            throw new Error(`${keyReference} must be exactly 64 hexadecimal characters (32 random bytes).`);
+        const keyValueRaw = keyReference === BANK_DATA_ENCRYPTION_KEY_ENV
+            ? String(process.env[BANK_DATA_ENCRYPTION_KEY_ENV] || '')
+            : String(process.env[keyReference] || '');
+        const keyValue = keyValueRaw.trim();
+        if (!keyValue) {
+            if (trackPrimaryDiagnostics) {
+                bankEncryptionRuntime.keyPresent = false;
+                bankEncryptionRuntime.keyFormatValid = false;
+                bankEncryptionRuntime.keyLengthValid = false;
+                bankEncryptionRuntime.keyFormat = 'missing';
+            }
+            return null;
         }
-        return keyValue;
+        if (keyValueRaw !== keyValue || isPlaceholderSecret(keyValue)) {
+            if (trackPrimaryDiagnostics) {
+                bankEncryptionRuntime.keyPresent = true;
+                bankEncryptionRuntime.keyFormatValid = false;
+                bankEncryptionRuntime.keyLengthValid = false;
+                bankEncryptionRuntime.keyFormat = 'invalid';
+            }
+            throw new Error(`${keyReference} contains whitespace or a placeholder value.`);
+        }
+        let bytes;
+        let format;
+        if (/^[a-f0-9]{64}$/i.test(keyValue)) {
+            bytes = Buffer.from(keyValue, 'hex');
+            format = 'hex';
+        } else if (/^[A-Za-z0-9+/]{43}=$/.test(keyValue)) {
+            bytes = Buffer.from(keyValue, 'base64');
+            format = 'base64';
+            if (bytes.toString('base64') !== keyValue) bytes = Buffer.alloc(0);
+        } else {
+            bytes = Buffer.alloc(0);
+            format = 'invalid';
+        }
+        const formatValid = bytes.length === 32 && (format === 'hex' || format === 'base64');
+        if (trackPrimaryDiagnostics) {
+            bankEncryptionRuntime.keyPresent = true;
+            bankEncryptionRuntime.keyFormatValid = formatValid;
+            bankEncryptionRuntime.keyLengthValid = bytes.length === 32;
+            bankEncryptionRuntime.keyFormat = format;
+        }
+        if (!formatValid) {
+            throw new Error(`${keyReference} must be 32 random bytes as 64-char hex or canonical Base64.`);
+        }
+        return { bytes, raw: keyValue, format };
     }
     // Existing records keep their stored key reference and remain readable
     // during rotation; new records default to the dedicated bank key above.
-    return readEncryptionSecret(keyReference, 32);
+    const customSecret = readEncryptionSecret(keyReference, 32);
+    return customSecret
+        ? { bytes: Buffer.from(customSecret, 'utf8'), raw: customSecret, format: 'legacy-text' }
+        : null;
+}
+
+function isSameBankKeyMaterial(keyMaterial, otherSecret) {
+    const candidate = String(otherSecret || '').trim();
+    if (!candidate) return false;
+    if (keyMaterial.raw === candidate) return true;
+    const candidateBytes = Buffer.from(candidate, 'utf8');
+    if (keyMaterial.bytes.equals(candidateBytes)) return true;
+    if (/^[a-f0-9]{64}$/i.test(candidate) && keyMaterial.bytes.equals(Buffer.from(candidate, 'hex'))) return true;
+    if (/^[A-Za-z0-9+/]{43}=$/.test(candidate)) {
+        const decoded = Buffer.from(candidate, 'base64');
+        return decoded.length === 32 && decoded.toString('base64') === candidate && keyMaterial.bytes.equals(decoded);
+    }
+    return false;
 }
 
 function hasLegacyBankEncryptionKey() {
@@ -546,7 +645,9 @@ function getBankEncryptionHealth() {
         } else if (bankEncryptionRuntime.status === 'KEY_ROTATION_REQUIRED' ||
             !bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.databaseAvailable ||
             !bankEncryptionRuntime.databaseSchemaValid || bankEncryptionRuntime.unavailableStoredKeyReferences > 0 ||
-            bankEncryptionRuntime.storedCiphertextFailures > 0) {
+            bankEncryptionRuntime.storedCiphertextFailures > 0 ||
+            (TELEGRAM_ENABLED && (bankEncryptionRuntime.botEncryptionConnection !== 'CONNECTED' ||
+                bankEncryptionRuntime.botEncryptionReadiness !== 'READY'))) {
             state = 'DEGRADED';
         } else {
             state = 'READY';
@@ -561,6 +662,26 @@ function getBankEncryptionHealth() {
         databaseAvailable: bankEncryptionRuntime.databaseAvailable,
         databaseSchemaValid: bankEncryptionRuntime.databaseSchemaValid,
         databaseErrorCode: bankEncryptionRuntime.databaseErrorCode,
+        environment: {
+            dotenvPathMode: bankEncryptionEnvironmentDiagnostics.dotenvPathMode,
+            dotenvFileLoaded: bankEncryptionEnvironmentDiagnostics.dotenvFileLoaded,
+            dotenvLoadErrorCode: bankEncryptionEnvironmentDiagnostics.dotenvLoadErrorCode,
+            bankKeySource: bankEncryptionEnvironmentDiagnostics.bankKeySource
+        },
+        diagnostics: {
+            ENCRYPTION_KEY_PRESENT: bankEncryptionRuntime.keyPresent,
+            ENCRYPTION_KEY_FORMAT_VALID: bankEncryptionRuntime.keyFormatValid,
+            ENCRYPTION_KEY_LENGTH_VALID: bankEncryptionRuntime.keyLengthValid,
+            ENCRYPTION_ENGINE_INITIALIZED: bankEncryptionRuntime.configValidated,
+            ENCRYPTION_SELF_TEST: bankEncryptionRuntime.selfTestPassed,
+            DATABASE_CONNECTION: bankEncryptionRuntime.databaseAvailable,
+            BOT_ENCRYPTION_CONNECTION: bankEncryptionRuntime.botEncryptionConnection,
+            BOT_ENCRYPTION_STATE: bankEncryptionRuntime.botEncryptionReadiness
+        },
+        botEncryptionConnection: bankEncryptionRuntime.botEncryptionConnection,
+        botEncryptionReadiness: bankEncryptionRuntime.botEncryptionReadiness,
+        botEncryptionErrorCode: bankEncryptionRuntime.botEncryptionErrorCode,
+        keyFormat: bankEncryptionRuntime.keyFormat,
         provider: String(process.env.BANK_ENCRYPTION_PROVIDER || 'env').trim().toLowerCase(),
         algorithm: String(process.env.BANK_ENCRYPTION_ALGORITHM || BANK_ENCRYPTION_ALGORITHM).trim().toUpperCase(),
         keyVersion: String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1').trim(),
@@ -618,6 +739,9 @@ function getBankEncryptionOperationalFailure() {
     if (bankEncryptionRuntime.storedCiphertextFailures > 0 ||
         ['DECRYPTION_FAILED', 'ENCRYPTION_FAILED', 'KEY_VERSION_INVALID', 'KEY_PROVIDER_UNAVAILABLE'].includes(bankEncryptionRuntime.status)) {
         return { status: bankEncryptionRuntime.status || 'DECRYPTION_FAILED', code: bankEncryptionRuntime.lastErrorCode || 'bank_ciphertext_unavailable' };
+    }
+    if (TELEGRAM_ENABLED && bankEncryptionRuntime.botEncryptionConnection !== 'CONNECTED') {
+        return { status: 'BOT_ENCRYPTION_CONNECTION_UNAVAILABLE', code: bankEncryptionRuntime.botEncryptionErrorCode || 'bot_encryption_connection_unverified' };
     }
     return null;
 }
@@ -706,7 +830,7 @@ async function validateBankEncryptionDatabase(databasePool) {
     }
 }
 
-async function initializeBankEncryption(databasePool = pool) {
+function initializeBankEncryptionCrypto() {
     bankEncryptionRuntime.state = 'INITIALIZING';
     bankEncryptionRuntime.configValidated = false;
     bankEncryptionRuntime.currentConfig = null;
@@ -719,6 +843,14 @@ async function initializeBankEncryption(databasePool = pool) {
     bankEncryptionRuntime.unavailableStoredKeyReferences = 0;
     bankEncryptionRuntime.storedCiphertextRowsChecked = 0;
     bankEncryptionRuntime.storedCiphertextFailures = 0;
+    bankEncryptionRuntime.keyPresent = false;
+    bankEncryptionRuntime.keyFormatValid = false;
+    bankEncryptionRuntime.keyLengthValid = false;
+    bankEncryptionRuntime.keyFormat = 'unknown';
+    bankEncryptionRuntime.selfTestPassed = false;
+    bankEncryptionRuntime.botEncryptionConnection = TELEGRAM_ENABLED ? 'NOT_CHECKED' : 'NOT_CONFIGURED';
+    bankEncryptionRuntime.botEncryptionReadiness = TELEGRAM_ENABLED ? 'NOT_CHECKED' : 'NOT_REQUIRED';
+    bankEncryptionRuntime.botEncryptionErrorCode = null;
     bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
     try {
         const config = getBankEncryptionConfig();
@@ -740,17 +872,44 @@ async function initializeBankEncryption(databasePool = pool) {
         if (!tamperRejected) throw new Error('Bank encryption tamper self-test failed.');
         bankEncryptionRuntime.currentConfig = config;
         bankEncryptionRuntime.configValidated = true;
+        bankEncryptionRuntime.selfTestPassed = true;
         bankEncryptionRuntime.status = 'ENCRYPTION_READY';
         bankEncryptionRuntime.lastErrorCode = null;
-        console.info(`[BANK_ENCRYPTION] Crypto self-test passed; provider=${config.provider} algorithm=${config.algorithm} keyVersion=${config.keyVersion} keyReference=${config.keyReference}`);
+        console.info(`[BANK_ENCRYPTION] CRYPTO_SELF_TEST=PASS ENCRYPTION_KEY_FORMAT_VALID=true ENCRYPTION_KEY_LENGTH_VALID=true format=${config.keyFormat} version=${config.keyVersion} keyReference=${config.keyReference}`);
     } catch (error) {
         bankEncryptionRuntime.status = error.bankEncryptionStatus || 'ENCRYPTION_FAILED';
         bankEncryptionRuntime.lastErrorCode = error.code || 'bank_encryption_self_test_failed';
         console.error(`[BANK_ENCRYPTION] ${bankEncryptionRuntime.status} provider=${String(process.env.BANK_ENCRYPTION_PROVIDER || 'env')} keyVersion=${String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1')} errorCode=${bankEncryptionRuntime.lastErrorCode}`);
-        recordBankSecurityAudit('bank_encryption_startup_not_ready', 'bank_data', bankEncryptionRuntime.lastErrorCode);
     }
+    bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
+    return getBankEncryptionHealth();
+}
 
+async function validateBankEncryptionDatabaseConnection(databasePool = pool) {
+    try {
+        await databasePool.query('SELECT 1');
+        bankEncryptionRuntime.databaseChecked = true;
+        bankEncryptionRuntime.databaseAvailable = true;
+        bankEncryptionRuntime.databaseErrorCode = null;
+        console.info('[BANK_ENCRYPTION] DATABASE_CONNECTION=PASS');
+        return true;
+    } catch (error) {
+        bankEncryptionRuntime.databaseChecked = true;
+        bankEncryptionRuntime.databaseAvailable = false;
+        bankEncryptionRuntime.databaseErrorCode = error.code || 'bank_database_unavailable';
+        if (bankEncryptionRuntime.configValidated) {
+            bankEncryptionRuntime.status = 'DATABASE_UNAVAILABLE';
+            bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.databaseErrorCode;
+        }
+        console.error(`[BANK_ENCRYPTION] DATABASE_CONNECTION=FAIL code=${bankEncryptionRuntime.databaseErrorCode}`);
+        return false;
+    }
+}
+
+async function initializeBankEncryptionDatabase(databasePool = pool) {
     if (!databasePool) {
+        bankEncryptionRuntime.databaseChecked = true;
+        bankEncryptionRuntime.databaseAvailable = false;
         bankEncryptionRuntime.databaseErrorCode = 'bank_database_pool_missing';
         if (bankEncryptionRuntime.configValidated) {
             bankEncryptionRuntime.status = 'DATABASE_UNAVAILABLE';
@@ -767,7 +926,10 @@ async function initializeBankEncryption(databasePool = pool) {
             bankEncryptionRuntime.storedCiphertextRowsChecked = databaseHealth.ciphertextProbe.checked;
             bankEncryptionRuntime.storedCiphertextFailures = databaseHealth.ciphertextProbe.failed;
             bankEncryptionRuntime.legacyRecordsObserved = databaseHealth.rotationCount;
-            if (!databaseHealth.schemaValid) {
+            if (!bankEncryptionRuntime.configValidated) {
+                // Preserve the actionable missing/invalid-key error while
+                // reporting independent database diagnostics in health data.
+            } else if (!databaseHealth.schemaValid) {
                 bankEncryptionRuntime.status = 'DATABASE_SCHEMA_UNAVAILABLE';
                 bankEncryptionRuntime.lastErrorCode = 'bank_encryption_schema_unavailable';
             } else if (databaseHealth.keyHealth.unavailable > 0) {
@@ -794,14 +956,36 @@ async function initializeBankEncryption(databasePool = pool) {
             console.error(`[BANK_ENCRYPTION] Database startup check failed; code=${bankEncryptionRuntime.databaseErrorCode}`);
         }
     }
+    if (!bankEncryptionRuntime.configValidated && bankEncryptionRuntime.lastErrorCode) {
+        recordBankSecurityAudit('bank_encryption_startup_not_ready', 'bank_data', bankEncryptionRuntime.lastErrorCode);
+    }
+    if (bankEncryptionRuntime.databaseAvailable && !bankEncryptionRuntime.databaseSchemaValid && bankEncryptionRuntime.configValidated) {
+        bankEncryptionRuntime.status = 'DATABASE_SCHEMA_UNAVAILABLE';
+        bankEncryptionRuntime.lastErrorCode = 'bank_encryption_schema_unavailable';
+    }
     const hasFatalCryptoFailure = ['ENCRYPTION_FAILED', 'DECRYPTION_FAILED'].includes(bankEncryptionRuntime.status);
     const canBeReady = bankEncryptionRuntime.configValidated && bankEncryptionRuntime.databaseAvailable &&
         bankEncryptionRuntime.databaseSchemaValid && bankEncryptionRuntime.unavailableStoredKeyReferences === 0 &&
-        bankEncryptionRuntime.storedCiphertextFailures === 0 && bankEncryptionRuntime.status === 'ENCRYPTION_READY';
+        bankEncryptionRuntime.storedCiphertextFailures === 0 && bankEncryptionRuntime.status === 'ENCRYPTION_READY' &&
+        (!TELEGRAM_ENABLED || (bankEncryptionRuntime.botEncryptionConnection === 'CONNECTED' &&
+            bankEncryptionRuntime.botEncryptionReadiness === 'READY'));
     bankEncryptionRuntime.state = canBeReady ? 'READY' : hasFatalCryptoFailure ? 'ERROR' : 'DEGRADED';
     bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
-    console.info(`[BANK_ENCRYPTION] state=${bankEncryptionRuntime.state} status=${bankEncryptionRuntime.status} db=${bankEncryptionRuntime.databaseAvailable ? 'connected' : 'unavailable'} schema=${bankEncryptionRuntime.databaseSchemaValid ? 'valid' : 'invalid'} errorCode=${bankEncryptionRuntime.lastErrorCode || 'none'}`);
+    console.info(`[BANK_ENCRYPTION] state=${bankEncryptionRuntime.state} status=${bankEncryptionRuntime.status} ` +
+        `ENCRYPTION_KEY_PRESENT=${bankEncryptionRuntime.keyPresent} ` +
+        `ENCRYPTION_KEY_FORMAT_VALID=${bankEncryptionRuntime.keyFormatValid} ` +
+        `ENCRYPTION_KEY_LENGTH_VALID=${bankEncryptionRuntime.keyLengthValid} ` +
+        `ENCRYPTION_ENGINE_INITIALIZED=${bankEncryptionRuntime.configValidated} ` +
+        `ENCRYPTION_SELF_TEST=${bankEncryptionRuntime.selfTestPassed} ` +
+        `DATABASE_CONNECTION=${bankEncryptionRuntime.databaseAvailable} ` +
+        `BOT_ENCRYPTION_CONNECTION=${bankEncryptionRuntime.botEncryptionConnection} ` +
+        `errorCode=${bankEncryptionRuntime.lastErrorCode || 'none'}`);
     return getBankEncryptionHealth();
+}
+
+async function initializeBankEncryption(databasePool = pool) {
+    initializeBankEncryptionCrypto();
+    return initializeBankEncryptionDatabase(databasePool);
 }
 
 function maskBankAccountNumber(value) {
@@ -1202,6 +1386,43 @@ async function callApi(endpoint, body = {}, method = 'POST') {
     clearTimeout(timeoutId);
   }
 }
+
+async function verifyTelegramBankEncryptionConnection() {
+    if (!TELEGRAM_ENABLED) {
+        bankEncryptionRuntime.botEncryptionConnection = 'NOT_CONFIGURED';
+        bankEncryptionRuntime.botEncryptionErrorCode = null;
+        return getBankEncryptionHealth();
+    }
+    try {
+        const response = await callApi('/api/telegram/bank-encryption/health', {}, 'GET');
+        const remoteHealth = response && response.data;
+        const localHealth = getBankEncryptionHealth();
+        if (!response || response.success !== true || !remoteHealth) {
+            const error = new Error('Internal API bank-encryption health check failed.');
+            error.code = response && response.code || 'bot_internal_api_health_unavailable';
+            throw error;
+        }
+        if (remoteHealth.provider !== localHealth.provider ||
+            remoteHealth.algorithm !== localHealth.algorithm ||
+            remoteHealth.keyVersion !== localHealth.keyVersion ||
+            remoteHealth.keyReference !== localHealth.keyReference) {
+            const error = new Error('Telegram Bot and API encryption configuration mismatch.');
+            error.code = 'bot_encryption_configuration_mismatch';
+            throw error;
+        }
+        bankEncryptionRuntime.botEncryptionConnection = 'CONNECTED';
+        bankEncryptionRuntime.botEncryptionErrorCode = null;
+        console.info(`[BANK_ENCRYPTION] BOT_ENCRYPTION_CONNECTION=CONNECTED remoteState=${String(remoteHealth.state || 'unknown')}`);
+    } catch (error) {
+        const code = String(error && error.code || 'bot_internal_api_health_unavailable')
+            .replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80) || 'bot_internal_api_health_unavailable';
+        bankEncryptionRuntime.botEncryptionConnection = 'UNAVAILABLE';
+        bankEncryptionRuntime.botEncryptionErrorCode = code;
+        console.error(`[BANK_ENCRYPTION] BOT_ENCRYPTION_CONNECTION=UNAVAILABLE code=${code}`);
+    }
+    return getBankEncryptionHealth();
+}
+
 function escapeTelegramHtml(value) {
   return String(value == null ? '' : value)
     .replace(/&/g, '&amp;')
@@ -3412,7 +3633,11 @@ bot.on('text', async (ctx, next) => {
             flow.bankName = '';
             if (!result.success) {
                 pendingEmployeeFlows.delete(userId);
-                return ctx.reply(result.error || 'Không thể tạo yêu cầu rút tiền. Hãy bắt đầu lại nếu muốn thử lần nữa.');
+                const safeCode = /^[A-Z0-9_.-]{1,80}$/.test(String(result.code || ''))
+                    ? String(result.code)
+                    : null;
+                const message = result.error || 'Không thể tạo yêu cầu rút tiền. Hãy bắt đầu lại nếu muốn thử lần nữa.';
+                return ctx.reply(safeCode ? `${message} (mã: ${safeCode})` : message);
             }
             pendingEmployeeFlows.delete(userId);
             const withdrawal = result.data.withdrawal;
@@ -3431,7 +3656,11 @@ bot.on('text', async (ctx, next) => {
             flow.bankBin = '';
             flow.bankName = '';
             pendingEmployeeFlows.delete(userId);
-            return ctx.reply(error.message || 'Không thể tạo yêu cầu rút tiền.');
+            const safeCode = error && error.name === 'AbortError'
+                ? 'BANK_API_TIMEOUT'
+                : 'BANK_API_CONNECTION_FAILED';
+            console.warn(`[BANK_ENCRYPTION] Telegram withdrawal API call failed; code=${safeCode}`);
+            return ctx.reply(`Không thể kết nối API để tạo yêu cầu rút tiền (mã: ${safeCode}).`);
         }
     }
 });
@@ -14099,6 +14328,11 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     } finally {
         if (client) client.release();
     }
+});
+
+app.get('/api/telegram/bank-encryption/health', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, data: getBankEncryptionHealth() });
 });
 
 app.post('/api/telegram/employee/lookup', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
@@ -26903,7 +27137,9 @@ app.use((err, req, res, next) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 async function startServer() {
+    initializeBankEncryptionCrypto();
     await initDB();
+    await validateBankEncryptionDatabaseConnection(pool);
     await initApiRateLimitTables();
     await initSePayPaymentIndexes();
     await initAdminDashboardTables();
@@ -26921,7 +27157,7 @@ async function startServer() {
     await initFindJobTables();
     await initNotificationTables();
     await initUnifiedCommerceTables();
-    await initializeBankEncryption(pool);
+    await initializeBankEncryptionDatabase(pool);
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
@@ -26938,6 +27174,16 @@ async function startServer() {
     let sepayReconciliationInterval = null;
     const server = app.listen(PORT, async () => {
         eventLoopDelayHistogram.enable();
+        const bankHealth = await verifyTelegramBankEncryptionConnection();
+        console.info(`[BANK_ENCRYPTION] readiness state=${bankHealth.state} ` +
+            `ENCRYPTION_KEY_PRESENT=${bankHealth.diagnostics.ENCRYPTION_KEY_PRESENT} ` +
+            `ENCRYPTION_KEY_FORMAT_VALID=${bankHealth.diagnostics.ENCRYPTION_KEY_FORMAT_VALID} ` +
+            `ENCRYPTION_KEY_LENGTH_VALID=${bankHealth.diagnostics.ENCRYPTION_KEY_LENGTH_VALID} ` +
+            `ENCRYPTION_ENGINE_INITIALIZED=${bankHealth.diagnostics.ENCRYPTION_ENGINE_INITIALIZED} ` +
+            `ENCRYPTION_SELF_TEST=${bankHealth.diagnostics.ENCRYPTION_SELF_TEST} ` +
+            `DATABASE_CONNECTION=${bankHealth.diagnostics.DATABASE_CONNECTION} ` +
+            `BOT_ENCRYPTION_CONNECTION=${bankHealth.diagnostics.BOT_ENCRYPTION_CONNECTION} ` +
+            `errorCode=${bankHealth.lastErrorCode || bankHealth.botEncryptionErrorCode || 'none'}`);
         startBackgroundJobs();
         if (SEPAY_CHECKOUT_CONFIGURED) {
             runSepayReconciliationSweep();
