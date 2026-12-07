@@ -8743,7 +8743,8 @@ function buildMimeRawMessage({
     fromName = '',
     fromEmail = '',
     replyTo = '',
-    entityRefId = ''
+    entityRefId = '',
+    otpTokenHeader = ''
 }) {
     const cleanTo = sanitizeEmailHeaderValue(to);
     const cleanSubject = sanitizeEmailHeaderValue(subject);
@@ -8774,6 +8775,8 @@ function buildMimeRawMessage({
     headers.push('Auto-Submitted: auto-generated');
     headers.push('X-Auto-Response-Suppress: OOF, AutoReply');
     headers.push(`X-Entity-Ref-ID: ${sanitizeEmailHeaderValue(entityRefId) || crypto.randomUUID()}`);
+    const cleanOtpTokenHeader = sanitizeEmailHeaderValue(otpTokenHeader);
+    if (cleanOtpTokenHeader) headers.push(`OTP-Token: ${cleanOtpTokenHeader}`);
 
     const cleanText = String(textContent || '').trim();
     if (cleanText) {
@@ -8855,7 +8858,8 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
                 fromName,
                 fromEmail,
                 replyTo,
-                entityRefId: safeOptions.entityRefId || ''
+                entityRefId: safeOptions.entityRefId || '',
+                otpTokenHeader: safeOptions.otpTokenHeader || ''
             });
             const encodedMessage = Buffer.from(message, 'utf8')
                 .toString('base64')
@@ -9228,7 +9232,7 @@ const emailTemplates = {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(subject)}</title>
+            <title>${escapeHtml(`${safeBrandName} security code`)}</title>
 </head>
 <body style="margin:0;padding:0;background:#ffffff;color:#202124;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#ffffff;">
@@ -17576,7 +17580,10 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
         const emailLang = normalizedRequestedLang === 'en' || normalizedRequestedLang === 'vi'
             ? normalizedRequestedLang
             : defaultEmailLang;
-        const otpFromName = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_NAME || 'TYONCAOMMO.VN SECURITY') || 'TYONCAOMMO.VN SECURITY';
+        // Keep the sender label consistent with the verification email brand. The
+        // address itself remains configurable so Gmail Send-As authorization is not
+        // broken on deployments that use a verified alias.
+        const otpFromName = 'TYONCAOMMO.VN';
         const otpFromAddress = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_ADDRESS || 'security@tyoncaommo.vn');
         const otpReplyTo = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_REPLY_TO || 'support@tyoncaommo.vn');
         const otpBrand = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
@@ -17621,7 +17628,11 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
             };
         }
 
-        const requestLocation = await resolveRequestLocation(req, emailLang);
+        const requestLocation = await resolveRequestLocation(req, emailLang) || (
+            String(req.get('X-Time-Zone') || '').trim() === 'Asia/Ho_Chi_Minh'
+                ? 'Ho Chi Minh City, Vietnam'
+                : null
+        );
         const otpEmail = emailTemplates.otpSecurityCode({
             otp,
             location: requestLocation,
@@ -17630,6 +17641,15 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
             brandName: otpBrand,
             includeCodeInSubject: includeOtpInSubject
         });
+        let otpTokenOrigin = '';
+        try {
+            otpTokenOrigin = new URL(FRONTEND_URL).origin;
+        } catch (_) {
+            otpTokenOrigin = '';
+        }
+        const otpTokenHeader = otpTokenOrigin
+            ? `"${otp}"; origin="${otpTokenOrigin}"`
+            : '';
 
         const reservation = await reserveRegistrationOtp(emailHash, otpHash, pendingRegistration);
         if (reservation.waitSeconds > 0) {
@@ -17653,7 +17673,8 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
                 replyTo: otpReplyTo,
                 requireFromEmail: true,
                 text: otpEmail.text,
-                logSubject: otpEmail.logSubject
+                logSubject: otpEmail.logSubject,
+                otpTokenHeader
             }
         );
 
