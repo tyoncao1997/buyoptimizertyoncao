@@ -3312,12 +3312,200 @@ const TRUSTED_PROXY_CIDRS = [
 const trustedProxyIpBlockList = createIpBlockList(TRUSTED_PROXY_CIDRS);
 const cloudflareIpBlockList = createIpBlockList(CLOUDFLARE_IP_CIDRS);
 
+function isTrustedCloudflareRequest(req) {
+    if (!req) return false;
+    return ipMatchesBlockList(req.socket && req.socket.remoteAddress, cloudflareIpBlockList) ||
+        (Array.isArray(req.ips) && req.ips.some(address => ipMatchesBlockList(address, cloudflareIpBlockList)));
+}
+
 function getClientIp(req) {
     const cloudflareClientIp = normalizeAdminIp(req.get('CF-Connecting-IP'));
-    const trustedCloudflareHop = ipMatchesBlockList(req.socket.remoteAddress, cloudflareIpBlockList) ||
-        (Array.isArray(req.ips) && req.ips.some(address => ipMatchesBlockList(address, cloudflareIpBlockList)));
-    if (cloudflareClientIp && trustedCloudflareHop) return cloudflareClientIp;
+    if (cloudflareClientIp && isTrustedCloudflareRequest(req)) return cloudflareClientIp;
     return normalizeAdminIp(req.ip);
+}
+
+const NON_PUBLIC_IP_BLOCKLIST = createIpBlockList([
+    { address: '0.0.0.0', prefix: 8, family: 4 },
+    { address: '10.0.0.0', prefix: 8, family: 4 },
+    { address: '100.64.0.0', prefix: 10, family: 4 },
+    { address: '127.0.0.0', prefix: 8, family: 4 },
+    { address: '169.254.0.0', prefix: 16, family: 4 },
+    { address: '172.16.0.0', prefix: 12, family: 4 },
+    { address: '192.0.0.0', prefix: 24, family: 4 },
+    { address: '192.0.2.0', prefix: 24, family: 4 },
+    { address: '192.168.0.0', prefix: 16, family: 4 },
+    { address: '198.18.0.0', prefix: 15, family: 4 },
+    { address: '198.51.100.0', prefix: 24, family: 4 },
+    { address: '203.0.113.0', prefix: 24, family: 4 },
+    { address: '224.0.0.0', prefix: 4, family: 4 },
+    { address: '240.0.0.0', prefix: 4, family: 4 },
+    { address: '::', prefix: 128, family: 6 },
+    { address: '::1', prefix: 128, family: 6 },
+    { address: 'fc00::', prefix: 7, family: 6 },
+    { address: 'fe80::', prefix: 10, family: 6 },
+    { address: 'ff00::', prefix: 8, family: 6 },
+    { address: '2001:db8::', prefix: 32, family: 6 }
+]);
+const IP_GEO_CACHE_MAX_ENTRIES = 2048;
+const IP_GEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const IP_GEO_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+const IP_GEO_LOOKUP_TIMEOUT_MS = 1200;
+const ipGeoCache = new Map();
+
+function isPublicIpAddress(ipAddress) {
+    const normalized = normalizeAdminIp(ipAddress);
+    if (!normalized) return false;
+    return !ipMatchesBlockList(normalized, NON_PUBLIC_IP_BLOCKLIST);
+}
+
+function sanitizeGeoLocationPart(value) {
+    let text = String(value || '').trim();
+    if (!text) return '';
+    if (text.includes('%')) {
+        try { text = decodeURIComponent(text); } catch (_) { /* Keep raw value if malformed. */ }
+    }
+    return text.replace(/[\r\n\0<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64);
+}
+
+function normalizeGeoCountryCode(value) {
+    const code = String(value || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code) || code === 'XX' || code === 'T1') return '';
+    return code;
+}
+
+function resolveRegionDisplayName(countryCode, fallbackCountry, lang = 'vi') {
+    const normalizedCode = normalizeGeoCountryCode(countryCode);
+    if (normalizedCode) {
+        try {
+            const displayNames = new Intl.DisplayNames([lang === 'en' ? 'en' : 'vi'], { type: 'region' });
+            const localized = sanitizeGeoLocationPart(displayNames.of(normalizedCode));
+            if (localized && localized.toUpperCase() !== normalizedCode) return localized;
+        } catch (_) { /* Fallback to provider country name or code. */ }
+    }
+    return sanitizeGeoLocationPart(fallbackCountry) || normalizedCode;
+}
+
+function formatGeoLocation(geo, lang = 'vi') {
+    if (!geo || typeof geo !== 'object') return null;
+    const city = sanitizeGeoLocationPart(geo.city);
+    const region = sanitizeGeoLocationPart(geo.region);
+    const country = resolveRegionDisplayName(geo.countryCode, geo.country, lang);
+    const locality = city || (region && region.toLowerCase() !== country.toLowerCase() ? region : '');
+    const parts = [];
+    if (locality) parts.push(locality);
+    if (country && country.toLowerCase() !== locality.toLowerCase()) parts.push(country);
+    return parts.length ? parts.join(', ') : null;
+}
+
+function writeIpGeoCache(ipAddress, geoValue, ttlMs) {
+    if (ipGeoCache.has(ipAddress)) ipGeoCache.delete(ipAddress);
+    if (ipGeoCache.size >= IP_GEO_CACHE_MAX_ENTRIES) {
+        const oldestKey = ipGeoCache.keys().next().value;
+        if (oldestKey !== undefined) ipGeoCache.delete(oldestKey);
+    }
+    ipGeoCache.set(ipAddress, {
+        value: geoValue,
+        expiresAt: Date.now() + ttlMs
+    });
+}
+
+async function fetchGeoJsonWithTimeout(url, timeoutMs = IP_GEO_LOOKUP_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+        const response = await fetch(url, {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' },
+            signal: controller.signal
+        });
+        if (!response.ok) return null;
+        return await response.json();
+    } catch (_) {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function lookupPublicIpGeo(ipAddress) {
+    const normalizedIp = normalizeAdminIp(ipAddress);
+    if (!normalizedIp || !isPublicIpAddress(normalizedIp)) return null;
+
+    const now = Date.now();
+    const cached = ipGeoCache.get(normalizedIp);
+    if (cached && cached.expiresAt > now) {
+        return cached.value;
+    }
+    if (cached) ipGeoCache.delete(normalizedIp);
+
+    if (String(process.env.GEOIP_LOOKUP_ENABLED || '').trim().toLowerCase() === 'false') {
+        return null;
+    }
+
+    let resolved = null;
+    const encodedIp = encodeURIComponent(normalizedIp);
+    const ipWhoData = await fetchGeoJsonWithTimeout(
+        `https://ipwho.is/${encodedIp}?fields=success,city,region,country,country_code`
+    );
+    if (ipWhoData && ipWhoData.success !== false && (ipWhoData.city || ipWhoData.region || ipWhoData.country || ipWhoData.country_code)) {
+        resolved = {
+            city: sanitizeGeoLocationPart(ipWhoData.city),
+            region: sanitizeGeoLocationPart(ipWhoData.region),
+            country: sanitizeGeoLocationPart(ipWhoData.country),
+            countryCode: normalizeGeoCountryCode(ipWhoData.country_code)
+        };
+    }
+
+    if (!resolved || (!resolved.city && !resolved.region)) {
+        const geoJsData = await fetchGeoJsonWithTimeout(`https://get.geojs.io/v1/ip/geo/${encodedIp}.json`);
+        if (geoJsData && (geoJsData.city || geoJsData.region || geoJsData.country || geoJsData.country_code)) {
+            resolved = {
+                city: sanitizeGeoLocationPart(geoJsData.city) || (resolved ? resolved.city : ''),
+                region: sanitizeGeoLocationPart(geoJsData.region) || (resolved ? resolved.region : ''),
+                country: sanitizeGeoLocationPart(geoJsData.country) || (resolved ? resolved.country : ''),
+                countryCode: normalizeGeoCountryCode(geoJsData.country_code) || (resolved ? resolved.countryCode : '')
+            };
+        }
+    }
+
+    writeIpGeoCache(
+        normalizedIp,
+        resolved,
+        resolved ? IP_GEO_CACHE_TTL_MS : IP_GEO_NEGATIVE_CACHE_TTL_MS
+    );
+    return resolved;
+}
+
+async function resolveRequestLocation(req, lang = 'vi') {
+    try {
+        if (!req || typeof req.get !== 'function') return null;
+
+        let headerGeo = null;
+        if (isTrustedCloudflareRequest(req)) {
+            const cfCity = sanitizeGeoLocationPart(req.get('CF-IPCity'));
+            const cfRegion = sanitizeGeoLocationPart(req.get('CF-Region'));
+            const cfCountryCode = normalizeGeoCountryCode(req.get('CF-IPCountry'));
+            if (cfCity || cfRegion || cfCountryCode) {
+                headerGeo = { city: cfCity, region: cfRegion, country: '', countryCode: cfCountryCode };
+                if (cfCity && cfCountryCode) {
+                    return formatGeoLocation(headerGeo, lang);
+                }
+            }
+        }
+
+        const clientIp = getClientIp(req);
+        const ipGeo = clientIp ? await lookupPublicIpGeo(clientIp) : null;
+        const mergedGeo = {
+            city: (headerGeo && headerGeo.city) || (ipGeo && ipGeo.city) || '',
+            region: (headerGeo && headerGeo.region) || (ipGeo && ipGeo.region) || '',
+            country: (ipGeo && ipGeo.country) || '',
+            countryCode: (headerGeo && headerGeo.countryCode) || (ipGeo && ipGeo.countryCode) || ''
+        };
+        return formatGeoLocation(mergedGeo, lang);
+    } catch (_) {
+        return null;
+    }
 }
 
 async function refreshAdminIpBlockSet() {
@@ -4510,6 +4698,1446 @@ async function cleanupExpiredKeys() {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   SECTION 14B: UNIFIED COMMERCE ENGINE (ORDERS, LIFECYCLE, WALLET, OUTBOX)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const NOTIFICATION_POLICY = Object.freeze({
+    PUBLIC_GROUP: Object.freeze({
+        balance_credit: false,
+        wallet_deposit: false,
+        admin_add_balance: false,
+        video_reward: false,
+        refund_credit: false,
+        order_new: true
+    }),
+    PRIVATE_USER: Object.freeze({
+        balance_credit: true,
+        wallet_deposit: true,
+        admin_add_balance: true,
+        video_reward: true,
+        refund_credit: true,
+        order_status: true
+    }),
+    ADMIN_AUDIT: Object.freeze({
+        alwaysLog: true
+    }),
+    SECURITY_ALERT: Object.freeze({
+        alwaysAlert: true
+    })
+});
+
+function canDispatchNotification(channel, eventType, preferences = null) {
+    const normalizedChannel = String(channel || '').toUpperCase();
+    const normalizedEvent = String(eventType || '').toLowerCase();
+    if (normalizedChannel === 'ADMIN_AUDIT') return NOTIFICATION_POLICY.ADMIN_AUDIT.alwaysLog;
+    if (normalizedChannel === 'SECURITY_ALERT') return NOTIFICATION_POLICY.SECURITY_ALERT.alwaysAlert;
+    if (normalizedChannel === 'PUBLIC_GROUP') {
+        if (['balance_credit', 'wallet_deposit', 'admin_add_balance', 'video_reward', 'refund_credit'].includes(normalizedEvent)) {
+            return false;
+        }
+        return Boolean(NOTIFICATION_POLICY.PUBLIC_GROUP[normalizedEvent]);
+    }
+    if (normalizedChannel === 'PRIVATE_USER') {
+        if (preferences && ['balance_credit', 'wallet_deposit', 'admin_add_balance', 'video_reward', 'refund_credit'].includes(normalizedEvent)) {
+            return preferences.private_balance_enabled !== false;
+        }
+        if (preferences && normalizedEvent === 'order_status') {
+            return preferences.private_order_enabled !== false;
+        }
+        return NOTIFICATION_POLICY.PRIVATE_USER[normalizedEvent] !== false;
+    }
+    return false;
+}
+
+const ORDER_LIFECYCLE_STATES = Object.freeze([
+    'PENDING_PAYMENT',
+    'PAID',
+    'QUEUED',
+    'PROCESSING',
+    'COMPLETED',
+    'FAILED',
+    'CANCELLED',
+    'REFUND_PENDING',
+    'REFUNDED'
+]);
+
+const ORDER_LIFECYCLE_TRANSITIONS = Object.freeze({
+    PENDING_PAYMENT: new Set(['PENDING_PAYMENT', 'PAID', 'CANCELLED', 'FAILED', 'REFUND_PENDING', 'REFUNDED']),
+    PAID: new Set(['PAID', 'QUEUED', 'PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REFUND_PENDING', 'REFUNDED']),
+    QUEUED: new Set(['QUEUED', 'PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REFUND_PENDING', 'REFUNDED']),
+    PROCESSING: new Set(['PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REFUND_PENDING', 'REFUNDED']),
+    COMPLETED: new Set(['COMPLETED', 'REFUND_PENDING', 'REFUNDED']),
+    FAILED: new Set(['FAILED', 'REFUND_PENDING', 'REFUNDED']),
+    CANCELLED: new Set(['CANCELLED', 'REFUNDED']),
+    REFUND_PENDING: new Set(['REFUND_PENDING', 'REFUNDED', 'FAILED']),
+    REFUNDED: new Set(['REFUNDED'])
+});
+
+const EXTERNAL_REF_ELIGIBLE_SOURCES = new Set([
+    'tyon-shop',
+    'optimizer',
+    'blue-tick',
+    'automxh',
+    'order'
+]);
+
+function shouldShowExternalReference(source, externalReference) {
+    if (!externalReference) return false;
+    const normalizedSource = String(source || '').trim().toLowerCase();
+    return EXTERNAL_REF_ELIGIBLE_SOURCES.has(normalizedSource);
+}
+
+function mapLegacyToLifecycleStatus(legacyStatus, paidAmount = 0, totalAmount = 0) {
+    const normalized = String(legacyStatus || '').trim().toLowerCase();
+    if (normalized === 'pending' || normalized === 'underpaid') {
+        if (Number(paidAmount) >= Number(totalAmount) && Number(totalAmount) > 0) return 'PAID';
+        return 'PENDING_PAYMENT';
+    }
+    if (normalized === 'paid') return 'PAID';
+    if (normalized === 'queued') return 'QUEUED';
+    if (normalized === 'processing' || normalized === 'in_progress') return 'PROCESSING';
+    if (normalized === 'completed' || normalized === 'published' || normalized === 'success') return 'COMPLETED';
+    if (normalized === 'failed' || normalized === 'rejected' || normalized === 'expired') return 'FAILED';
+    if (normalized === 'cancelled' || normalized === 'canceled') return 'CANCELLED';
+    if (normalized === 'refund_pending') return 'REFUND_PENDING';
+    if (normalized === 'refunded') return 'REFUNDED';
+    return 'PENDING_PAYMENT';
+}
+
+function mapLifecycleToLegacyStatus(lifecycleStatus, preferredLegacy = '') {
+    const preferred = String(preferredLegacy || '').trim().toLowerCase();
+    if (preferred) return preferred;
+    const state = String(lifecycleStatus || '').trim().toUpperCase();
+    switch (state) {
+        case 'PENDING_PAYMENT': return 'pending';
+        case 'PAID': return 'paid';
+        case 'QUEUED': return 'paid';
+        case 'PROCESSING': return 'processing';
+        case 'COMPLETED': return 'completed';
+        case 'FAILED': return 'rejected';
+        case 'CANCELLED': return 'cancelled';
+        case 'REFUND_PENDING': return 'processing';
+        case 'REFUNDED': return 'refunded';
+        default: return 'pending';
+    }
+}
+
+function validateOrderLifecycleTransition(fromStatus, toStatus) {
+    if (!fromStatus) return ORDER_LIFECYCLE_STATES.includes(toStatus);
+    const allowed = ORDER_LIFECYCLE_TRANSITIONS[fromStatus];
+    return Boolean(allowed && allowed.has(toStatus));
+}
+
+async function insertAuditLogTx(client, {
+    actorType = 'system',
+    actorId = 'system',
+    action,
+    entityType,
+    entityId,
+    beforeState = null,
+    afterState = null,
+    ipAddress = null,
+    metadata = {}
+}) {
+    await client.query(
+        `INSERT INTO public.audit_logs
+            (actor_type, actor_id, action, entity_type, entity_id, before_state, after_state, ip_address, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::jsonb)`,
+        [
+            String(actorType || 'system').slice(0, 32),
+            String(actorId || 'system').slice(0, 120),
+            String(action || 'unknown').slice(0, 80),
+            String(entityType || 'unknown').slice(0, 40),
+            entityId == null ? null : String(entityId).slice(0, 160),
+            beforeState ? JSON.stringify(beforeState) : null,
+            afterState ? JSON.stringify(afterState) : null,
+            ipAddress ? String(ipAddress).slice(0, 64) : null,
+            JSON.stringify(metadata || {})
+        ]
+    );
+}
+
+async function enqueueOutboxEventTx(client, {
+    eventType,
+    aggregateType,
+    aggregateId,
+    payload = {}
+}) {
+    await client.query(
+        `INSERT INTO public.outbox_events (event_type, aggregate_type, aggregate_id, payload)
+         VALUES ($1, $2, $3, $4::jsonb)`,
+        [
+            String(eventType || '').slice(0, 80),
+            String(aggregateType || '').slice(0, 40),
+            String(aggregateId || '').slice(0, 160),
+            JSON.stringify(payload || {})
+        ]
+    );
+}
+
+async function getUserNotificationPreferencesTx(client, username) {
+    if (!username) return null;
+    const { rows } = await client.query(
+        `SELECT private_balance_enabled, private_order_enabled, public_group_balance_enabled
+         FROM public.notification_preferences
+         WHERE LOWER(username) = LOWER($1)
+         LIMIT 1`,
+        [username]
+    );
+    return rows[0] || null;
+}
+
+async function creditUserWalletTx(client, {
+    username,
+    amount,
+    txType = 'credit',
+    method = 'system',
+    content = '',
+    transactionId = '',
+    orderCode = null,
+    idempotencyKey = null,
+    referenceType = null,
+    referenceId = null,
+    actorType = 'system',
+    actorId = 'system',
+    ipAddress = null,
+    metadata = {},
+    notifyPrivateUser = true,
+    notificationTitle = 'Cập nhật số dư ví',
+    notificationText = '',
+    notificationTargetUrl = '/user/deposit.html',
+    notificationEventType = 'balance_credit',
+    appendDepositHistory = true
+}) {
+    const creditAmount = Number(amount);
+    if (!username || !Number.isSafeInteger(creditAmount) || creditAmount <= 0) {
+        const error = new Error('Số tiền cộng vào ví không hợp lệ.');
+        error.statusCode = 400;
+        throw error;
+    }
+
+    if (idempotencyKey) {
+        const { rows: existingTx } = await client.query(
+            `SELECT id, balance_before, balance_after
+             FROM public.wallet_transactions
+             WHERE idempotency_key = $1
+             LIMIT 1`,
+            [idempotencyKey]
+        );
+        if (existingTx.length > 0) {
+            return {
+                status: 'duplicate',
+                walletTransactionId: existingTx[0].id,
+                balanceBefore: Number(existingTx[0].balance_before),
+                balanceAfter: Number(existingTx[0].balance_after)
+            };
+        }
+    }
+
+    const { rows: userRows } = await client.query(
+        `SELECT username, full_name, balance, deposit_history
+         FROM public.users
+         WHERE LOWER(username) = LOWER($1)
+         FOR UPDATE`,
+        [username]
+    );
+    if (!userRows.length) {
+        const error = new Error(`Không tìm thấy tài khoản ví: ${username}`);
+        error.statusCode = 404;
+        throw error;
+    }
+
+    const dbUser = userRows[0];
+    const balanceBefore = Number(dbUser.balance);
+    if (!Number.isSafeInteger(balanceBefore) || balanceBefore < 0) {
+        const error = new Error('Số dư hiện tại không hợp lệ.');
+        error.statusCode = 409;
+        throw error;
+    }
+    const balanceAfter = balanceBefore + creditAmount;
+    if (!Number.isSafeInteger(balanceAfter)) {
+        const error = new Error('Số dư sau điều chỉnh vượt giới hạn an toàn.');
+        error.statusCode = 409;
+        throw error;
+    }
+
+    let updatedDepositHistory = null;
+    if (appendDepositHistory) {
+        const history = dbUser.deposit_history == null ? [] : safeParseJSON(dbUser.deposit_history, null);
+        if (!Array.isArray(history)) {
+            throw new Error('Lịch sử nạp tiền không hợp lệ; từ chối điều chỉnh số dư.');
+        }
+        const txRef = transactionId || `${String(txType).toUpperCase()}_${crypto.randomUUID()}`;
+        if (transactionId && history.some(item => String(item.transactionId) === String(transactionId))) {
+            return { status: 'duplicate', balanceBefore, balanceAfter: balanceBefore };
+        }
+        const entry = {
+            amount: creditAmount,
+            method,
+            content: content || 'Cộng tiền vào ví',
+            transactionId: txRef,
+            at: new Date().toISOString(),
+            ...(orderCode ? { orderCode } : {}),
+            ...(actorId ? { addedBy: actorId } : {}),
+            ...(ipAddress ? { ip: ipAddress } : {})
+        };
+        history.push(entry);
+        updatedDepositHistory = JSON.stringify(history);
+    }
+
+    if (updatedDepositHistory !== null) {
+        await client.query(
+            `UPDATE public.users
+             SET balance = $1, deposit_history = $2
+             WHERE LOWER(username) = LOWER($3)`,
+            [balanceAfter, updatedDepositHistory, dbUser.username]
+        );
+    } else {
+        await client.query(
+            `UPDATE public.users
+             SET balance = $1
+             WHERE LOWER(username) = LOWER($2)`,
+            [balanceAfter, dbUser.username]
+        );
+    }
+
+    const walletTxId = crypto.randomUUID();
+    await client.query(
+        `INSERT INTO public.wallet_transactions
+            (id, username, tx_type, amount, balance_before, balance_after, idempotency_key,
+             reference_type, reference_id, description, actor_type, actor_id, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)`,
+        [
+            walletTxId,
+            dbUser.username,
+            txType,
+            creditAmount,
+            balanceBefore,
+            balanceAfter,
+            idempotencyKey || null,
+            referenceType || null,
+            referenceId ? String(referenceId) : null,
+            content || notificationText || 'Cập nhật số dư ví',
+            actorType,
+            actorId,
+            JSON.stringify({ ...metadata, method, silentPublicGroup: true })
+        ]
+    );
+
+    if (canDispatchNotification('ADMIN_AUDIT', notificationEventType)) {
+        await insertAuditLogTx(client, {
+            actorType,
+            actorId,
+            action: `wallet_${txType}`,
+            entityType: 'wallet',
+            entityId: dbUser.username,
+            beforeState: { balance: balanceBefore },
+            afterState: { balance: balanceAfter },
+            ipAddress,
+            metadata: { amount: creditAmount, method, referenceType, referenceId, walletTxId }
+        });
+    }
+
+    if (notifyPrivateUser) {
+        const prefs = await getUserNotificationPreferencesTx(client, dbUser.username);
+        if (canDispatchNotification('PRIVATE_USER', notificationEventType, prefs)) {
+            const msg = notificationText || `Ví của bạn vừa được cộng ${creditAmount.toLocaleString('vi-VN')}đ.`;
+            await insertUserNotification(client, {
+                username: dbUser.username,
+                title: notificationTitle,
+                contentHtml: `<p>${escapeHtml(msg)}</p>`,
+                contentText: msg,
+                type: 'account',
+                targetUrl: notificationTargetUrl
+            });
+        }
+    }
+
+    return {
+        status: 'credited',
+        walletTransactionId: walletTxId,
+        username: dbUser.username,
+        fullName: dbUser.full_name,
+        balanceBefore,
+        balanceAfter,
+        depositHistoryJson: updatedDepositHistory
+    };
+}
+
+async function debitUserWalletTx(client, {
+    username,
+    amount,
+    idempotencyKey = null,
+    referenceType = null,
+    referenceId = null,
+    description = '',
+    actorType = 'user',
+    actorId = null,
+    metadata = {}
+}) {
+    const debitAmount = Number(amount);
+    if (!username || !Number.isSafeInteger(debitAmount) || debitAmount <= 0) {
+        const error = new Error('Số tiền thanh toán không hợp lệ.');
+        error.statusCode = 400;
+        throw error;
+    }
+
+    if (idempotencyKey) {
+        const { rows: existingTx } = await client.query(
+            `SELECT id, balance_before, balance_after
+             FROM public.wallet_transactions
+             WHERE idempotency_key = $1
+             LIMIT 1`,
+            [idempotencyKey]
+        );
+        if (existingTx.length > 0) {
+            return {
+                status: 'duplicate',
+                walletTransactionId: existingTx[0].id,
+                balanceBefore: Number(existingTx[0].balance_before),
+                balanceAfter: Number(existingTx[0].balance_after)
+            };
+        }
+    }
+
+    const { rows: userRows } = await client.query(
+        `SELECT username, balance
+         FROM public.users
+         WHERE LOWER(username) = LOWER($1)
+         FOR UPDATE`,
+        [username]
+    );
+    if (!userRows.length) {
+        const error = new Error('Không tìm thấy tài khoản.');
+        error.statusCode = 404;
+        throw error;
+    }
+    const dbUser = userRows[0];
+    const balanceBefore = Number(dbUser.balance);
+    if (!Number.isSafeInteger(balanceBefore) || balanceBefore < debitAmount) {
+        const error = new Error('Số dư ví không đủ để thanh toán.');
+        error.statusCode = 400;
+        throw error;
+    }
+    const balanceAfter = balanceBefore - debitAmount;
+
+    await client.query(
+        `UPDATE public.users
+         SET balance = $1
+         WHERE LOWER(username) = LOWER($2) AND balance >= $3`,
+        [balanceAfter, dbUser.username, debitAmount]
+    );
+
+    const walletTxId = crypto.randomUUID();
+    await client.query(
+        `INSERT INTO public.wallet_transactions
+            (id, username, tx_type, amount, balance_before, balance_after, idempotency_key,
+             reference_type, reference_id, description, actor_type, actor_id, metadata)
+         VALUES ($1, $2, 'debit', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
+        [
+            walletTxId,
+            dbUser.username,
+            debitAmount,
+            balanceBefore,
+            balanceAfter,
+            idempotencyKey || null,
+            referenceType || null,
+            referenceId ? String(referenceId) : null,
+            description || 'Thanh toán đơn hàng',
+            actorType,
+            actorId || dbUser.username,
+            JSON.stringify(metadata || {})
+        ]
+    );
+
+    return {
+        status: 'debited',
+        walletTransactionId: walletTxId,
+        username: dbUser.username,
+        balanceBefore,
+        balanceAfter
+    };
+}
+
+async function recordPaymentTransactionTx(client, {
+    gateway,
+    providerTransactionId,
+    orderCode = null,
+    orderInternalId = null,
+    username = null,
+    amount,
+    currency = 'VND',
+    status = 'credited',
+    idempotencyKey = null,
+    rawPayload = {}
+}) {
+    const safeAmount = Number(amount);
+    if (!gateway || !providerTransactionId || !Number.isSafeInteger(safeAmount) || safeAmount <= 0) {
+        return null;
+    }
+    const txId = crypto.randomUUID();
+    const { rows } = await client.query(
+        `INSERT INTO public.payment_transactions
+            (id, gateway, provider_transaction_id, order_code, order_internal_id,
+             username, amount, currency, status, idempotency_key, raw_payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+         ON CONFLICT (gateway, provider_transaction_id) DO NOTHING
+         RETURNING id`,
+        [
+            txId,
+            String(gateway).slice(0, 40),
+            String(providerTransactionId).slice(0, 200),
+            orderCode ? String(orderCode).slice(0, 120) : null,
+            orderInternalId || null,
+            username ? String(username).slice(0, 100) : null,
+            safeAmount,
+            String(currency || 'VND').slice(0, 12),
+            String(status || 'credited').slice(0, 32),
+            idempotencyKey ? String(idempotencyKey).slice(0, 200) : null,
+            JSON.stringify(rawPayload || {})
+        ]
+    );
+    return rows.length ? rows[0].id : null;
+}
+
+async function createUnifiedOrderTx(client, {
+    orderCode,
+    externalReference = null,
+    showExternalReference = null,
+    source,
+    category,
+    fulfillmentMode = 'manual',
+    customerUsername = null,
+    customerName = '',
+    customerPhone = '',
+    productId = null,
+    planCode = null,
+    planName,
+    quantity = 1,
+    amount,
+    paidAmount = 0,
+    lifecycleStatus = 'PENDING_PAYMENT',
+    legacyStatus = '',
+    paymentMethod = null,
+    paymentReference = null,
+    idempotencyKey = null,
+    remoteTool = null,
+    remoteId = null,
+    remotePass = null,
+    targetUrl = null,
+    deliveryKey = null,
+    systemNote = '',
+    adminNote = '',
+    metadata = {},
+    items = [],
+    paidAt = null,
+    completedAt = null,
+    createdAt = null,
+    actorType = 'system',
+    actorId = 'system',
+    providerName = null
+}) {
+    const safeOrderCode = String(orderCode || '').trim();
+    if (!safeOrderCode) throw new Error('orderCode is required for unified_orders.');
+    const safeSource = String(source || 'order').trim().toLowerCase();
+    const safeAmount = Math.max(0, Number(amount) || 0);
+    const safePaidAmount = Math.max(0, Number(paidAmount) || 0);
+    const resolvedLifecycle = ORDER_LIFECYCLE_STATES.includes(lifecycleStatus)
+        ? lifecycleStatus
+        : mapLegacyToLifecycleStatus(legacyStatus, safePaidAmount, safeAmount);
+    const resolvedLegacy = mapLifecycleToLegacyStatus(resolvedLifecycle, legacyStatus);
+    const resolvedPaymentStatus = safePaidAmount >= safeAmount && safeAmount > 0
+        ? 'paid'
+        : safePaidAmount > 0
+            ? 'partial'
+            : 'unpaid';
+    const resolvedExternalRef = externalReference ? String(externalReference).trim() : null;
+    const resolvedShowExtRef = showExternalReference !== null
+        ? Boolean(showExternalReference && resolvedExternalRef)
+        : shouldShowExternalReference(safeSource, resolvedExternalRef);
+
+    const { rows: existing } = await client.query(
+        `SELECT internal_id, order_number, order_code, external_reference, show_external_reference,
+                lifecycle_status, legacy_status, created_at
+         FROM public.unified_orders
+         WHERE order_code = $1
+         LIMIT 1`,
+        [safeOrderCode]
+    );
+    if (existing.length) {
+        return existing[0];
+    }
+
+    const internalId = crypto.randomUUID();
+    const { rows: inserted } = await client.query(
+        `INSERT INTO public.unified_orders (
+            internal_id, order_number, order_code, external_reference, show_external_reference,
+            source, category, fulfillment_mode, customer_username, customer_name, customer_phone,
+            product_id, plan_code, plan_name, quantity, amount, paid_amount, currency,
+            payment_status, lifecycle_status, legacy_status, payment_method, payment_reference,
+            idempotency_key, remote_tool, remote_id, remote_pass, target_url, delivery_key,
+            system_note, admin_note, metadata, paid_at, completed_at, created_at, updated_at
+         ) VALUES (
+            $1, nextval('public.global_order_number_seq'), $2, $3, $4,
+            $5, $6, $7, $8, $9, $10,
+            $11, $12, $13, $14, $15, $16, 'VND',
+            $17, $18, $19, $20, $21,
+            $22, $23, $24, $25, $26, $27,
+            $28, $29, $30::jsonb, $31, $32, COALESCE($33::timestamptz, NOW()), NOW()
+         )
+         RETURNING internal_id, order_number, order_code, external_reference, show_external_reference,
+                   lifecycle_status, legacy_status, created_at`,
+        [
+            internalId,
+            safeOrderCode,
+            resolvedExternalRef,
+            resolvedShowExtRef,
+            safeSource,
+            String(category || 'Dịch vụ'),
+            String(fulfillmentMode || 'manual'),
+            customerUsername ? String(customerUsername) : null,
+            String(customerName || customerUsername || ''),
+            String(customerPhone || ''),
+            productId != null ? String(productId) : null,
+            planCode != null ? String(planCode) : null,
+            String(planName || 'Đơn hàng'),
+            Math.max(1, Number.parseInt(quantity, 10) || 1),
+            safeAmount,
+            safePaidAmount,
+            resolvedPaymentStatus,
+            resolvedLifecycle,
+            resolvedLegacy,
+            paymentMethod ? String(paymentMethod) : null,
+            paymentReference ? String(paymentReference) : null,
+            idempotencyKey ? String(idempotencyKey) : null,
+            remoteTool ? String(remoteTool) : null,
+            remoteId ? String(remoteId) : null,
+            remotePass ? String(remotePass) : null,
+            targetUrl ? String(targetUrl) : null,
+            deliveryKey ? String(deliveryKey) : null,
+            String(systemNote || ''),
+            String(adminNote || ''),
+            JSON.stringify(metadata || {}),
+            paidAt || (resolvedPaymentStatus === 'paid' ? (createdAt || new Date().toISOString()) : null),
+            completedAt || (resolvedLifecycle === 'COMPLETED' ? (createdAt || new Date().toISOString()) : null),
+            createdAt || null
+        ]
+    );
+    const created = inserted[0];
+
+    const orderItems = Array.isArray(items) && items.length
+        ? items
+        : [{
+            productId: productId != null ? String(productId) : null,
+            itemName: String(planName || 'Đơn hàng'),
+            quantity: Math.max(1, Number.parseInt(quantity, 10) || 1),
+            unitPrice: safeAmount,
+            totalPrice: safeAmount
+        }];
+    for (const item of orderItems) {
+        await client.query(
+            `INSERT INTO public.order_items
+                (order_internal_id, product_id, item_name, quantity, unit_price, total_price, metadata)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+            [
+                internalId,
+                item.productId || null,
+                String(item.itemName || planName || 'Sản phẩm'),
+                Math.max(1, Number.parseInt(item.quantity, 10) || 1),
+                Math.max(0, Number(item.unitPrice) || 0),
+                Math.max(0, Number(item.totalPrice) || 0),
+                JSON.stringify(item.metadata || {})
+            ]
+        );
+    }
+
+    if (fulfillmentMode === 'instant' && resolvedLifecycle === 'COMPLETED') {
+        const steps = [
+            { from: null, to: 'PENDING_PAYMENT', legacy: 'pending', reason: 'Khởi tạo đơn hàng tức thì' },
+            { from: 'PENDING_PAYMENT', to: 'PAID', legacy: 'paid', reason: 'Xác nhận thanh toán ví thành công' },
+            { from: 'PAID', to: 'COMPLETED', legacy: 'completed', reason: 'Cấp quyền/sản phẩm tức thì hoàn tất' }
+        ];
+        for (const step of steps) {
+            await client.query(
+                `INSERT INTO public.order_status_history
+                    (order_internal_id, from_status, to_status, legacy_status, actor_type, actor_id, reason)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+                [internalId, step.from, step.to, step.legacy, actorType, actorId || customerUsername || 'system', step.reason]
+            );
+        }
+    } else {
+        await client.query(
+            `INSERT INTO public.order_status_history
+                (order_internal_id, from_status, to_status, legacy_status, actor_type, actor_id, reason)
+             VALUES ($1, NULL, $2, $3, $4, $5, $6)`,
+            [internalId, resolvedLifecycle, resolvedLegacy, actorType, actorId || customerUsername || 'system', 'Khởi tạo đơn hàng']
+        );
+    }
+
+    await client.query(
+        `INSERT INTO public.order_fulfillment
+            (order_internal_id, fulfillment_mode, status, delivery_payload, fulfilled_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5)`,
+        [
+            internalId,
+            String(fulfillmentMode || 'manual'),
+            resolvedLifecycle === 'COMPLETED' ? 'fulfilled' : resolvedLifecycle.toLowerCase(),
+            JSON.stringify(deliveryKey ? { key: deliveryKey } : {}),
+            resolvedLifecycle === 'COMPLETED' ? (completedAt || new Date().toISOString()) : null
+        ]
+    );
+
+    if (resolvedExternalRef) {
+        await client.query(
+            `INSERT INTO public.order_external_references
+                (order_internal_id, provider, reference_code, reference_type)
+             VALUES ($1, $2, $3, 'provider_order')
+             ON CONFLICT (provider, reference_code) DO NOTHING`,
+            [internalId, String(providerName || safeSource), resolvedExternalRef]
+        );
+    }
+
+    await enqueueOutboxEventTx(client, {
+        eventType: 'order.created',
+        aggregateType: 'order',
+        aggregateId: internalId,
+        payload: {
+            orderCode: safeOrderCode,
+            orderNumber: Number(created.order_number),
+            source: safeSource,
+            lifecycleStatus: resolvedLifecycle
+        }
+    });
+
+    return created;
+}
+
+async function transitionUnifiedOrderStatusTx(client, {
+    orderCode,
+    nextLifecycleStatus,
+    nextLegacyStatus = '',
+    paidAmount = null,
+    paymentStatus = null,
+    paymentReference = null,
+    systemNote = null,
+    adminNote = null,
+    deliveryKey = null,
+    actorType = 'system',
+    actorId = 'system',
+    reason = ''
+}) {
+    const safeOrderCode = String(orderCode || '').trim();
+    if (!safeOrderCode) return null;
+
+    const { rows } = await client.query(
+        `SELECT internal_id, order_number, order_code, lifecycle_status, legacy_status,
+                amount, paid_amount, payment_status
+         FROM public.unified_orders
+         WHERE order_code = $1
+         FOR UPDATE`,
+        [safeOrderCode]
+    );
+    if (!rows.length) return null;
+
+    const current = rows[0];
+    const targetLifecycle = ORDER_LIFECYCLE_STATES.includes(nextLifecycleStatus)
+        ? nextLifecycleStatus
+        : mapLegacyToLifecycleStatus(nextLegacyStatus);
+    if (!validateOrderLifecycleTransition(current.lifecycle_status, targetLifecycle)) {
+        const error = new Error(`Chuyển trạng thái không hợp lệ: ${current.lifecycle_status} -> ${targetLifecycle}`);
+        error.statusCode = 409;
+        throw error;
+    }
+
+    const resolvedLegacy = mapLifecycleToLegacyStatus(targetLifecycle, nextLegacyStatus);
+    const nextPaidAmount = paidAmount !== null ? Number(paidAmount) : Number(current.paid_amount);
+    const nextPaymentStatus = paymentStatus || (
+        targetLifecycle === 'REFUNDED'
+            ? 'refunded'
+            : nextPaidAmount >= Number(current.amount) && Number(current.amount) > 0
+                ? 'paid'
+                : nextPaidAmount > 0
+                    ? 'partial'
+                    : current.payment_status
+    );
+
+    const { rows: updated } = await client.query(
+        `UPDATE public.unified_orders
+         SET lifecycle_status = $1,
+             legacy_status = $2,
+             paid_amount = $3,
+             payment_status = $4,
+             payment_reference = COALESCE($5, payment_reference),
+             system_note = COALESCE($6, system_note),
+             admin_note = COALESCE($7, admin_note),
+             delivery_key = COALESCE($8, delivery_key),
+             paid_at = CASE WHEN $1 = 'PAID' AND paid_at IS NULL THEN NOW() ELSE paid_at END,
+             completed_at = CASE WHEN $1 = 'COMPLETED' AND completed_at IS NULL THEN NOW() ELSE completed_at END,
+             refunded_at = CASE WHEN $1 = 'REFUNDED' AND refunded_at IS NULL THEN NOW() ELSE refunded_at END,
+             updated_at = NOW()
+         WHERE internal_id = $9
+         RETURNING *`,
+        [
+            targetLifecycle,
+            resolvedLegacy,
+            nextPaidAmount,
+            nextPaymentStatus,
+            paymentReference,
+            systemNote,
+            adminNote,
+            deliveryKey,
+            current.internal_id
+        ]
+    );
+
+    if (current.lifecycle_status !== targetLifecycle || current.legacy_status !== resolvedLegacy) {
+        await client.query(
+            `INSERT INTO public.order_status_history
+                (order_internal_id, from_status, to_status, legacy_status, actor_type, actor_id, reason)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+                current.internal_id,
+                current.lifecycle_status,
+                targetLifecycle,
+                resolvedLegacy,
+                actorType,
+                actorId,
+                reason || `Cập nhật trạng thái sang ${targetLifecycle}`
+            ]
+        );
+        await client.query(
+            `UPDATE public.order_fulfillment
+             SET status = $1,
+                 fulfilled_at = CASE WHEN $2 = 'COMPLETED' AND fulfilled_at IS NULL THEN NOW() ELSE fulfilled_at END,
+                 updated_at = NOW()
+             WHERE order_internal_id = $3`,
+            [targetLifecycle === 'COMPLETED' ? 'fulfilled' : targetLifecycle.toLowerCase(), targetLifecycle, current.internal_id]
+        );
+        await enqueueOutboxEventTx(client, {
+            eventType: 'order.status_changed',
+            aggregateType: 'order',
+            aggregateId: current.internal_id,
+            payload: {
+                orderCode: current.order_code,
+                fromStatus: current.lifecycle_status,
+                toStatus: targetLifecycle
+            }
+        });
+    }
+
+    return updated[0];
+}
+
+function serializeUnifiedOrderForUser(row) {
+    const orderNumber = Number(row.order_number) || null;
+    const extRef = shouldShowExternalReference(row.source, row.external_reference)
+        ? String(row.external_reference)
+        : null;
+    const displayCode = extRef
+        ? extRef
+        : (orderNumber ? String(orderNumber) : String(row.order_code || ''));
+    const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+    return {
+        internalId: row.internal_id,
+        orderNumber,
+        orderCode: String(row.order_code || ''),
+        displayCode,
+        externalReference: extRef,
+        purchaseId: meta.purchaseId ? String(meta.purchaseId) : '',
+        productId: row.product_id || '',
+        key: row.delivery_key || '',
+        canViewDetails: Boolean(row.delivery_key) ||
+            ['tyon-shop', 'blue-tick', 'optimizer'].includes(String(row.source || '').toLowerCase()) ||
+            Boolean(row.target_url || row.system_note || row.admin_note || meta.expiresAt),
+        plan: row.plan_code || '',
+        planName: row.plan_name || 'Đơn hàng',
+        amount: Number(row.amount) || 0,
+        paidAmount: Number(row.paid_amount) || 0,
+        paymentStatus: row.payment_status || 'unpaid',
+        status: row.legacy_status || mapLifecycleToLegacyStatus(row.lifecycle_status),
+        lifecycleStatus: row.lifecycle_status,
+        createdAt: row.created_at,
+        paidAt: row.paid_at || null,
+        completedAt: row.completed_at || null,
+        refundedAt: row.refunded_at || null,
+        expiresAt: meta.expiresAt || null,
+        systemNote: row.system_note || row.admin_note || '',
+        customerPhone: row.customer_phone || '',
+        remoteTool: row.remote_tool || '',
+        remoteId: row.remote_id || '',
+        quantity: Number(row.quantity) || 1,
+        targetUrl: row.target_url || '',
+        followers: Number(meta.followers) || 0,
+        likes: Number(meta.likes) || 0,
+        type: row.source === 'order' && ['basic', 'advanced', 'pro'].includes(String(row.plan_code || '').toLowerCase())
+            ? 'optimizer'
+            : String(row.source || 'order'),
+        source: String(row.source || 'order'),
+        category: row.category || 'Dịch vụ'
+    };
+}
+
+function serializeUnifiedOrderForAdmin(row) {
+    const orderNumber = Number(row.order_number) || 0;
+    const extRef = shouldShowExternalReference(row.source, row.external_reference)
+        ? String(row.external_reference)
+        : '';
+    return {
+        internalId: row.internal_id,
+        orderNumber,
+        packageCode: row.order_code,
+        orderCode: row.order_code,
+        externalReference: extRef,
+        source: row.source || 'order',
+        category: row.category || 'Dịch vụ',
+        fulfillmentMode: row.fulfillment_mode || 'manual',
+        key: row.delivery_key || '',
+        plan: row.plan_code || '',
+        customerName: row.customer_name || '',
+        customerUsername: row.customer_username || '',
+        customerPhone: row.customer_phone || '',
+        remoteTool: row.remote_tool || '',
+        remoteId: row.remote_id || '',
+        remotePass: row.remote_pass || '',
+        assignedEmployee: row.assigned_employee || '',
+        planName: row.plan_name || '',
+        amount: Number(row.amount) || 0,
+        paidAmount: Number(row.paid_amount) || 0,
+        paymentStatus: row.payment_status || 'unpaid',
+        status: row.legacy_status || mapLifecycleToLegacyStatus(row.lifecycle_status),
+        lifecycleStatus: row.lifecycle_status,
+        createdAt: row.created_at,
+        paidAt: row.paid_at,
+        completedAt: row.completed_at,
+        refundedAt: row.refunded_at,
+        transactionId: row.legacy_transaction_id || row.payment_reference || '',
+        sepayTransactionId: row.legacy_sepay_transaction_id || '',
+        confirmedBy: row.legacy_confirmed_by || '',
+        note: row.legacy_note || row.system_note || row.admin_note || '',
+        archived: !!row.archived_at,
+        archivedBy: row.archived_by || '',
+        archivedAt: row.archived_at,
+        archiveReason: row.archive_reason || '',
+        telegramStatus: row.telegram_status || 'not_sent',
+        telegramAttemptedAt: row.telegram_attempted_at || null,
+        telegramSentAt: row.telegram_sent_at || null,
+        telegramError: row.telegram_error || ''
+    };
+}
+
+async function backfillUnifiedOrdersFromLegacy(client) {
+    const legacyRecords = [];
+
+    const { rows: accountRows } = await client.query(
+        `SELECT order_code, key, plan, plan_name, customer_name, customer_username, customer_phone,
+                amount, paid_amount, status, transaction_id, sepay_transaction_id,
+                remote_tool, remote_id, remote_pass, system_note, note, paid_at, created_at
+         FROM public.orders
+         ORDER BY created_at ASC, order_code ASC`
+    );
+    accountRows.forEach(row => {
+        const planLower = String(row.plan || '').toLowerCase();
+        const source = ['basic', 'advanced', 'pro'].includes(planLower)
+            ? 'optimizer'
+            : planLower === 'manual_admin'
+                ? 'manual_admin'
+                : 'order';
+        const hasVcRef = /^VC-/i.test(String(row.order_code || ''));
+        legacyRecords.push({
+            orderCode: row.order_code,
+            externalReference: hasVcRef ? row.order_code : null,
+            showExternalReference: hasVcRef && ['optimizer', 'order'].includes(source),
+            source,
+            category: source === 'optimizer' ? 'Tối ưu hóa máy tính' : 'Dịch vụ',
+            fulfillmentMode: 'manual',
+            customerUsername: row.customer_username || null,
+            customerName: row.customer_name || row.customer_username || '',
+            customerPhone: row.customer_phone || '',
+            planCode: row.plan || null,
+            planName: row.plan_name || 'Dịch vụ',
+            amount: Number(row.amount) || 0,
+            paidAmount: Number(row.paid_amount) || 0,
+            legacyStatus: row.status || 'pending',
+            lifecycleStatus: mapLegacyToLifecycleStatus(row.status, row.paid_amount, row.amount),
+            paymentMethod: row.sepay_transaction_id ? 'sepay' : (row.transaction_id ? 'wallet' : null),
+            paymentReference: row.sepay_transaction_id || row.transaction_id || null,
+            remoteTool: row.remote_tool || null,
+            remoteId: row.remote_id || null,
+            remotePass: row.remote_pass || null,
+            deliveryKey: row.key || null,
+            systemNote: row.system_note || row.note || '',
+            paidAt: row.paid_at || null,
+            createdAt: row.created_at || new Date().toISOString()
+        });
+    });
+
+    const { rows: tiktokRows } = await client.query(
+        `SELECT id, order_code, customer_username, channel_id, channel_title, followers, likes,
+                price_vnd, status, admin_note, refunded_at, created_at
+         FROM public.tiktok_channel_orders
+         ORDER BY created_at ASC`
+    );
+    tiktokRows.forEach(row => {
+        legacyRecords.push({
+            orderCode: row.order_code,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'tiktok',
+            category: 'Kênh TikTok',
+            fulfillmentMode: 'manual',
+            customerUsername: row.customer_username,
+            customerName: row.customer_username,
+            productId: row.channel_id ? String(row.channel_id) : null,
+            planName: row.channel_title || 'Kênh TikTok',
+            amount: Number(row.price_vnd) || 0,
+            paidAmount: Number(row.price_vnd) || 0,
+            legacyStatus: row.refunded_at ? 'refunded' : row.status,
+            lifecycleStatus: mapLegacyToLifecycleStatus(row.refunded_at ? 'refunded' : row.status, row.price_vnd, row.price_vnd),
+            paymentMethod: 'wallet',
+            adminNote: row.admin_note || '',
+            metadata: { followers: Number(row.followers) || 0, likes: Number(row.likes) || 0 },
+            createdAt: row.created_at
+        });
+    });
+
+    const { rows: pressRows } = await client.query(
+        `SELECT id, order_code, customer_username, publication_id, publication_name, title,
+                price_vnd, status, admin_note, refunded_at, created_at
+         FROM public.press_orders
+         ORDER BY created_at ASC`
+    );
+    pressRows.forEach(row => {
+        legacyRecords.push({
+            orderCode: row.order_code,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'press',
+            category: 'Dịch vụ lên báo',
+            fulfillmentMode: 'manual',
+            customerUsername: row.customer_username,
+            customerName: row.customer_username,
+            productId: row.publication_id ? String(row.publication_id) : null,
+            planName: [row.publication_name, row.title].filter(Boolean).join(' · ') || 'Dịch vụ lên báo',
+            amount: Number(row.price_vnd) || 0,
+            paidAmount: Number(row.price_vnd) || 0,
+            legacyStatus: row.refunded_at ? 'refunded' : row.status,
+            lifecycleStatus: mapLegacyToLifecycleStatus(row.refunded_at ? 'refunded' : row.status, row.price_vnd, row.price_vnd),
+            paymentMethod: 'wallet',
+            adminNote: row.admin_note || '',
+            createdAt: row.created_at
+        });
+    });
+
+    const { rows: smmRows } = await client.query(
+        `SELECT id, order_code, customer_username, service_id, platform, service_name,
+                target_url, quantity, charge_vnd, status, admin_note, refunded_at, created_at
+         FROM public.smm_orders
+         ORDER BY created_at ASC`
+    );
+    smmRows.forEach(row => {
+        legacyRecords.push({
+            orderCode: row.order_code,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'smm',
+            category: 'Tăng tương tác',
+            fulfillmentMode: 'manual',
+            customerUsername: row.customer_username,
+            customerName: row.customer_username,
+            productId: row.service_id ? String(row.service_id) : null,
+            planName: [row.platform, row.service_name].filter(Boolean).join(' · ') || 'Đơn tăng tương tác',
+            quantity: Number(row.quantity) || 1,
+            amount: Number(row.charge_vnd) || 0,
+            paidAmount: Number(row.charge_vnd) || 0,
+            legacyStatus: row.refunded_at ? 'refunded' : row.status,
+            lifecycleStatus: mapLegacyToLifecycleStatus(row.refunded_at ? 'refunded' : row.status, row.charge_vnd, row.charge_vnd),
+            paymentMethod: 'wallet',
+            targetUrl: row.target_url || null,
+            adminNote: row.admin_note || '',
+            createdAt: row.created_at
+        });
+    });
+
+    const { rows: autoMxhRows } = await client.query(
+        `SELECT id, username, product_id, variant_id, product_name, variant_name,
+                link, amount, status, admin_note, refunded_at, completed_at, created_at
+         FROM public.automxh_api_orders
+         ORDER BY created_at ASC`
+    );
+    autoMxhRows.forEach(row => {
+        const axCode = `AX-${row.id}`;
+        legacyRecords.push({
+            orderCode: axCode,
+            externalReference: axCode,
+            showExternalReference: true,
+            source: 'automxh',
+            category: 'Auto MXH',
+            fulfillmentMode: 'auto_api',
+            customerUsername: row.username,
+            customerName: row.username,
+            productId: row.product_id ? String(row.product_id) : null,
+            planCode: row.variant_id ? String(row.variant_id) : null,
+            planName: [row.product_name, row.variant_name].filter(Boolean).join(' — ') || 'Đơn API AutoMXH',
+            amount: Number(row.amount) || 0,
+            paidAmount: Number(row.amount) || 0,
+            legacyStatus: row.refunded_at ? 'refunded' : row.status,
+            lifecycleStatus: mapLegacyToLifecycleStatus(row.refunded_at ? 'refunded' : row.status, row.amount, row.amount),
+            paymentMethod: 'wallet',
+            targetUrl: row.link || null,
+            adminNote: row.admin_note || '',
+            completedAt: row.completed_at || null,
+            createdAt: row.created_at
+        });
+    });
+
+    const { rows: userRows } = await client.query(
+        `SELECT username, full_name, purchase_history
+         FROM public.users
+         WHERE purchase_history IS NOT NULL`
+    );
+    userRows.forEach(u => {
+        const purchases = enrichUserPurchaseHistory(safeParseJSON(u.purchase_history, []));
+        purchases.forEach((purchase, index) => {
+            if (!purchase || typeof purchase !== 'object') return;
+            const sourceRaw = String(purchase.source || purchase.serviceType || '').toLowerCase();
+            if (sourceRaw.includes('automxh') || String(purchase.productId || '').toLowerCase().startsWith('automxh-')) {
+                return;
+            }
+            const isTyonShop = isTyonShopPurchaseEntry(purchase);
+            const isBlueTick = isBlueTickPurchaseEntry(purchase);
+            const resolvedSource = isTyonShop ? 'tyon-shop' : isBlueTick ? 'blue-tick' : (sourceRaw || 'purchase');
+            const orderCode = String(purchase.orderCode || purchase.order_code || purchase.purchaseId || `PUR-${u.username}-${index + 1}`);
+            const amount = Number(purchase.price ?? purchase.amount ?? purchase.charge_vnd) || 0;
+            legacyRecords.push({
+                orderCode,
+                externalReference: shouldShowExternalReference(resolvedSource, orderCode) ? orderCode : null,
+                showExternalReference: shouldShowExternalReference(resolvedSource, orderCode),
+                source: resolvedSource,
+                category: isTyonShop ? 'TyonCao Shop' : isBlueTick ? 'Tick xanh' : (purchase.category || 'Mua hàng'),
+                fulfillmentMode: 'instant',
+                customerUsername: u.username,
+                customerName: u.full_name || u.username,
+                productId: purchase.productId ? String(purchase.productId) : null,
+                planName: purchase.productName || purchase.planName || 'Mua hàng',
+                amount,
+                paidAmount: amount,
+                legacyStatus: purchase.status || 'completed',
+                lifecycleStatus: mapLegacyToLifecycleStatus(purchase.status || 'completed', amount, amount),
+                paymentMethod: 'wallet',
+                deliveryKey: String(purchase.key || purchase.licenseKey || purchase.license_key || '') || null,
+                metadata: {
+                    ...(purchase.purchaseId ? { purchaseId: String(purchase.purchaseId) } : {}),
+                    ...(purchase.expiresAt ? { expiresAt: purchase.expiresAt } : {})
+                },
+                createdAt: purchase.purchasedAt || purchase.createdAt || purchase.created_at || new Date().toISOString()
+            });
+        });
+    });
+
+    legacyRecords.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+
+    for (const rec of legacyRecords) {
+        await createUnifiedOrderTx(client, rec);
+    }
+
+    await client.query(`
+        SELECT setval(
+            'public.global_order_number_seq',
+            GREATEST(COALESCE((SELECT MAX(order_number) FROM public.unified_orders), 0), 1),
+            COALESCE((SELECT MAX(order_number) FROM public.unified_orders), 0) > 0
+        )
+    `);
+}
+
+async function initUnifiedCommerceTables() {
+    if (!pool) return;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`CREATE SEQUENCE IF NOT EXISTS public.global_order_number_seq START WITH 1 INCREMENT BY 1`);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.unified_orders (
+                internal_id UUID PRIMARY KEY,
+                order_number BIGINT NOT NULL UNIQUE DEFAULT nextval('public.global_order_number_seq'),
+                order_code VARCHAR(120) NOT NULL UNIQUE,
+                external_reference VARCHAR(160),
+                show_external_reference BOOLEAN NOT NULL DEFAULT FALSE,
+                source VARCHAR(40) NOT NULL,
+                category VARCHAR(80) NOT NULL,
+                fulfillment_mode VARCHAR(24) NOT NULL DEFAULT 'manual',
+                customer_username VARCHAR(100),
+                customer_name VARCHAR(150) NOT NULL DEFAULT '',
+                customer_phone VARCHAR(40) NOT NULL DEFAULT '',
+                product_id VARCHAR(100),
+                plan_code VARCHAR(100),
+                plan_name TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                amount BIGINT NOT NULL DEFAULT 0,
+                paid_amount BIGINT NOT NULL DEFAULT 0,
+                currency VARCHAR(12) NOT NULL DEFAULT 'VND',
+                payment_status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+                lifecycle_status VARCHAR(32) NOT NULL DEFAULT 'PENDING_PAYMENT',
+                legacy_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                payment_method VARCHAR(40),
+                payment_reference VARCHAR(200),
+                idempotency_key VARCHAR(160),
+                remote_tool VARCHAR(64),
+                remote_id VARCHAR(120),
+                remote_pass VARCHAR(120),
+                target_url TEXT,
+                delivery_key TEXT,
+                system_note TEXT NOT NULL DEFAULT '',
+                admin_note TEXT NOT NULL DEFAULT '',
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                paid_at TIMESTAMPTZ,
+                completed_at TIMESTAMPTZ,
+                refunded_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS unified_orders_customer_created_idx
+                ON public.unified_orders (LOWER(customer_username), created_at DESC)
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS unified_orders_source_status_idx
+                ON public.unified_orders (source, lifecycle_status, created_at DESC)
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS unified_orders_external_ref_idx
+                ON public.unified_orders (external_reference)
+                WHERE external_reference IS NOT NULL
+        `);
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS unified_orders_idempotency_idx
+                ON public.unified_orders (LOWER(customer_username), source, idempotency_key)
+                WHERE idempotency_key IS NOT NULL
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.order_items (
+                id BIGSERIAL PRIMARY KEY,
+                order_internal_id UUID NOT NULL REFERENCES public.unified_orders(internal_id) ON DELETE CASCADE,
+                product_id VARCHAR(100),
+                item_name TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                unit_price BIGINT NOT NULL DEFAULT 0,
+                total_price BIGINT NOT NULL DEFAULT 0,
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.order_status_history (
+                id BIGSERIAL PRIMARY KEY,
+                order_internal_id UUID NOT NULL REFERENCES public.unified_orders(internal_id) ON DELETE CASCADE,
+                from_status VARCHAR(32),
+                to_status VARCHAR(32) NOT NULL,
+                legacy_status VARCHAR(32),
+                actor_type VARCHAR(32) NOT NULL DEFAULT 'system',
+                actor_id VARCHAR(120),
+                reason TEXT NOT NULL DEFAULT '',
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS order_status_history_order_idx
+                ON public.order_status_history (order_internal_id, created_at ASC, id ASC)
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.order_fulfillment (
+                order_internal_id UUID PRIMARY KEY REFERENCES public.unified_orders(internal_id) ON DELETE CASCADE,
+                fulfillment_mode VARCHAR(24) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                delivery_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                assigned_to VARCHAR(120),
+                fulfilled_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.order_external_references (
+                id BIGSERIAL PRIMARY KEY,
+                order_internal_id UUID NOT NULL REFERENCES public.unified_orders(internal_id) ON DELETE CASCADE,
+                provider VARCHAR(64) NOT NULL,
+                reference_code VARCHAR(160) NOT NULL,
+                reference_type VARCHAR(40) NOT NULL DEFAULT 'provider_order',
+                raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (provider, reference_code)
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.wallet_transactions (
+                id UUID PRIMARY KEY,
+                username VARCHAR(100) NOT NULL,
+                tx_type VARCHAR(24) NOT NULL CHECK (tx_type IN ('credit', 'debit', 'refund', 'adjustment')),
+                amount BIGINT NOT NULL CHECK (amount > 0),
+                balance_before BIGINT NOT NULL,
+                balance_after BIGINT NOT NULL,
+                idempotency_key VARCHAR(200) UNIQUE,
+                reference_type VARCHAR(40),
+                reference_id VARCHAR(200),
+                description TEXT NOT NULL DEFAULT '',
+                actor_type VARCHAR(32) NOT NULL DEFAULT 'system',
+                actor_id VARCHAR(120),
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS wallet_transactions_user_created_idx
+                ON public.wallet_transactions (LOWER(username), created_at DESC)
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.payment_transactions (
+                id UUID PRIMARY KEY,
+                gateway VARCHAR(40) NOT NULL,
+                provider_transaction_id VARCHAR(200) NOT NULL,
+                order_code VARCHAR(120),
+                order_internal_id UUID REFERENCES public.unified_orders(internal_id) ON DELETE SET NULL,
+                username VARCHAR(100),
+                amount BIGINT NOT NULL CHECK (amount > 0),
+                currency VARCHAR(12) NOT NULL DEFAULT 'VND',
+                status VARCHAR(32) NOT NULL,
+                idempotency_key VARCHAR(200) UNIQUE,
+                raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (gateway, provider_transaction_id)
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.notification_preferences (
+                username VARCHAR(100) PRIMARY KEY,
+                private_balance_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                private_order_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                public_group_balance_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.audit_logs (
+                id BIGSERIAL PRIMARY KEY,
+                actor_type VARCHAR(32) NOT NULL DEFAULT 'system',
+                actor_id VARCHAR(120) NOT NULL,
+                action VARCHAR(80) NOT NULL,
+                entity_type VARCHAR(40) NOT NULL,
+                entity_id VARCHAR(160),
+                before_state JSONB,
+                after_state JSONB,
+                ip_address VARCHAR(64),
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.outbox_events (
+                id BIGSERIAL PRIMARY KEY,
+                event_type VARCHAR(80) NOT NULL,
+                aggregate_type VARCHAR(40) NOT NULL,
+                aggregate_id VARCHAR(160) NOT NULL,
+                payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                status VARCHAR(24) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'completed', 'dead_letter')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_error TEXT,
+                processed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS outbox_events_pending_idx
+                ON public.outbox_events (status, next_retry_at ASC)
+                WHERE status = 'pending'
+        `);
+
+        await backfillUnifiedOrdersFromLegacy(client);
+        await client.query('COMMIT');
+        console.log('✅ Unified Commerce Engine tables and backfill ready.');
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('❌ Không thể khởi tạo Unified Commerce Engine:', error.message);
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
+async function processPendingOutboxEvents(limit = 25) {
+    if (!pool) return { processed: 0, failed: 0 };
+    const client = await pool.connect();
+    let processed = 0;
+    let failed = 0;
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `SELECT id, event_type, aggregate_type, aggregate_id, payload, attempts, max_attempts
+             FROM public.outbox_events
+             WHERE status = 'pending' AND next_retry_at <= NOW()
+             ORDER BY id ASC
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED`,
+            [limit]
+        );
+        for (const evt of rows) {
+            try {
+                if (evt.aggregate_type === 'order' && evt.payload && evt.payload.orderCode) {
+                    await client.query(
+                        `UPDATE public.unified_orders SET updated_at = NOW() WHERE internal_id = $1`,
+                        [evt.aggregate_id]
+                    );
+                }
+                await client.query(
+                    `UPDATE public.outbox_events
+                     SET status = 'completed', processed_at = NOW(), attempts = attempts + 1
+                     WHERE id = $1`,
+                    [evt.id]
+                );
+                processed += 1;
+            } catch (err) {
+                const nextAttempts = Number(evt.attempts || 0) + 1;
+                const dead = nextAttempts >= Number(evt.max_attempts || 5);
+                const backoffSeconds = Math.min(3600, Math.pow(2, nextAttempts) * 15);
+                await client.query(
+                    `UPDATE public.outbox_events
+                     SET status = $1,
+                         attempts = $2,
+                         last_error = $3,
+                         next_retry_at = NOW() + ($4 || ' seconds')::interval
+                     WHERE id = $5`,
+                    [dead ? 'dead_letter' : 'pending', nextAttempts, String(err.message || 'Outbox error').slice(0, 500), String(backoffSeconds), evt.id]
+                );
+                failed += 1;
+            }
+        }
+        await client.query('COMMIT');
+        return { processed, failed };
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        return { processed, failed };
+    } finally {
+        client.release();
+    }
+}
+
+async function reconcileUnifiedOrdersSync() {
+    if (!pool) return;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        await backfillUnifiedOrdersFromLegacy(client);
+        await client.query('COMMIT');
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.warn('[UnifiedSync] Reconciliation warning:', error.message);
+    } finally {
+        client.release();
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
    SECTION 15: EMAIL SYSTEM (Gmail API)
    ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -4525,35 +6153,188 @@ async function writeEmailLogToDB(to, subject, status, errorMessage = null) {
     }
 }
 
-async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = '') {
+const GMAIL_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedGmailProfileEmail = null;
+let cachedGmailProfileExpiresAt = 0;
+
+function sanitizeEmailHeaderValue(value) {
+    return String(value == null ? '' : value).replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+function encodeRfc2047(text) {
+    const cleaned = sanitizeEmailHeaderValue(text);
+    if (!cleaned) return '';
+    const chunks = [];
+    let current = '';
+    for (const char of cleaned) {
+        if (Buffer.byteLength(current + char, 'utf8') > 42 && current) {
+            chunks.push(`=?UTF-8?B?${Buffer.from(current, 'utf8').toString('base64')}?=`);
+            current = char;
+        } else {
+            current += char;
+        }
+    }
+    if (current) {
+        chunks.push(`=?UTF-8?B?${Buffer.from(current, 'utf8').toString('base64')}?=`);
+    }
+    return chunks.join('\r\n ');
+}
+
+function wrapBase64MimeBody(value) {
+    const base64 = Buffer.from(String(value == null ? '' : value), 'utf8').toString('base64');
+    return base64.replace(/.{1,76}/g, '$&\r\n').replace(/\r\n$/, '');
+}
+
+async function resolveGmailSenderAddress(accessToken) {
+    const configured = sanitizeEmailHeaderValue(
+        process.env.EMAIL_FROM_ADDRESS || process.env.GMAIL_FROM_EMAIL || ''
+    );
+    if (configured && isValidEmail(configured)) {
+        return configured;
+    }
+    const now = Date.now();
+    if (cachedGmailProfileExpiresAt > now) {
+        return cachedGmailProfileEmail;
+    }
+    try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1500);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+                method: 'GET',
+                headers: { 'Authorization': `Bearer ${accessToken}` },
+                signal: controller.signal
+            });
+            if (response.ok) {
+                const profile = await response.json();
+                const emailAddress = sanitizeEmailHeaderValue(profile && profile.emailAddress);
+                cachedGmailProfileEmail = isValidEmail(emailAddress) ? emailAddress : null;
+                cachedGmailProfileExpiresAt = Date.now() + GMAIL_PROFILE_CACHE_TTL_MS;
+                return cachedGmailProfileEmail;
+            }
+        } finally {
+            clearTimeout(timer);
+        }
+    } catch (_) { /* Fallback silently if token lacks profile scope. */ }
+    cachedGmailProfileEmail = null;
+    cachedGmailProfileExpiresAt = Date.now() + GMAIL_PROFILE_CACHE_TTL_MS;
+    return null;
+}
+
+function buildMimeRawMessage({
+    to,
+    subject,
+    htmlContent,
+    textContent = '',
+    fromName = '',
+    fromEmail = '',
+    replyTo = '',
+    entityRefId = ''
+}) {
+    const cleanTo = sanitizeEmailHeaderValue(to);
+    const cleanSubject = sanitizeEmailHeaderValue(subject);
+    const cleanFromName = sanitizeEmailHeaderValue(fromName);
+    const cleanFromEmail = sanitizeEmailHeaderValue(fromEmail);
+    const cleanReplyTo = sanitizeEmailHeaderValue(replyTo);
+    const hasValidFromEmail = Boolean(cleanFromEmail && isValidEmail(cleanFromEmail));
+    const messageIdDomain = hasValidFromEmail
+        ? cleanFromEmail.split('@')[1]
+        : (FRONTEND_URL.replace(/^https?:\/\//i, '').split(/[/:]/)[0] || 'tyoncaommo.vn');
+
+    const headers = [];
+    if (hasValidFromEmail) {
+        headers.push(
+            cleanFromName
+                ? `From: ${encodeRfc2047(cleanFromName)} <${cleanFromEmail}>`
+                : `From: ${cleanFromEmail}`
+        );
+    }
+    if (cleanReplyTo && isValidEmail(cleanReplyTo)) {
+        headers.push(`Reply-To: ${cleanReplyTo}`);
+    }
+    headers.push(`To: ${cleanTo}`);
+    headers.push(`Subject: ${encodeRfc2047(cleanSubject)}`);
+    headers.push(`Date: ${new Date().toUTCString()}`);
+    headers.push(`Message-ID: <${crypto.randomUUID()}@${messageIdDomain}>`);
+    headers.push('MIME-Version: 1.0');
+    headers.push('Auto-Submitted: auto-generated');
+    headers.push('X-Auto-Response-Suppress: OOF, AutoReply');
+    headers.push(`X-Entity-Ref-ID: ${sanitizeEmailHeaderValue(entityRefId) || crypto.randomUUID()}`);
+
+    const cleanText = String(textContent || '').trim();
+    if (cleanText) {
+        const boundary = `----=_Part_${crypto.randomBytes(12).toString('hex')}`;
+        headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+        return [
+            ...headers,
+            '',
+            `--${boundary}`,
+            'Content-Type: text/plain; charset=UTF-8',
+            'Content-Transfer-Encoding: base64',
+            '',
+            wrapBase64MimeBody(cleanText),
+            '',
+            `--${boundary}`,
+            'Content-Type: text/html; charset=UTF-8',
+            'Content-Transfer-Encoding: base64',
+            '',
+            wrapBase64MimeBody(htmlContent),
+            '',
+            `--${boundary}--`
+        ].join('\r\n');
+    }
+
+    headers.push('Content-Type: text/html; charset=UTF-8');
+    headers.push('Content-Transfer-Encoding: base64');
+    return [
+        ...headers,
+        '',
+        wrapBase64MimeBody(htmlContent)
+    ].join('\r\n');
+}
+
+async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = '', options = {}) {
+    const safeOptions = options && typeof options === 'object' ? options : {};
+    const logSubject = sanitizeEmailHeaderValue(safeOptions.logSubject || subject);
+
     if (!['otp', 'password-reset'].includes(purpose)) {
         const error = 'Chỉ cho phép gửi email OTP hoặc xác thực đặt lại mật khẩu.';
-        console.warn(`[Email] Đã chặn email không thuộc luồng xác thực: ${subject}`);
-        await writeEmailLogToDB(to, subject, 'SKIPPED', error);
+        console.warn(`[Email] Đã chặn email không thuộc luồng xác thực: ${logSubject}`);
+        await writeEmailLogToDB(to, logSubject, 'SKIPPED', error);
         return false;
     }
 
     if (!process.env.GMAIL_CLIENT_ID || !process.env.GMAIL_CLIENT_SECRET || !process.env.GMAIL_REFRESH_TOKEN) {
         console.warn('⚠️ Chưa cấu hình GMAIL_API, không thể gửi mail.');
-        await writeEmailLogToDB(to, subject, 'FAILED', 'Missing GMAIL Config');
+        await writeEmailLogToDB(to, logSubject, 'FAILED', 'Missing GMAIL Config');
         return false;
     }
+
+    const fromName = sanitizeEmailHeaderValue(
+        safeOptions.fromName || process.env.EMAIL_FROM_NAME || 'TYONCAOMMO.VN'
+    );
+    const replyTo = sanitizeEmailHeaderValue(
+        safeOptions.replyTo || process.env.EMAIL_REPLY_TO || ''
+    );
 
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
             const { token } = await gmailOAuth2Client.getAccessToken();
-            
-            const utf8Subject = `=?utf-8?B?${Buffer.from(subject).toString('base64')}?=`;
-            const messageParts = [
-                `To: ${to}`,
-                'Content-Type: text/html; charset=utf-8',
-                'MIME-Version: 1.0',
-                `Subject: ${utf8Subject}`,
-                '',
-                htmlContent
-            ];
-            const message = messageParts.join('\n');
-            const encodedMessage = Buffer.from(message)
+            const fromEmail = sanitizeEmailHeaderValue(
+                safeOptions.fromEmail || await resolveGmailSenderAddress(token)
+            );
+            const message = buildMimeRawMessage({
+                to,
+                subject,
+                htmlContent,
+                textContent: safeOptions.text || '',
+                fromName,
+                fromEmail,
+                replyTo,
+                entityRefId: safeOptions.entityRefId || ''
+            });
+            const encodedMessage = Buffer.from(message, 'utf8')
                 .toString('base64')
                 .replace(/\+/g, '-')
                 .replace(/\//g, '_')
@@ -4574,12 +6355,12 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
             }
 
             console.log(`[Email] Delivery succeeded recipientHash=${hashLogIdentifier(to)} attempt=${attempt}`);
-            await writeEmailLogToDB(to, subject, 'SUCCESS');
+            await writeEmailLogToDB(to, logSubject, 'SUCCESS');
             return true;
         } catch (error) {
             console.error(`[Email] Delivery failed attempt=${attempt}/${retries}:`, error && (error.code || error.name) || 'Error');
             if (attempt === retries) {
-                await writeEmailLogToDB(to, subject, 'FAILED', error.message);
+                await writeEmailLogToDB(to, logSubject, 'FAILED', error.message);
                 return false;
             }
             await new Promise(resolve => setTimeout(resolve, 2000));
@@ -4588,8 +6369,8 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
     return false;
 }
 
-async function sendEmailImmediate(to, subject, htmlContent, purpose) {
-    return await sendEmailCore(to, subject, htmlContent, 3, purpose);
+async function sendEmailImmediate(to, subject, htmlContent, purpose, options = {}) {
+    return await sendEmailCore(to, subject, htmlContent, 3, purpose, options);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -4849,7 +6630,43 @@ const emailTemplates = {
   </div>
 </body>
 </html>
-`
+`,
+
+    otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'vi' }) => {
+        const copyByLang = {
+            en: {
+                defaultAction: 'create account',
+                subject: (brand, code) => `Your ${brand} security code: ${code}`,
+                locationPrefix: ' from ',
+                intro: (loc, brand, act) => `We received a request${loc} to confirm the following action on your ${brand} account: ${act}. Use this code:`,
+                outro: (minutes) => `This code expires in ${minutes} minutes. If you did not request it, you can safely ignore this email.`
+            },
+            vi: {
+                defaultAction: 'đăng ký tài khoản',
+                subject: (brand, code) => `Mã bảo mật ${brand} của bạn: ${code}`,
+                locationPrefix: ' từ ',
+                intro: (loc, brand, act) => `Chúng tôi nhận được yêu cầu${loc} để xác nhận hành động sau trên tài khoản ${brand} của bạn: ${act}. Sử dụng mã này:`,
+                outro: (minutes) => `Mã này hết hạn sau ${minutes} phút. Nếu bạn không yêu cầu thao tác này, bạn có thể bỏ qua email này.`
+            }
+        };
+        const copy = copyByLang[lang === 'en' ? 'en' : 'vi'];
+        const safeOtp = String(otp || '').trim();
+        const safeLocation = sanitizeGeoLocationPart(location);
+        const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
+        const brandName = sanitizeEmailHeaderValue(process.env.EMAIL_FROM_NAME || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
+        const safeAction = sanitizeEmailHeaderValue(action || copy.defaultAction);
+
+        const locationText = safeLocation ? `${copy.locationPrefix}${safeLocation}` : '';
+        const locationHtml = safeLocation ? `${copy.locationPrefix}<strong>${escapeHtml(safeLocation)}</strong>` : '';
+        const outro = copy.outro(expiresInMinutes);
+
+        return {
+            subject: copy.subject(brandName, safeOtp),
+            logSubject: copy.subject(brandName, '******'),
+            text: `${copy.intro(locationText, brandName, safeAction)} ${safeOtp}\n\n${outro}`,
+            html: `<p>${copy.intro(locationHtml, escapeHtml(brandName), `<strong>${escapeHtml(safeAction)}</strong>`)}</p><p><strong style="font-size:20px;letter-spacing:2px">${escapeHtml(safeOtp)}</strong></p><p>${escapeHtml(outro)}</p>`
+        };
+    }
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -6674,24 +8491,21 @@ async function createPcmbOrder(req, res) {
             return res.status(404).json({ success: false, error: 'Không tìm thấy người dùng' });
         }
 
-        const { rows: updatedUsers } = await client.query(
-            `UPDATE users
-             SET balance = balance - $1
-             WHERE LOWER(username) = LOWER($2) AND balance >= $1
-             RETURNING balance`,
-            [totalAmount, dbUser.username]
-        );
-        if (!updatedUsers.length) {
-            await client.query('ROLLBACK');
-            transactionOpen = false;
-            return res.status(400).json({ success: false, error: 'Số dư ví không đủ để thanh toán gói này' });
-        }
-
         const orderCode = generateOrderCode();
         const randomPart = generateSecureRandomToken(6, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
         const key = `TYON-${plan.toUpperCase()}-${randomPart}-${orderCode.slice(-6)}`;
         const paidAt = new Date().toISOString();
         const transactionId = `WALLET_${orderCode}`;
+        const debitResult = await debitUserWalletTx(client, {
+            username: dbUser.username,
+            amount: totalAmount,
+            idempotencyKey: `debit:optimizer:${orderCode}`,
+            referenceType: 'order',
+            referenceId: orderCode,
+            description: `Thanh toán gói ${planName}`,
+            actorType: 'user',
+            actorId: dbUser.username
+        });
         const newOrder = {
             orderCode,
             key,
@@ -6729,6 +8543,35 @@ async function createPcmbOrder(req, res) {
             newOrder.remoteId, newOrder.remotePass
         ]);
 
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode: newOrder.orderCode,
+            externalReference: newOrder.orderCode,
+            showExternalReference: true,
+            source: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'optimizer' : 'order',
+            category: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'Tối ưu hóa máy tính' : 'Dịch vụ',
+            fulfillmentMode: 'manual',
+            customerUsername: dbUser.username,
+            customerName: newOrder.customerName,
+            customerPhone,
+            planCode: plan,
+            planName,
+            amount: totalAmount,
+            paidAmount: totalAmount,
+            lifecycleStatus: 'PAID',
+            legacyStatus: 'paid',
+            paymentMethod: 'wallet',
+            paymentReference: transactionId,
+            remoteTool,
+            remoteId,
+            remotePass,
+            deliveryKey: key,
+            systemNote: newOrder.note,
+            paidAt,
+            createdAt: paidAt,
+            actorType: 'user',
+            actorId: dbUser.username
+        });
+
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
             sourceOrderId: `optimizer:${orderCode}`,
@@ -6745,10 +8588,12 @@ async function createPcmbOrder(req, res) {
         return res.json({
             success: true,
             orderCode,
+            orderNumber: Number(unifiedOrder.order_number) || null,
+            internalId: unifiedOrder.internal_id,
             amount: totalAmount,
             packageOption,
             planName,
-            balanceAfter: Number(updatedUsers[0].balance),
+            balanceAfter: debitResult.balanceAfter,
             transactionId
         });
     } catch (err) {
@@ -6760,6 +8605,9 @@ async function createPcmbOrder(req, res) {
             }
         }
         console.error('Lỗi thanh toán gói tối ưu bằng ví:', err);
+        if (err && err.statusCode) {
+            return res.status(err.statusCode).json({ success: false, error: err.message });
+        }
         return res.status(500).json({ success: false, error: 'Không thể thanh toán gói bằng ví lúc này' });
     } finally {
         if (client) client.release();
@@ -6802,11 +8650,263 @@ app.get('/api/order-status/:orderCode', requireUserSession, async (req, res) => 
     }
 });
 
+function isTyonShopPurchaseEntry(purchase) {
+    if (!purchase || typeof purchase !== 'object') return false;
+    const source = String(purchase.source || purchase.serviceType || '').toLowerCase();
+    const productId = String(purchase.productId || '').trim();
+    const normalizedProductId = productId.toLowerCase();
+    if (source.includes('tyon-shop') || source.includes('tyon_shop') || normalizedProductId.startsWith('tyon-shop')) {
+        return true;
+    }
+    if (!source && productId) {
+        return TYON_SHOP_PUBLIC_PRODUCTS_BY_ID.has(productId) ||
+            Object.prototype.hasOwnProperty.call(TYON_SHOP_PRODUCT_PRICES, productId);
+    }
+    return false;
+}
+
+function isBlueTickPurchaseEntry(purchase) {
+    if (!purchase || typeof purchase !== 'object') return false;
+    const source = String(purchase.source || purchase.serviceType || '').toLowerCase();
+    const productId = String(purchase.productId || '').toLowerCase();
+    return source === 'blue-tick' || source === 'blue_tick' || productId.includes('blue-tick');
+}
+
+function formatPurchaseDisplayCode(prefix, seed, existingOrderCode = '') {
+    const existing = String(existingOrderCode || '').trim();
+    if (/^[A-Z0-9]{2,4}-[A-Z0-9]{8}-[A-Z0-9]{6}$/i.test(existing)) {
+        return existing.toUpperCase();
+    }
+    const tag = prefix === 'blue-tick' ? 'BT' : 'TC';
+    const hash = crypto.createHash('sha256')
+        .update(`${prefix}:${String(seed || '')}`)
+        .digest('hex')
+        .toUpperCase();
+    return `${tag}-${hash.slice(0, 8)}-${hash.slice(8, 14)}`;
+}
+
+function enrichUserPurchaseHistory(purchaseHistory) {
+    if (!Array.isArray(purchaseHistory)) return [];
+    return purchaseHistory.map((purchase, index) => {
+        if (!purchase || typeof purchase !== 'object') return purchase;
+        if (isTyonShopPurchaseEntry(purchase)) {
+            const seed = String(
+                purchase.purchaseId ||
+                purchase.orderCode ||
+                purchase.order_code ||
+                `${purchase.productId || ''}:${purchase.purchasedAt || purchase.createdAt || index}`
+            );
+            const displayCode = formatPurchaseDisplayCode(
+                'tyon-shop',
+                seed,
+                purchase.orderCode || purchase.order_code || ''
+            );
+            return {
+                ...purchase,
+                source: purchase.source || 'tyon-shop',
+                orderCode: displayCode,
+                displayCode
+            };
+        }
+        if (isBlueTickPurchaseEntry(purchase)) {
+            const seed = String(
+                purchase.purchaseId ||
+                purchase.orderCode ||
+                purchase.order_code ||
+                `${purchase.productId || 'blue-tick'}:${purchase.purchasedAt || purchase.createdAt || index}`
+            );
+            const displayCode = formatPurchaseDisplayCode(
+                'blue-tick',
+                seed,
+                purchase.orderCode || purchase.order_code || ''
+            );
+            return {
+                ...purchase,
+                source: purchase.source || 'blue-tick',
+                orderCode: displayCode,
+                displayCode
+            };
+        }
+        return purchase;
+    });
+}
+
+async function resolveAuthorizedUnifiedOrder(identifier, username) {
+    const raw = String(identifier || '').trim();
+    if (!raw) return { errorStatus: 400, error: 'Thiếu mã đơn hàng.' };
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(raw);
+    const isOrderNum = /^#?\d{1,15}$/.test(raw);
+    let rows = [];
+    if (isUuid) {
+        ({ rows } = await pool.query('SELECT * FROM public.unified_orders WHERE internal_id = $1 LIMIT 1', [raw]));
+    } else if (isOrderNum) {
+        const numericOrderNo = raw.replace(/^#/, '');
+        ({ rows } = await pool.query(
+            'SELECT * FROM public.unified_orders WHERE order_number = $1 OR order_code = $2 LIMIT 1',
+            [numericOrderNo, raw]
+        ));
+    } else {
+        ({ rows } = await pool.query(
+            'SELECT * FROM public.unified_orders WHERE UPPER(order_code) = UPPER($1) OR UPPER(COALESCE(external_reference, \'\')) = UPPER($1) LIMIT 1',
+            [raw]
+        ));
+    }
+    if (!rows.length) return { errorStatus: 404, error: 'Không tìm thấy đơn hàng.' };
+    const order = rows[0];
+    if (!order.customer_username || order.customer_username.toLowerCase() !== String(username || '').toLowerCase()) {
+        return { errorStatus: 403, error: 'Bạn không có quyền truy cập đơn hàng này.' };
+    }
+    return { order };
+}
+
+app.get('/api/orders', requireUserSession, async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(Math.max(1, Number.parseInt(req.query.limit, 10) || 20), 100);
+        const offset = (page - 1) * limit;
+        const source = String(req.query.source || '').trim().toLowerCase();
+        const status = String(req.query.status || '').trim();
+        const search = String(req.query.search || '').trim().slice(0, 100);
+        const from = String(req.query.from || '').trim();
+        const to = String(req.query.to || '').trim();
+
+        const values = [req.username];
+        const filters = ['LOWER(customer_username) = LOWER($1)'];
+        if (source && source !== 'all') {
+            values.push(source);
+            filters.push(`LOWER(source) = LOWER($${values.length})`);
+        }
+        if (status && status.toLowerCase() !== 'all') {
+            values.push(status);
+            filters.push(`(UPPER(lifecycle_status) = UPPER($${values.length}) OR LOWER(legacy_status) = LOWER($${values.length}))`);
+        }
+        if (from && !Number.isNaN(Date.parse(from))) {
+            values.push(new Date(from).toISOString());
+            filters.push(`created_at >= $${values.length}::timestamptz`);
+        }
+        if (to && !Number.isNaN(Date.parse(to))) {
+            values.push(new Date(to).toISOString());
+            filters.push(`created_at <= $${values.length}::timestamptz`);
+        }
+        if (search) {
+            values.push(`%${search}%`);
+            const p = values.length;
+            const searchClauses = [
+                `order_code ILIKE $${p}`,
+                `COALESCE(external_reference, '') ILIKE $${p}`,
+                `plan_name ILIKE $${p}`
+            ];
+            if (/^#?\d+$/.test(search)) {
+                values.push(search.replace(/^#/, ''));
+                searchClauses.push(`order_number::text = $${values.length}`);
+            }
+            filters.push(`(${searchClauses.join(' OR ')})`);
+        }
+
+        const whereSql = filters.join(' AND ');
+        const countRes = await pool.query(`SELECT COUNT(*) FROM public.unified_orders WHERE ${whereSql}`, values);
+        const total = Number(countRes.rows[0].count) || 0;
+        const { rows } = await pool.query(
+            `SELECT * FROM public.unified_orders
+             WHERE ${whereSql}
+             ORDER BY created_at DESC, order_number DESC
+             LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+            [...values, limit, offset]
+        );
+        return res.json({
+            success: true,
+            data: rows.map(serializeUnifiedOrderForUser),
+            pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
+        });
+    } catch (error) {
+        console.error('Lỗi lấy danh sách đơn hàng tổng:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải danh sách đơn hàng.' });
+    }
+});
+
+app.get('/api/orders/:id', requireUserSession, async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const resolved = await resolveAuthorizedUnifiedOrder(req.params.id, req.username);
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).json({ success: false, error: resolved.error });
+        }
+        const order = resolved.order;
+        const [itemsRes, historyRes, fulfillmentRes] = await Promise.all([
+            pool.query('SELECT * FROM public.order_items WHERE order_internal_id = $1 ORDER BY id ASC', [order.internal_id]),
+            pool.query('SELECT * FROM public.order_status_history WHERE order_internal_id = $1 ORDER BY created_at ASC, id ASC', [order.internal_id]),
+            pool.query('SELECT * FROM public.order_fulfillment WHERE order_internal_id = $1 LIMIT 1', [order.internal_id])
+        ]);
+        return res.json({
+            success: true,
+            data: {
+                ...serializeUnifiedOrderForUser(order),
+                items: itemsRes.rows,
+                history: historyRes.rows,
+                fulfillment: fulfillmentRes.rows[0] || null
+            }
+        });
+    } catch (error) {
+        console.error('Lỗi lấy chi tiết đơn hàng:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải chi tiết đơn hàng.' });
+    }
+});
+
+app.get('/api/orders/:id/history', requireUserSession, async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const resolved = await resolveAuthorizedUnifiedOrder(req.params.id, req.username);
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).json({ success: false, error: resolved.error });
+        }
+        const { rows } = await pool.query(
+            `SELECT id, from_status, to_status, legacy_status, actor_type, actor_id, reason, created_at
+             FROM public.order_status_history
+             WHERE order_internal_id = $1
+             ORDER BY created_at ASC, id ASC`,
+            [resolved.order.internal_id]
+        );
+        return res.json({ success: true, data: rows });
+    } catch (error) {
+        console.error('Lỗi lấy lịch sử trạng thái đơn:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể tải lịch sử đơn hàng.' });
+    }
+});
+
+app.get('/api/orders/:id/status', requireUserSession, async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const resolved = await resolveAuthorizedUnifiedOrder(req.params.id, req.username);
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).json({ success: false, error: resolved.error });
+        }
+        const o = resolved.order;
+        return res.json({
+            success: true,
+            data: {
+                internalId: o.internal_id,
+                orderNumber: Number(o.order_number) || null,
+                orderCode: o.order_code,
+                externalReference: shouldShowExternalReference(o.source, o.external_reference) ? o.external_reference : null,
+                lifecycleStatus: o.lifecycle_status,
+                status: o.legacy_status,
+                paymentStatus: o.payment_status,
+                updatedAt: o.updated_at
+            }
+        });
+    } catch (error) {
+        console.error('Lỗi kiểm tra trạng thái đơn:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể kiểm tra trạng thái đơn.' });
+    }
+});
+
 app.get('/api/user/orders', requireUserSession, async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store');
         const maxOrderHistory = 120;
-        const orderType = String(req.query.type || '');
+        const orderType = String(req.query.type || '').trim().toLowerCase();
         const loadAllOrders = String(req.query.all || '').toLowerCase() === 'true';
         const requestedLimit = Number.parseInt(req.query.limit, 10);
         const limit = loadAllOrders
@@ -6814,257 +8914,25 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             : Number.isFinite(requestedLimit)
                 ? Math.min(Math.max(requestedLimit, 1), maxOrderHistory)
                 : maxOrderHistory;
-        const planFilter = orderType === 'optimizer'
-            ? "AND order_row.plan IN ('basic', 'advanced', 'pro')"
-            : '';
+
+        const values = [req.username];
+        const filters = ['LOWER(customer_username) = LOWER($1)'];
         if (orderType === 'optimizer') {
-            const { rows } = await pool.query(
-                `WITH order_numbers AS (
-                    SELECT order_code,
-                           ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
-                    FROM public.orders
-                 )
-                 SELECT order_numbers.order_number, order_row.order_code, order_row.key,
-                        order_row.plan, order_row.plan_name, order_row.amount, order_row.status,
-                        order_row.created_at, order_row.system_note, order_row.customer_phone,
-                        order_row.remote_tool, order_row.remote_id
-                 FROM public.orders AS order_row
-                 LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
-                 WHERE LOWER(COALESCE(NULLIF(order_row.customer_username, ''), NULLIF(order_row.username, ''))) = LOWER($1)
-                 ${planFilter}
-                 ORDER BY order_row.created_at DESC, order_row.order_code DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            );
-            return res.json({
-                success: true,
-                data: rows.map(order => ({
-                    orderCode: order.order_code,
-                    displayCode: String(order.order_number || order.order_code || ''),
-                    plan: order.plan,
-                    key: order.key || '',
-                    planName: order.plan_name,
-                    amount: Number(order.amount) || 0,
-                    status: order.status,
-                    createdAt: order.created_at,
-                    systemNote: order.system_note || '',
-                    canViewDetails: Boolean(order.key),
-                    customerPhone: order.customer_phone || '',
-                    remoteTool: order.remote_tool || '',
-                    remoteId: order.remote_id || ''
-                }))
-            });
+            filters.push("(source = 'optimizer' OR LOWER(COALESCE(plan_code, '')) IN ('basic', 'advanced', 'pro'))");
         }
-
-        const [accountOrders, tiktokOrders, pressOrders, smmOrders, autoMxhOrders, userRows] = await Promise.all([
-            pool.query(
-                `WITH order_numbers AS (
-                    SELECT order_code,
-                           ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
-                    FROM public.orders
-                 )
-                 SELECT order_numbers.order_number, order_row.order_code, order_row.key,
-                        order_row.plan, order_row.system_note,
-                        order_row.plan_name, order_row.amount, order_row.status, order_row.created_at,
-                        order_row.customer_phone, order_row.remote_tool, order_row.remote_id
-                 FROM public.orders AS order_row
-                 LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
-                 WHERE LOWER(COALESCE(NULLIF(order_row.customer_username, ''), NULLIF(order_row.username, ''))) = LOWER($1)
-                 ORDER BY order_row.created_at DESC, order_row.order_code DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            ),
-            pool.query(
-                `SELECT id, order_code, channel_title, category, followers, likes,
-                        price_vnd, status, admin_note, refunded_at, created_at
-                 FROM public.tiktok_channel_orders
-                 WHERE LOWER(customer_username) = LOWER($1)
-                 ORDER BY created_at DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            ),
-            pool.query(
-                `SELECT id, order_code, publication_name, title, price_vnd,
-                        status, admin_note, refunded_at, created_at
-                 FROM public.press_orders
-                 WHERE LOWER(customer_username) = LOWER($1)
-                 ORDER BY created_at DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            ),
-            pool.query(
-                `SELECT id, order_code, platform, service_name, target_url, quantity,
-                        charge_vnd, status, admin_note, refunded_at, created_at
-                 FROM public.smm_orders
-                 WHERE LOWER(customer_username) = LOWER($1)
-                 ORDER BY created_at DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            ),
-            pool.query(
-                `SELECT id, product_name, variant_name, amount, status, admin_note,
-                        refunded_at, created_at
-                 FROM public.automxh_api_orders
-                 WHERE LOWER(username) = LOWER($1)
-                 ORDER BY created_at DESC
-                 LIMIT $2`,
-                [req.username, limit]
-            ),
-            pool.query(
-                `SELECT purchase_history FROM public.users
-                 WHERE LOWER(username) = LOWER($1)
-                 LIMIT 1`,
-                [req.username]
-            )
-        ]);
-
-        const data = [];
-        const knownOrderCodes = new Set();
-        const autoMxhOrderIds = new Set(autoMxhOrders.rows.map(order => String(order.id)));
-        const addOrder = order => {
-            const code = String(order.orderCode || '').trim();
-            if (code) {
-                const normalizedCode = code.toLowerCase();
-                if (knownOrderCodes.has(normalizedCode)) return;
-                knownOrderCodes.add(normalizedCode);
-            }
-            data.push(order);
-        };
-
-        accountOrders.rows.forEach(order => addOrder({
-            orderCode: String(order.order_code || ''),
-            displayCode: String(order.order_number || order.order_code || ''),
-            key: order.key || '',
-            canViewDetails: Boolean(order.key),
-            systemNote: order.system_note || '',
-            plan: order.plan,
-            planName: order.plan_name,
-            amount: Number(order.amount) || 0,
-            status: order.status,
-            createdAt: order.created_at,
-            customerPhone: order.customer_phone || '',
-            remoteTool: order.remote_tool || '',
-            remoteId: order.remote_id || '',
-            type: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'optimizer' : 'order',
-            source: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'optimizer' : 'order',
-            category: ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase()) ? 'Tối ưu hóa máy tính' : 'Dịch vụ'
-        }));
-
-        tiktokOrders.rows.forEach(order => addOrder({
-            orderCode: String(order.order_code || ''),
-            displayCode: String(order.id || order.order_code || ''),
-            planName: order.channel_title || 'Kênh TikTok',
-            amount: Number(order.price_vnd) || 0,
-            status: order.refunded_at ? 'refunded' : order.status,
-            systemNote: order.admin_note || '',
-            createdAt: order.created_at,
-            refundedAt: order.refunded_at || null,
-            type: 'tiktok',
-            source: 'tiktok',
-            category: 'Kênh TikTok',
-            followers: Number(order.followers) || 0,
-            likes: Number(order.likes) || 0
-        }));
-
-        pressOrders.rows.forEach(order => addOrder({
-            orderCode: String(order.order_code || ''),
-            displayCode: String(order.id || order.order_code || ''),
-            planName: [order.publication_name, order.title].filter(Boolean).join(' · ') || 'Dịch vụ lên báo',
-            amount: Number(order.price_vnd) || 0,
-            status: order.refunded_at ? 'refunded' : order.status,
-            systemNote: order.admin_note || '',
-            createdAt: order.created_at,
-            refundedAt: order.refunded_at || null,
-            type: 'press',
-            source: 'press',
-            category: 'Dịch vụ lên báo'
-        }));
-
-        smmOrders.rows.forEach(order => addOrder({
-            orderCode: String(order.order_code || ''),
-            displayCode: String(order.id || order.order_code || ''),
-            planName: [order.platform, order.service_name].filter(Boolean).join(' · ') || 'Đơn tăng tương tác',
-            amount: Number(order.charge_vnd) || 0,
-            status: order.refunded_at ? 'refunded' : order.status,
-            systemNote: order.admin_note || '',
-            createdAt: order.created_at,
-            refundedAt: order.refunded_at || null,
-            type: 'smm',
-            source: 'smm',
-            category: 'Tăng tương tác',
-            quantity: Number(order.quantity) || 0,
-            targetUrl: order.target_url || ''
-        }));
-
-        autoMxhOrders.rows.forEach(order => addOrder({
-            orderCode: `AX-${order.id}`,
-            displayCode: String(order.id),
-            planName: [order.product_name, order.variant_name].filter(Boolean).join(' — ') || 'Đơn API AutoMXH',
-            amount: Number(order.amount) || 0,
-            status: order.refunded_at ? 'refunded' : order.status,
-            systemNote: order.admin_note || '',
-            createdAt: order.created_at,
-            refundedAt: order.refunded_at || null,
-            type: 'automxh',
-            source: 'automxh',
-            category: 'Auto MXH'
-        }));
-
-        const purchaseHistory = userRows.length
-            ? safeParseJSON(userRows[0].purchase_history, [])
-            : [];
-        if (Array.isArray(purchaseHistory)) {
-            purchaseHistory.forEach((purchase, index) => {
-                if (!purchase || typeof purchase !== 'object') return;
-                const source = String(purchase.source || purchase.serviceType || '').toLowerCase();
-                const productId = String(purchase.productId || '').toLowerCase();
-                const linkedAutoMxhId = String(purchase.orderId || purchase.order_id || '');
-                if (linkedAutoMxhId && autoMxhOrderIds.has(linkedAutoMxhId)) return;
-
-                const orderCode = String(
-                    purchase.orderCode || purchase.order_code || purchase.purchaseId ||
-                    (linkedAutoMxhId && (source.includes('automxh') || productId.startsWith('automxh-')) ? `AX-${linkedAutoMxhId}` : '') ||
-                    `PUR-${index + 1}`
-                );
-                const isAutoMxhPurchase = source.includes('automxh') || productId.startsWith('automxh-');
-                const autoMxhDisplayId = linkedAutoMxhId || (orderCode.match(/^AX-(\d+)$/i) || [])[1] || '';
-                const isTyonShopPurchase = source.includes('tyon-shop') || source.includes('tyon_shop') || productId.startsWith('tyon-shop');
-                const purchaseKey = String(purchase.key || purchase.licenseKey || purchase.license_key || '');
-                const isVibeCodePurchase = /vibe[\s_-]*code|^VC[-_]/i.test(
-                    `${source} ${purchase.productName || ''} ${purchase.planName || ''} ${orderCode}`
-                );
-                const hasProfessionalCodeFormat = /^[A-Z0-9]{2,4}-[A-Z0-9]{8}-[A-Z0-9]{6}$/i.test(orderCode);
-                const codeSeed = String(purchase.purchaseId || orderCode);
-                const codeHash = isTyonShopPurchase && !hasProfessionalCodeFormat
-                    ? crypto.createHash('sha256').update(`tyon-shop:${codeSeed}`).digest('hex').toUpperCase()
-                    : '';
-                const displayCode = codeHash
-                    ? `TC-${codeHash.slice(0, 8)}-${codeHash.slice(8, 14)}`
-                    : orderCode;
-                addOrder({
-                    orderCode,
-                    displayCode: isAutoMxhPurchase && autoMxhDisplayId ? autoMxhDisplayId : displayCode,
-                    key: purchaseKey,
-                    canViewDetails: Boolean(purchaseKey) || isTyonShopPurchase || isVibeCodePurchase,
-                    planName: purchase.productName || purchase.planName || 'Mua hàng',
-                    amount: Number(purchase.price ?? purchase.amount ?? purchase.charge_vnd) || 0,
-                    status: purchase.status || 'completed',
-                    createdAt: purchase.purchasedAt || purchase.createdAt || purchase.created_at || null,
-                    type: source || 'purchase',
-                    source: source || 'purchase',
-                    category: source.includes('tyon-shop') ? 'TyonCao Shop' :
-                        (source.includes('automxh') || productId.startsWith('automxh-') ? 'Auto MXH' :
-                            (productId.includes('blue-tick') ? 'Tài khoản' : (purchase.category || 'Mua hàng')))
-                });
-            });
-        }
-
-        data.sort((left, right) => new Date(right.createdAt || 0).getTime() - new Date(left.createdAt || 0).getTime());
-        const latestOrders = data.slice(0, limit);
+        const { rows } = await pool.query(
+            `SELECT *
+             FROM public.unified_orders
+             WHERE ${filters.join(' AND ')}
+             ORDER BY created_at DESC, order_number DESC
+             LIMIT $2`,
+            [...values, limit]
+        );
+        const serialized = rows.map(serializeUnifiedOrderForUser);
         return res.json({
             success: true,
-            data: latestOrders,
-            total: latestOrders.length,
+            data: serialized,
+            total: serialized.length,
             maxOrders: maxOrderHistory
         });
     } catch (err) {
@@ -7903,19 +9771,17 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             error.statusCode = 404;
             throw error;
         }
-        const { rows: updatedUsers } = await client.query(
-            `UPDATE users SET balance = balance - $1
-             WHERE LOWER(username) = LOWER($2) AND balance >= $1
-             RETURNING balance`,
-            [charge.toString(), user.username]
-        );
-        if (!updatedUsers.length) {
-            const error = new Error('Số dư ví không đủ. Vui lòng nạp thêm tiền.');
-            error.statusCode = 400;
-            throw error;
-        }
-
         const orderCode = `SMM-${generateOrderCode().slice(3)}`;
+        const debitResult = await debitUserWalletTx(client, {
+            username: user.username,
+            amount: Number(charge.toString()),
+            idempotencyKey: `debit:smm:${orderCode}`,
+            referenceType: 'smm',
+            referenceId: orderCode,
+            description: `Đặt đơn SMM: ${service.platform} · ${service.name}`,
+            actorType: 'user',
+            actorId: user.username
+        });
         const { rows: inserted } = await client.query(
             `INSERT INTO public.smm_orders (
                 order_code, customer_username, request_key, request_hash, service_id, platform,
@@ -7929,6 +9795,31 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
                 service.name, targetUrl, quantity, service.price_per_1000_vnd, charge.toString()
             ]
         );
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'smm',
+            category: 'Tăng tương tác',
+            fulfillmentMode: 'manual',
+            customerUsername: user.username,
+            customerName: user.username,
+            productId: String(service.id),
+            planCode: String(service.platform || 'smm'),
+            planName: [service.platform, service.name].filter(Boolean).join(' · ') || 'Đơn tăng tương tác',
+            quantity,
+            amount: Number(charge.toString()),
+            paidAmount: Number(charge.toString()),
+            lifecycleStatus: 'PAID',
+            legacyStatus: 'pending',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            idempotencyKey: requestKey || null,
+            targetUrl,
+            createdAt: inserted[0].created_at,
+            actorType: 'user',
+            actorId: user.username
+        });
         const notice = `Đơn SMM ${orderCode} đã thanh toán và đang chờ admin xử lý thủ công.`;
         await insertUserNotification(client, {
             username: user.username,
@@ -7945,8 +9836,12 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             success: true,
             message: 'Đã tạo đơn SMM và trừ tiền ví. Đơn sẽ được admin xử lý thủ công.',
             data: {
-                balance_after: Number(updatedUsers[0].balance),
-                order: serializeSmmOrder(inserted[0])
+                balance_after: debitResult.balanceAfter,
+                order: {
+                    ...serializeSmmOrder(inserted[0]),
+                    orderNumber: Number(unifiedOrder.order_number) || null,
+                    internalId: unifiedOrder.internal_id
+                }
             }
         });
     } catch (error) {
@@ -8129,16 +10024,23 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
 
         let refundedAt = null;
         if (nextStatus === 'rejected' && order.status !== 'rejected') {
-            const { rowCount } = await client.query(
-                `UPDATE users SET balance = balance + $1
-                 WHERE LOWER(username) = LOWER($2)`,
-                [order.charge_vnd, order.customer_username]
-            );
-            if (!rowCount) {
-                const error = new Error('Không tìm thấy tài khoản để hoàn tiền cho đơn.');
-                error.statusCode = 409;
-                throw error;
-            }
+            await creditUserWalletTx(client, {
+                username: order.customer_username,
+                amount: Number(order.charge_vnd),
+                txType: 'refund',
+                method: 'refund_smm',
+                content: `Hoàn tiền đơn SMM ${order.order_code}`,
+                transactionId: `SMM_REFUND_${order.order_code}`,
+                idempotencyKey: `refund:smm:${order.order_code}`,
+                referenceType: 'smm',
+                referenceId: order.order_code,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                notifyPrivateUser: false,
+                notificationEventType: 'refund_credit',
+                appendDepositHistory: false
+            });
             refundedAt = new Date().toISOString();
         }
 
@@ -8151,6 +10053,15 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
                        admin_note, refunded_at, created_at, updated_at`,
             [nextStatus, adminNote, refundedAt, orderId]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: order.order_code,
+            nextLifecycleStatus: nextStatus === 'rejected' ? 'REFUNDED' : mapLegacyToLifecycleStatus(nextStatus),
+            nextLegacyStatus: nextStatus === 'rejected' ? 'refunded' : nextStatus,
+            adminNote,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: adminNote || `Admin cập nhật đơn SMM sang ${nextStatus}`
+        });
         if (nextStatus !== order.status) {
             const message = nextStatus === 'processing'
                 ? `Đơn SMM ${order.order_code} đang được xử lý thủ công.`
@@ -8315,19 +10226,17 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
             error.statusCode = 404;
             throw error;
         }
-        const { rows: updatedUsers } = await client.query(
-            `UPDATE users SET balance = balance - $1
-             WHERE LOWER(username) = LOWER($2) AND balance >= $1
-             RETURNING balance`,
-            [price, user.username]
-        );
-        if (!updatedUsers.length) {
-            const error = new Error('Số dư ví không đủ. Vui lòng nạp thêm tiền.');
-            error.statusCode = 400;
-            throw error;
-        }
-
         const orderCode = `TIKTOK-${generateOrderCode().slice(3)}`;
+        const debitResult = await debitUserWalletTx(client, {
+            username: user.username,
+            amount: price,
+            idempotencyKey: `debit:tiktok:${orderCode}`,
+            referenceType: 'tiktok',
+            referenceId: orderCode,
+            description: `Mua kênh TikTok: ${String(channel.title || 'Kênh TikTok')}`,
+            actorType: 'user',
+            actorId: user.username
+        });
         const category = Array.isArray(channel.tags) ? String(channel.tags[0] || '') : '';
         const { rows: inserted } = await client.query(
             `INSERT INTO public.tiktok_channel_orders (
@@ -8350,10 +10259,36 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
                 price
             ]
         );
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'tiktok',
+            category: 'Kênh TikTok',
+            fulfillmentMode: 'manual',
+            customerUsername: user.username,
+            customerName: user.username,
+            productId: String(channelId),
+            planName: String(channel.title || 'Kênh TikTok'),
+            amount: price,
+            paidAmount: price,
+            lifecycleStatus: 'PAID',
+            legacyStatus: 'pending',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            metadata: { followers: Number(channel.followers) || 0, likes: Number(channel.likes) || 0 },
+            createdAt: inserted[0].created_at,
+            actorType: 'user',
+            actorId: user.username
+        });
         await client.query('COMMIT');
         transactionOpen = false;
 
-        const order = serializeTikTokChannelOrder(inserted[0]);
+        const order = {
+            ...serializeTikTokChannelOrder(inserted[0]),
+            orderNumber: Number(unifiedOrder.order_number) || null,
+            internalId: unifiedOrder.internal_id
+        };
         const orderNotice = `Đơn mua kênh TikTok ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
@@ -8374,7 +10309,7 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         return res.status(201).json({
             success: true,
             message: 'Đã thanh toán và tạo đơn mua kênh.',
-            data: { balance_after: Number(updatedUsers[0].balance), order }
+            data: { balance_after: debitResult.balanceAfter, order }
         });
     } catch (error) {
         if (client && transactionOpen) {
@@ -8788,10 +10723,23 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
             return res.status(409).json({ success: false, error: 'Đơn đang được xử lý.' });
         }
         if (nextStatus === 'rejected') {
-            await client.query(
-                `UPDATE users SET balance = balance + $1 WHERE LOWER(username) = LOWER($2)`,
-                [Number(order.price_vnd), order.customer_username]
-            );
+            await creditUserWalletTx(client, {
+                username: order.customer_username,
+                amount: Number(order.price_vnd),
+                txType: 'refund',
+                method: 'refund_tiktok',
+                content: `Hoàn tiền đơn TikTok #${orderId}`,
+                transactionId: `TIKTOK_REFUND_${orderId}`,
+                idempotencyKey: `refund:tiktok:${orderId}`,
+                referenceType: 'tiktok',
+                referenceId: String(orderId),
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                notifyPrivateUser: false,
+                notificationEventType: 'refund_credit',
+                appendDepositHistory: false
+            });
         }
         const { rows: updated } = await client.query(
             `UPDATE public.tiktok_channel_orders
@@ -8804,6 +10752,15 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
                        created_at, updated_at`,
             [nextStatus, adminNote, orderId]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: updated[0].order_code,
+            nextLifecycleStatus: nextStatus === 'rejected' ? 'REFUNDED' : mapLegacyToLifecycleStatus(nextStatus),
+            nextLegacyStatus: nextStatus === 'rejected' ? 'refunded' : nextStatus,
+            adminNote,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: adminNote || `Admin cập nhật đơn TikTok sang ${nextStatus}`
+        });
         await client.query('COMMIT');
         transactionOpen = false;
         const statusMessage = nextStatus === 'processing'
@@ -8967,18 +10924,16 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             throw error;
         }
 
-        const { rows: updatedUsers } = await client.query(
-            `UPDATE users
-             SET balance = balance - $1
-             WHERE LOWER(username) = LOWER($2) AND balance >= $1
-             RETURNING balance`,
-            [price, user.username]
-        );
-        if (!updatedUsers.length) {
-            const error = new Error('Số dư ví không đủ. Vui lòng nạp thêm tiền.');
-            error.statusCode = 400;
-            throw error;
-        }
+        const debitResult = await debitUserWalletTx(client, {
+            username: user.username,
+            amount: price,
+            idempotencyKey: `debit:press:${orderCode}`,
+            referenceType: 'press',
+            referenceId: orderCode,
+            description: `Đặt đơn lên báo: ${publication.name}`,
+            actorType: 'user',
+            actorId: user.username
+        });
 
         const { rows: inserted } = await client.query(
             `INSERT INTO public.press_orders (
@@ -9005,11 +10960,40 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             ]
         );
 
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'press',
+            category: 'Dịch vụ lên báo',
+            fulfillmentMode: 'manual',
+            customerUsername: user.username,
+            customerName: user.full_name || user.username,
+            customerPhone: contact,
+            productId: String(publicationId),
+            planCode: String(publication.publication_key || 'press'),
+            planName: [publication.name, title].filter(Boolean).join(' · ') || 'Dịch vụ lên báo',
+            amount: price,
+            paidAmount: price,
+            lifecycleStatus: 'PAID',
+            legacyStatus: 'pending',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            systemNote: note || '',
+            createdAt: inserted[0].created_at,
+            actorType: 'user',
+            actorId: user.username
+        });
+
         await client.query('COMMIT');
         transactionOpen = false;
         docxUploaded = false;
 
-        const order = serializePressOrder(inserted[0]);
+        const order = {
+            ...serializePressOrder(inserted[0]),
+            orderNumber: Number(unifiedOrder.order_number) || null,
+            internalId: unifiedOrder.internal_id
+        };
         const orderNotice = `Đơn lên báo ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
@@ -9042,7 +11026,7 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             success: true,
             message: 'Đã thanh toán và tạo đơn lên báo.',
             data: {
-                balance_after: Number(updatedUsers[0].balance),
+                balance_after: debitResult.balanceAfter,
                 order
             }
         });
@@ -9133,17 +11117,23 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
 
         let refundedAt = null;
         if (nextStatus === 'rejected' && order.status !== 'rejected') {
-            const { rowCount } = await client.query(
-                `UPDATE users
-                 SET balance = balance + $1
-                 WHERE LOWER(username) = LOWER($2)`,
-                [Number(order.price_vnd), order.customer_username]
-            );
-            if (!rowCount) {
-                const error = new Error('Không tìm thấy tài khoản để hoàn tiền cho đơn.');
-                error.statusCode = 409;
-                throw error;
-            }
+            await creditUserWalletTx(client, {
+                username: order.customer_username,
+                amount: Number(order.price_vnd),
+                txType: 'refund',
+                method: 'refund_press',
+                content: `Hoàn tiền đơn lên báo ${order.order_code}`,
+                transactionId: `PRESS_REFUND_${order.order_code}`,
+                idempotencyKey: `refund:press:${order.order_code}`,
+                referenceType: 'press',
+                referenceId: order.order_code,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                notifyPrivateUser: false,
+                notificationEventType: 'refund_credit',
+                appendDepositHistory: false
+            });
             refundedAt = new Date().toISOString();
         }
 
@@ -9159,6 +11149,15 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
                        price_vnd, status, admin_note, refunded_at, created_at, updated_at`,
             [nextStatus, adminNote, refundedAt, orderId]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: order.order_code,
+            nextLifecycleStatus: nextStatus === 'rejected' ? 'REFUNDED' : mapLegacyToLifecycleStatus(nextStatus),
+            nextLegacyStatus: nextStatus === 'rejected' ? 'refunded' : nextStatus,
+            adminNote,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: adminNote || `Admin cập nhật đơn lên báo sang ${nextStatus}`
+        });
         await client.query('COMMIT');
         transactionOpen = false;
         const statusMessage = nextStatus === 'processing'
@@ -9244,7 +11243,8 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
     try {
         const archived = req.query.archived === 'true';
         const status = String(req.query.status || 'all').trim().toLowerCase();
-        const allowedStatuses = new Set(['all', 'pending', 'underpaid', 'paid', 'processing', 'completed', 'cancelled', 'rejected', 'expired']);
+        const sourceFilter = String(req.query.source || 'all').trim().toLowerCase();
+        const allowedStatuses = new Set(['all', 'pending', 'underpaid', 'paid', 'processing', 'completed', 'cancelled', 'rejected', 'refunded', 'expired']);
         if (!allowedStatuses.has(status)) {
             return res.status(400).json({ success: false, error: 'Trạng thái đơn hàng không hợp lệ.' });
         }
@@ -9253,66 +11253,65 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
         const requestedOffset = Number.parseInt(req.query.offset, 10);
         const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50;
         const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
-        const orderNumbersCte = `WITH order_numbers AS (
-            SELECT order_code,
-                   ROW_NUMBER() OVER (ORDER BY created_at ASC, order_code ASC) AS order_number
-            FROM orders
-        )`;
+
         const values = [archived];
         const filters = ['(archive.order_code IS NOT NULL) = $1'];
+        if (sourceFilter && sourceFilter !== 'all') {
+            values.push(sourceFilter);
+            filters.push(`LOWER(u_order.source) = LOWER($${values.length})`);
+        }
         if (['all', 'paid', 'processing', 'completed'].includes(status)) {
             filters.push(
-                "order_row.status NOT IN ('pending', 'underpaid')",
-                'COALESCE(order_row.paid_amount, 0) >= order_row.amount'
+                "u_order.legacy_status NOT IN ('pending', 'underpaid')",
+                'COALESCE(u_order.paid_amount, 0) >= u_order.amount'
             );
         }
         if (status !== 'all') {
             values.push(status);
-            filters.push(`order_row.status = $${values.length}`);
+            filters.push(`(u_order.legacy_status = $${values.length} OR UPPER(u_order.lifecycle_status) = UPPER($${values.length}))`);
         }
         if (search) {
             values.push(`%${search}%`);
             const searchPlaceholder = values.length;
             const searchConditions = [
-                `order_row.order_code ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.customer_name, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.customer_username, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.customer_phone, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.plan_name, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.key, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.remote_tool, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.remote_id, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.remote_pass, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.transaction_id, '') ILIKE $${searchPlaceholder}`,
-                `COALESCE(order_row.sepay_transaction_id, '') ILIKE $${searchPlaceholder}`,
-                `order_row.amount::text ILIKE $${searchPlaceholder}`
+                `u_order.order_code ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.external_reference, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.customer_name, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.customer_username, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.customer_phone, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.plan_name, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.delivery_key, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.remote_tool, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.remote_id, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.remote_pass, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(u_order.payment_reference, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(legacy_order.transaction_id, '') ILIKE $${searchPlaceholder}`,
+                `COALESCE(legacy_order.sepay_transaction_id, '') ILIKE $${searchPlaceholder}`,
+                `u_order.amount::text ILIKE $${searchPlaceholder}`
             ];
             if (/^#?\d+$/.test(search)) {
                 values.push(search.replace(/^#/, '').replace(/^0+(?=\d)/, ''));
-                searchConditions.push(`order_numbers.order_number::text = $${values.length}`);
+                searchConditions.push(`u_order.order_number::text = $${values.length}`);
             }
             filters.push(`(${searchConditions.join(' OR ')})`);
         }
         const whereClause = filters.join(' AND ');
         const countResult = await pool.query(
-            `${orderNumbersCte}
-             SELECT COUNT(*)
-             FROM orders AS order_row
-             LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
-             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
+            `SELECT COUNT(*)
+             FROM public.unified_orders AS u_order
+             LEFT JOIN public.orders AS legacy_order ON legacy_order.order_code = u_order.order_code
+             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = u_order.order_code
              WHERE ${whereClause}`,
             values
         );
         const listValues = [...values, limit, offset];
         const { rows } = await pool.query(
-            `${orderNumbersCte}
-             SELECT order_numbers.order_number, order_row.order_code, order_row.key, order_row.plan, order_row.customer_name, order_row.customer_username,
-                    order_row.customer_phone, order_row.plan_name, order_row.amount,
-                    order_row.paid_amount, order_row.status, order_row.created_at,
-                    order_row.paid_at, order_row.confirmed_by, order_row.note,
-                    order_row.transaction_id, order_row.sepay_transaction_id,
-                    order_row.remote_tool, order_row.remote_id, order_row.remote_pass,
-                     COALESCE(order_row.assigned_employee, employee_assignment.username) AS assigned_employee,
+            `SELECT u_order.*,
+                    legacy_order.transaction_id AS legacy_transaction_id,
+                    legacy_order.sepay_transaction_id AS legacy_sepay_transaction_id,
+                    legacy_order.confirmed_by AS legacy_confirmed_by,
+                    legacy_order.note AS legacy_note,
+                    COALESCE(legacy_order.assigned_employee, employee_assignment.username) AS assigned_employee,
                     archive.archived_by, archive.archived_at, archive.reason AS archive_reason,
                     CASE
                         WHEN telegram.status = 'sending'
@@ -9327,58 +11326,27 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                             THEN 'Lần gửi trước bị gián đoạn, hãy thử lại.'
                         ELSE COALESCE(telegram.last_error, '')
                     END AS telegram_error
-             FROM orders AS order_row
-             LEFT JOIN order_numbers ON order_numbers.order_code = order_row.order_code
-             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = order_row.order_code
-             LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = order_row.order_code
+             FROM public.unified_orders AS u_order
+             LEFT JOIN public.orders AS legacy_order ON legacy_order.order_code = u_order.order_code
+             LEFT JOIN public.admin_order_archives AS archive ON archive.order_code = u_order.order_code
+             LEFT JOIN public.admin_order_telegram_status AS telegram ON telegram.order_code = u_order.order_code
              LEFT JOIN public.telegram_employees AS employee_assignment
-                    ON employee_assignment.telegram_id = order_row.assigned_employee_telegram_id
+                    ON employee_assignment.telegram_id = legacy_order.assigned_employee_telegram_id
              WHERE ${whereClause}
              ORDER BY CASE
-                          WHEN order_row.status = 'processing' THEN 0
-                          WHEN order_row.status = 'paid' THEN 1
-                          WHEN order_row.status = 'completed' THEN 2
+                          WHEN u_order.legacy_status = 'processing' THEN 0
+                          WHEN u_order.legacy_status = 'paid' THEN 1
+                          WHEN u_order.legacy_status = 'completed' THEN 2
                           ELSE 1
                       END ASC,
-                      order_row.created_at DESC,
-                      order_row.order_code DESC
+                      u_order.created_at DESC,
+                      u_order.order_number DESC
              LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
             listValues
         );
         return res.json({
             success: true,
-            orders: rows.map(order => ({
-                orderNumber: Number(order.order_number) || 0,
-                packageCode: order.order_code,
-                orderCode: order.order_code,
-                key: order.key || '',
-                plan: order.plan || '',
-                customerName: order.customer_name || '',
-                customerUsername: order.customer_username || '',
-                customerPhone: order.customer_phone || '',
-                remoteTool: order.remote_tool || '',
-                remoteId: order.remote_id || '',
-                remotePass: order.remote_pass || '',
-                assignedEmployee: order.assigned_employee || '',
-                planName: order.plan_name || '',
-                amount: Number(order.amount) || 0,
-                paidAmount: Number(order.paid_amount) || 0,
-                status: order.status,
-                createdAt: order.created_at,
-                paidAt: order.paid_at,
-                transactionId: order.transaction_id || '',
-                sepayTransactionId: order.sepay_transaction_id || '',
-                confirmedBy: order.confirmed_by || '',
-                note: order.note || '',
-                archived: !!order.archived_at,
-                archivedBy: order.archived_by || '',
-                archivedAt: order.archived_at,
-                archiveReason: order.archive_reason || '',
-                telegramStatus: order.telegram_status,
-                telegramAttemptedAt: order.telegram_attempted_at,
-                telegramSentAt: order.telegram_sent_at,
-                telegramError: order.telegram_error || ''
-            })),
+            orders: rows.map(serializeUnifiedOrderForAdmin),
             total: Number(countResult.rows[0].count) || 0,
             limit,
             offset,
@@ -9619,6 +11587,27 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                        plan_name, amount, status, created_at, note`,
             [orderCode, planName, safeCustomerName, amount, createdAt, orderNote, account ? account.username : null, customerPhone || null]
         );
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: null,
+            showExternalReference: false,
+            source: 'manual_admin',
+            category: 'Đơn thủ công',
+            fulfillmentMode: 'manual',
+            customerUsername: account ? account.username : null,
+            customerName: safeCustomerName,
+            customerPhone: customerPhone || '',
+            planCode: 'manual_admin',
+            planName,
+            amount,
+            paidAmount: 0,
+            lifecycleStatus: 'PENDING_PAYMENT',
+            legacyStatus: 'pending',
+            systemNote: orderNote,
+            createdAt,
+            actorType: 'admin',
+            actorId: req.admin.username
+        });
         await recordAdminActivity(
             client,
             req.admin.username,
@@ -9635,6 +11624,8 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
             message: 'Đã tạo đơn ở trạng thái chờ xác nhận; chưa trừ tiền.',
             order: {
                 orderCode: order.order_code,
+                orderNumber: Number(unifiedOrder.order_number) || null,
+                internalId: unifiedOrder.internal_id,
                 customerName: order.customer_name,
                 customerUsername: order.customer_username || '',
                 customerPhone: order.customer_phone || '',
@@ -9830,6 +11821,17 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
              WHERE order_code = $5`,
             [now, finalPaidAmount, req.admin.username, auditNote, orderCode]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode,
+            nextLifecycleStatus: 'PAID',
+            nextLegacyStatus: 'paid',
+            paidAmount: finalPaidAmount,
+            paymentStatus: 'paid',
+            systemNote: auditNote,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: `Admin ${req.admin.username} xác nhận thanh toán đơn`
+        });
 
         if (order.customer_username) {
             await recordAffiliateCommission(client, {
@@ -10827,6 +12829,14 @@ async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
         }
 
         stage = 'completion-audit';
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: normalizedOrderCode,
+            nextLifecycleStatus: 'COMPLETED',
+            nextLegacyStatus: 'completed',
+            actorType: 'employee',
+            actorId: employee.username,
+            reason: `Nhân viên ${employee.username} hoàn tất đơn qua Telegram`
+        });
         await client.query('SAVEPOINT employee_complete_audit');
         try {
             await recordAdminActivity(client, `employee:${employee.username}`, null,
@@ -11347,6 +13357,15 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             `UPDATE orders SET status = 'processing', note = $1 WHERE order_code = $2`,
             [note, orderCode]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode,
+            nextLifecycleStatus: 'PROCESSING',
+            nextLegacyStatus: 'processing',
+            systemNote: note,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: `Admin ${req.admin.username} tiếp nhận xử lý`
+        });
         await client.query('COMMIT');
 
         const auditWarning = await recordAdminActivityAfterChange(
@@ -11433,6 +13452,15 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             `UPDATE orders SET status='completed', note=$1 WHERE order_code=$2`,
             [note, orderCode]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode,
+            nextLifecycleStatus: 'COMPLETED',
+            nextLegacyStatus: 'completed',
+            systemNote: note,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: `Admin ${req.admin.username} hoàn tất đơn`
+        });
         await client.query('COMMIT');
         const auditWarning = await recordAdminActivityAfterChange(
             req.admin.username,
@@ -11524,21 +13552,34 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 [req.admin.username, note, orderCode]
             );
             if (refundUser) {
-                const depositHistory = safeParseJSON(refundUser.deposit_history);
-                depositHistory.push({
+                await creditUserWalletTx(client, {
+                    username: refundUser.username,
                     amount: paidAmount,
+                    txType: 'refund',
                     method: 'refund_rejected_order',
                     content: `Hoàn tiền đơn bị từ chối: ${orderCode}`,
-                    transactionId: 'REFUND_' + Date.now(),
-                    at: new Date().toISOString(),
-                    addedBy: req.admin.username
+                    transactionId: `REFUND_REJECT_${orderCode}`,
+                    idempotencyKey: `refund:order_reject:${orderCode}`,
+                    referenceType: 'order',
+                    referenceId: orderCode,
+                    actorType: 'admin',
+                    actorId: req.admin.username,
+                    ipAddress: getClientIp(req),
+                    notifyPrivateUser: false,
+                    notificationEventType: 'refund_credit',
+                    appendDepositHistory: true
                 });
-                await client.query(
-                    'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
-                    [paidAmount, JSON.stringify(depositHistory), refundUser.username]
-                );
                 console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${refundUser.username}`);
             }
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                nextLifecycleStatus: refundUser ? 'REFUNDED' : 'CANCELLED',
+                nextLegacyStatus: refundUser ? 'refunded' : 'cancelled',
+                systemNote: note,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                reason: `Admin ${req.admin.username} từ chối đơn`
+            });
 
             await recordAdminActivity(
                 client,
@@ -11650,19 +13691,32 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 [`optimizer:${order.order_code}`]
             );
 
-            const depositHistory = safeParseJSON(user.deposit_history);
-            depositHistory.push({
+            await creditUserWalletTx(client, {
+                username: user.username,
                 amount: paidAmount,
+                txType: 'refund',
                 method: 'admin_refund',
                 content: `Hoàn tiền đơn hàng: ${orderCode}`,
-                transactionId: 'REFUND_' + Date.now(),
-                at: new Date().toISOString(),
-                addedBy: req.admin.username
+                transactionId: `REFUND_${orderCode}`,
+                idempotencyKey: `refund:order:${orderCode}`,
+                referenceType: 'order',
+                referenceId: orderCode,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                notifyPrivateUser: false,
+                notificationEventType: 'refund_credit',
+                appendDepositHistory: true
             });
-            await client.query(
-                'UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3',
-                [paidAmount, JSON.stringify(depositHistory), user.username]
-            );
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                nextLifecycleStatus: 'REFUNDED',
+                nextLegacyStatus: 'refunded',
+                systemNote,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                reason: systemNote || `Admin ${req.admin.username} hoàn tiền đơn`
+            });
             console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
 
             await recordAdminActivity(
@@ -11825,28 +13879,49 @@ async function applyWalletDeposit({ orderCode, transactionId, amount, payload })
             intent.payment_code || payload && payload.order && payload.order.order_id || ''
         ).trim().toUpperCase();
         const depositReference = SEPAY_PAYMENT_CODE_PATTERN.test(paymentCode) ? paymentCode : orderCode;
-        history.push({
+        const depositNotice = `Nạp thành công ${amount.toLocaleString('vi-VN')}đ vào ví của bạn.`;
+        const creditResult = await creditUserWalletTx(client, {
+            username: user.username,
             amount,
+            txType: 'credit',
             method: 'sepay',
             content: depositReference,
             orderCode,
             transactionId,
-            at: new Date().toISOString()
+            idempotencyKey: `deposit:sepay:${transactionId}`,
+            referenceType: 'payment_intent',
+            referenceId: orderCode,
+            actorType: 'gateway',
+            actorId: 'sepay',
+            metadata: { paymentCode: depositReference, intentId: intent.id },
+            notifyPrivateUser: true,
+            notificationTitle: 'Nạp tiền thành công',
+            notificationText: depositNotice,
+            notificationTargetUrl: '/user/deposit.html',
+            notificationEventType: 'wallet_deposit',
+            appendDepositHistory: true
         });
-        await client.query('UPDATE users SET balance = balance + $1, deposit_history = $2 WHERE username = $3', [amount, JSON.stringify(history), user.username]);
+        if (creditResult.status === 'duplicate') {
+            await client.query("UPDATE payment_intents SET status = 'paid', provider_transaction_id = $1, paid_at = NOW() WHERE id = $2", [transactionId, intent.id]);
+            await client.query("UPDATE payment_events SET status = 'duplicate', username = $1 WHERE gateway = 'sepay' AND provider_transaction_id = $2", [user.username, transactionId]);
+            await client.query('COMMIT');
+            return { status: 'duplicate' };
+        }
+        await recordPaymentTransactionTx(client, {
+            gateway: 'sepay',
+            providerTransactionId: transactionId,
+            orderCode,
+            username: user.username,
+            amount,
+            status: 'credited',
+            idempotencyKey: `payment:sepay:${transactionId}`,
+            rawPayload: payload
+        });
         await client.query("UPDATE payment_intents SET status = 'paid', provider_transaction_id = $1, paid_at = NOW(), raw_payload = $2::jsonb WHERE id = $3", [transactionId, JSON.stringify(payload), intent.id]);
         await client.query("UPDATE payment_events SET status = 'credited', username = $1 WHERE gateway = 'sepay' AND provider_transaction_id = $2", [user.username, transactionId]);
-        const depositNotice = `Nạp thành công ${amount.toLocaleString('vi-VN')}đ vào ví của bạn.`;
-        await insertUserNotification(client, {
-            username: user.username,
-            title: 'Nạp tiền thành công',
-            contentHtml: `<p>${escapeHtml(depositNotice)}</p>`,
-            contentText: depositNotice,
-            type: 'account',
-            targetUrl: '/user/deposit.html'
-        });
         await client.query('COMMIT');
-        tierCheck = { username: user.username, history: history.slice(0, -1) };
+        const parsedHistory = creditResult.depositHistoryJson ? safeParseJSON(creditResult.depositHistoryJson, []) : [];
+        tierCheck = { username: user.username, history: parsedHistory.slice(0, -1) };
     } catch (error) {
         try { await client.query('ROLLBACK'); } catch (rollbackError) { console.error('Payment rollback failed:', rollbackError.message); }
         throw error;
@@ -11958,6 +14033,28 @@ async function handleSePayWebhook(req, res) {
                 "UPDATE orders SET status = $1, paid_at = CASE WHEN $1 = 'paid' THEN NOW() ELSE paid_at END, paid_amount = $2, transaction_id = $3, sepay_transaction_id = $3, note = $4 WHERE order_code = $5",
                 [status, received, transactionId, note, order.order_code]
             );
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode: order.order_code,
+                nextLifecycleStatus: status === 'paid' ? 'PAID' : 'PENDING_PAYMENT',
+                nextLegacyStatus: status,
+                paidAmount: received,
+                paymentStatus: status === 'paid' ? 'paid' : 'partial',
+                paymentReference: transactionId,
+                systemNote: note,
+                actorType: 'gateway',
+                actorId: 'sepay',
+                reason: `SePay webhook ghi nhận ${received}đ`
+            });
+            await recordPaymentTransactionTx(client, {
+                gateway: 'sepay',
+                providerTransactionId: transactionId,
+                orderCode: order.order_code,
+                username: order.customer_username || null,
+                amount,
+                status: status === 'paid' ? 'credited' : 'partial',
+                idempotencyKey: `payment:sepay:order:${transactionId}`,
+                rawPayload: data
+            });
             await client.query("UPDATE payment_events SET status = 'credited', username = $1 WHERE gateway = 'sepay' AND provider_transaction_id = $2", [order.customer_username || null, transactionId]);
             if (status === 'paid' && order.customer_username) {
                 await recordAffiliateCommission(client, {
@@ -12287,45 +14384,31 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
-            const { rows: userRows } = await client.query(
-                'SELECT username, full_name, balance, deposit_history FROM users WHERE LOWER(username) = LOWER($1) FOR UPDATE',
-                [targetUsername]
-            );
-            if (userRows.length === 0) {
-                await client.query('ROLLBACK');
-                return res.status(404).json({ success: false, error: 'Không tìm thấy user: ' + targetUsername });
-            }
-
-            const dbUser = userRows[0];
-            const oldBalance = Number(dbUser.balance);
-            if (!Number.isSafeInteger(oldBalance) || oldBalance < 0) {
-                await client.query('ROLLBACK');
-                return res.status(409).json({ success: false, error: 'Số dư hiện tại không hợp lệ; chưa thực hiện điều chỉnh.' });
-            }
-            const newBalance = oldBalance + addAmount;
-            if (!Number.isSafeInteger(newBalance)) {
-                await client.query('ROLLBACK');
-                return res.status(409).json({ success: false, error: 'Số dư sau điều chỉnh vượt giới hạn an toàn; chưa thực hiện điều chỉnh.' });
-            }
-
-            const depositHistory = safeParseJSON(dbUser.deposit_history);
-            if (!Array.isArray(depositHistory)) {
-                throw new Error('Lịch sử nạp tiền không hợp lệ; từ chối điều chỉnh số dư.');
-            }
-            depositHistory.push({
+            const creditTxId = `ADMIN_${crypto.randomUUID()}`;
+            const creditResult = await creditUserWalletTx(client, {
+                username: targetUsername,
                 amount: addAmount,
+                txType: 'credit',
                 method: 'admin_manual',
                 content: adjustmentNote || 'Admin cộng tiền thủ công',
-                transactionId: `ADMIN_${crypto.randomUUID()}`,
-                at: new Date().toISOString(),
-                addedBy: req.admin.username,
-                ip: getClientIp(req)
+                transactionId: creditTxId,
+                idempotencyKey: `admin_credit:${creditTxId}`,
+                referenceType: 'admin_manual',
+                referenceId: creditTxId,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                metadata: { note: adjustmentNote },
+                notifyPrivateUser: true,
+                notificationTitle: 'Cập nhật số dư ví',
+                notificationText: `Ví của bạn vừa được cộng ${addAmount.toLocaleString('vi-VN')}đ.`,
+                notificationTargetUrl: '/user/deposit.html',
+                notificationEventType: 'admin_add_balance',
+                appendDepositHistory: true
             });
-
-            await client.query(
-                'UPDATE users SET balance = $1, deposit_history = $2 WHERE username = $3',
-                [newBalance, JSON.stringify(depositHistory), dbUser.username]
-            );
+            const oldBalance = creditResult.balanceBefore;
+            const newBalance = creditResult.balanceAfter;
+            const depositHistory = creditResult.depositHistoryJson ? safeParseJSON(creditResult.depositHistoryJson, []) : [];
 
             await recordAdminActivity(
                 client,
@@ -12333,7 +14416,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
                 getClientIp(req),
                 'wallet_manual_credit',
                 'user',
-                dbUser.username,
+                creditResult.username,
                 { amount: addAmount, previousBalance: oldBalance, resultingBalance: newBalance }
             );
 
@@ -12347,7 +14430,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
             res.json({
                 success: true,
                 message: `Đã cộng ${addAmount.toLocaleString('vi-VN')}đ cho ${targetUsername}`,
-                data: { username: dbUser.username, fullName: dbUser.full_name, oldBalance, newBalance, addedAmount: addAmount }
+                data: { username: creditResult.username, fullName: creditResult.fullName, oldBalance, newBalance, addedAmount: addAmount }
             });
         } catch (txErr) {
             await client.query('ROLLBACK');
@@ -12367,11 +14450,12 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
 
 app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distributedRegistrationEmailLimiter, async (req, res) => {
     try {
-        const { email } = req.body || {};
+        const { email, lang: requestedLang } = req.body || {};
         if (!email || !isValidEmail(email)) {
             return res.status(400).json({ success: false, error: 'Email không hợp lệ' });
         }
         const emailKey = email.trim().toLowerCase();
+        const emailLang = requestedLang === 'en' ? 'en' : 'vi';
 
         const { rows: dup } = await pool.query(
             'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1)',
@@ -12388,7 +14472,6 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
         }
 
         const otp = generateOtp();
-        const expiresAt = Date.now() + OTP_TTL_MS;
         let otpHash;
         try {
             otpHash = hashRegistrationOtp(emailKey, otp);
@@ -12396,24 +14479,28 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             console.error('Registration OTP configuration error:', error.message);
             return res.status(503).json({ success: false, error: 'Dịch vụ xác thực đăng ký chưa được cấu hình an toàn.' });
         }
+
+        const requestLocation = await resolveRequestLocation(req, emailLang);
+        const otpEmail = emailTemplates.otpSecurityCode({
+            otp,
+            location: requestLocation,
+            ttlMinutes: Math.max(1, Math.round(OTP_TTL_MS / 60000)),
+            lang: emailLang
+        });
+
         registerOtpStore.set(emailKey, {
-            otpHash, expiresAt, lastSentAt: Date.now(), attempts: 0
+            otpHash, expiresAt: Date.now() + OTP_TTL_MS, lastSentAt: Date.now(), attempts: 0
         });
 
         const mailSent = await sendEmailImmediate(
             emailKey,
-            '[TYONCAOMMO.VN] Mã xác minh đăng ký tài khoản của bạn',
-            `<div style="font-family:sans-serif;padding:40px 20px;background:#f6f8fa;">
-                <div style="max-width:600px;margin:0 auto;background:#fff;padding:32px;border-radius:8px;">
-                    <h2 style="color:#24292f;margin:0 0 16px;">[TYONCAOMMO.VN] Vui lòng xác minh đăng ký</h2>
-                    <p style="color:#24292f;font-size:14px;">Mã xác minh của bạn:</p>
-                    <div style="background:#f6f8fa;padding:24px;text-align:center;border-radius:6px;margin:24px 0;">
-                        <div style="font-family:monospace;font-size:42px;font-weight:700;color:#0969da;letter-spacing:6px;">${otp}</div>
-                    </div>
-                    <p style="color:#57606a;font-size:14px;">Mã có hiệu lực trong <strong>5 phút</strong>.</p>
-                </div>
-            </div>`,
-                    'otp'
+            otpEmail.subject,
+            otpEmail.html,
+            'otp',
+            {
+                text: otpEmail.text,
+                logSubject: otpEmail.logSubject
+            }
         );
 
         if (!mailSent) {
@@ -15026,17 +17113,16 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
             error.statusCode = 503;
             throw error;
         }
-        const { rows: updatedUsers } = await client.query(
-            `UPDATE public.users SET balance = balance - $1
-             WHERE LOWER(username) = LOWER($2) AND balance >= $1
-             RETURNING balance`,
-            [amount, user.username]
-        );
-        if (!updatedUsers.length) {
-            const error = new Error('Số dư ví không đủ.');
-            error.statusCode = 400;
-            throw error;
-        }
+        const debitResult = await debitUserWalletTx(client, {
+            username: user.username,
+            amount,
+            idempotencyKey: `debit:automxh:${user.username}:${idempotencyKey || crypto.randomUUID()}`,
+            referenceType: 'automxh',
+            referenceId: String(idempotencyKey || ''),
+            description: `Đặt đơn API AutoMXH: ${variant.product_name} — ${variant.variant_name}`,
+            actorType: 'api',
+            actorId: user.username
+        });
         const { rows: inserted } = await client.query(
             `INSERT INTO public.automxh_api_orders
                 (username, product_id, variant_id, product_name, variant_name,
@@ -15064,6 +17150,31 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
             'UPDATE public.users SET purchase_history = $1 WHERE LOWER(username) = LOWER($2)',
             [JSON.stringify(purchaseHistory), user.username]
         );
+        const axOrderCode = `AX-${inserted[0].id}`;
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode: axOrderCode,
+            externalReference: axOrderCode,
+            showExternalReference: true,
+            source: 'automxh',
+            category: 'Auto MXH',
+            fulfillmentMode: 'auto_api',
+            customerUsername: user.username,
+            customerName: user.username,
+            productId: String(productId),
+            planCode: String(variantId),
+            planName: `${variant.product_name} — ${variant.variant_name}`,
+            amount,
+            paidAmount: amount,
+            lifecycleStatus: 'PAID',
+            legacyStatus: 'pending',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            idempotencyKey: idempotencyKey || null,
+            targetUrl: link,
+            createdAt: inserted[0].created_at,
+            actorType: 'api',
+            actorId: user.username
+        });
         await recordAffiliateCommission(client, {
             buyerUsername: user.username,
             sourceOrderId: `automxh-api:${inserted[0].id}`,
@@ -15096,6 +17207,8 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
             success: true,
             data: {
                 order_id: String(inserted[0].id),
+                order_number: Number(unifiedOrder.order_number) || null,
+                internal_id: unifiedOrder.internal_id,
                 product_id: productId,
                 variant_id: variantId,
                 product_name: variant.product_name,
@@ -15103,7 +17216,7 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
                 charge_vnd: amount,
                 status: inserted[0].status,
                 created_at: inserted[0].created_at,
-                balance_vnd: Number(updatedUsers[0].balance)
+                balance_vnd: debitResult.balanceAfter
             }
         });
     } catch (error) {
@@ -15423,35 +17536,23 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
                 error.statusCode = 409;
                 throw error;
             }
-            const { rows: users } = await client.query(
-                `SELECT username, balance, deposit_history
-                 FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE`,
-                [order.username]
-            );
-            const user = users[0];
-            if (!user) {
-                const error = new Error('Không tìm thấy tài khoản để hoàn tiền.');
-                error.statusCode = 404;
-                throw error;
-            }
-            const depositHistory = user.deposit_history == null
-                ? []
-                : safeParseJSON(user.deposit_history, null);
-            if (!Array.isArray(depositHistory)) throw new Error('Lịch sử ví không hợp lệ.');
-            depositHistory.push({
+            await creditUserWalletTx(client, {
+                username: order.username,
                 amount: Number(order.amount),
+                txType: 'refund',
                 method: 'refund_automxh_api',
                 content: `Hoàn đơn AutoMXH #${order.id}`,
                 transactionId: `AUTOMXH_REFUND_${order.id}`,
-                at: new Date().toISOString(),
-                addedBy: req.admin.username
+                idempotencyKey: `refund:automxh:${order.id}`,
+                referenceType: 'automxh',
+                referenceId: `AX-${order.id}`,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                ipAddress: getClientIp(req),
+                notifyPrivateUser: false,
+                notificationEventType: 'refund_credit',
+                appendDepositHistory: true
             });
-            await client.query(
-                `UPDATE public.users
-                 SET balance = balance + $1, deposit_history = $2
-                 WHERE LOWER(username) = LOWER($3)`,
-                [Number(order.amount), JSON.stringify(depositHistory), user.username]
-            );
             await client.query(
                 `UPDATE public.affiliate_commissions SET status = 'void'
                  WHERE source_order_id = $1 AND category = 'automxh' AND status <> 'void'`,
@@ -15469,6 +17570,15 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
                        reviewed_by, created_at, updated_at, completed_at`,
             [nextStatus, note, req.admin.username, orderId]
         );
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: `AX-${order.id}`,
+            nextLifecycleStatus: nextStatus === 'rejected' ? 'REFUNDED' : mapLegacyToLifecycleStatus(nextStatus),
+            nextLegacyStatus: nextStatus === 'rejected' ? 'refunded' : nextStatus,
+            adminNote: note,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: note || `Admin cập nhật đơn AutoMXH sang ${nextStatus}`
+        });
         const statusMessage = nextStatus === 'processing'
             ? 'Đơn dịch vụ của bạn đang được admin xử lý.'
             : nextStatus === 'completed'
@@ -16289,7 +18399,7 @@ app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
                 previousLoginAt: dbUser.previous_login_at || null,
                 currentLoginAt: dbUser.last_login_at || req.session.created_at || null,
                 depositHistory: safeParseJSON(dbUser.deposit_history),
-                purchaseHistory: safeParseJSON(dbUser.purchase_history)
+                purchaseHistory: enrichUserPurchaseHistory(safeParseJSON(dbUser.purchase_history))
             }
         });
     } catch (err) {
@@ -16462,8 +18572,11 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             : now;
         const purchasedAt = now.toISOString();
         const purchaseId = crypto.randomBytes(16).toString('hex');
+        const orderCode = formatPurchaseDisplayCode('blue-tick', purchaseId);
         const newPurchase = {
             purchaseId,
+            orderCode,
+            source: 'blue-tick',
             productId: 'blue-tick',
             productName: 'Tick xanh tài khoản (30 ngày)',
             price,
@@ -16472,20 +18585,54 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
         };
         const updatedHistory = [...purchaseHistory, newPurchase];
 
-        const updated = await client.query(
+        const debitResult = await debitUserWalletTx(client, {
+            username: dbUser.username,
+            amount: price,
+            idempotencyKey: `debit:blue-tick:${purchaseId}`,
+            referenceType: 'blue-tick',
+            referenceId: orderCode,
+            description: 'Mua Tick xanh tài khoản (30 ngày)',
+            actorType: 'user',
+            actorId: dbUser.username
+        });
+
+        await client.query(
             `UPDATE users
-             SET balance = balance - $1,
-                 purchase_history = $2,
+             SET purchase_history = $1,
                  blue_tick_active = TRUE,
-                 blue_tick_activated_at = $3,
-                 blue_tick_expires_at = $4
-             WHERE LOWER(username) = LOWER($5)
-             RETURNING balance`,
-            [price, JSON.stringify(updatedHistory), activatedAt, expiresAt, dbUser.username]
+                 blue_tick_activated_at = $2,
+                 blue_tick_expires_at = $3
+             WHERE LOWER(username) = LOWER($4)`,
+            [JSON.stringify(updatedHistory), activatedAt, expiresAt, dbUser.username]
         );
-        if (!updated.rows.length) {
-            throw new Error('Không thể cập nhật giao dịch Tick xanh.');
-        }
+
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: orderCode,
+            showExternalReference: true,
+            source: 'blue-tick',
+            category: 'Tick xanh',
+            fulfillmentMode: 'instant',
+            customerUsername: dbUser.username,
+            customerName: dbUser.username,
+            productId: 'blue-tick',
+            planCode: 'blue-tick',
+            planName: 'Tick xanh tài khoản (30 ngày)',
+            amount: price,
+            paidAmount: price,
+            lifecycleStatus: 'COMPLETED',
+            legacyStatus: 'completed',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            systemNote: 'Kích hoạt Tick xanh 30 ngày tức thì.',
+            metadata: { purchaseId, expiresAt: expiresAt.toISOString() },
+            paidAt: purchasedAt,
+            completedAt: purchasedAt,
+            createdAt: purchasedAt,
+            actorType: 'user',
+            actorId: dbUser.username,
+            providerName: 'blue-tick'
+        });
 
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
@@ -16498,13 +18645,17 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
         return res.json({
             success: true,
             data: {
-                balance: Number(updated.rows[0].balance),
+                balance: debitResult.balanceAfter,
                 active: true,
                 activatedAt,
                 expiresAt: expiresAt.toISOString(),
                 price,
                 firstPurchase,
-                nextPrice: BLUE_TICK_RENEWAL_PRICE
+                nextPrice: BLUE_TICK_RENEWAL_PRICE,
+                purchaseId,
+                orderCode,
+                orderNumber: Number(unifiedOrder.order_number) || null,
+                internalId: unifiedOrder.internal_id
             }
         });
     } catch (error) {
@@ -17923,8 +20074,23 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
 
         const now = new Date().toISOString();
         const purchaseId = crypto.randomBytes(16).toString('hex');
+        const orderCode = formatPurchaseDisplayCode('tyon-shop', purchaseId);
+
+        const debitResult = await debitUserWalletTx(client, {
+            username: dbUser.username,
+            amount: numericPrice,
+            idempotencyKey: `debit:tyon-shop:${purchaseId}`,
+            referenceType: 'tyon-shop',
+            referenceId: orderCode,
+            description: `Mua sản phẩm TyonCao Shop: ${productName}`,
+            actorType: 'user',
+            actorId: dbUser.username,
+            metadata: { productId }
+        });
+
         const newPurchase = {
             purchaseId,
+            orderCode,
             source: 'tyon-shop',
             productId,
             productName,
@@ -17933,19 +20099,41 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
         };
         const updatedHistory = [...purchaseHistory, newPurchase];
 
-        const { rows: updatedUsers } = await client.query(
+        await client.query(
             `UPDATE users
-             SET balance = balance - $1, purchase_history = $2
-             WHERE LOWER(username) = LOWER($3) AND balance >= $1
-             RETURNING balance`,
-            [numericPrice, JSON.stringify(updatedHistory), dbUser.username]
+             SET purchase_history = $1
+             WHERE LOWER(username) = LOWER($2)`,
+            [JSON.stringify(updatedHistory), dbUser.username]
         );
 
-        if (!updatedUsers.length) {
-            await client.query('ROLLBACK');
-            transactionOpen = false;
-            return res.status(400).json({ success: false, error: 'Số dư không đủ để thanh toán' });
-        }
+        const unifiedOrder = await createUnifiedOrderTx(client, {
+            orderCode,
+            externalReference: orderCode,
+            showExternalReference: true,
+            source: 'tyon-shop',
+            category: 'TyonCao Shop',
+            fulfillmentMode: 'instant',
+            customerUsername: dbUser.username,
+            customerName: dbUser.full_name || dbUser.username,
+            productId,
+            planCode: `tyon-shop-${productId}`,
+            planName: productName,
+            quantity: 1,
+            amount: numericPrice,
+            paidAmount: numericPrice,
+            lifecycleStatus: 'COMPLETED',
+            legacyStatus: 'completed',
+            paymentMethod: 'wallet',
+            paymentReference: debitResult.walletTransactionId,
+            systemNote: 'Thanh toán ví thành công · cấp quyền tải xuống tức thì.',
+            metadata: { purchaseId, instantDelivery: true },
+            paidAt: now,
+            completedAt: now,
+            createdAt: now,
+            actorType: 'user',
+            actorId: dbUser.username,
+            providerName: 'tyon-shop'
+        });
 
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
@@ -17955,13 +20143,17 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
         });
         await client.query('COMMIT');
         transactionOpen = false;
-        const newBalance = Number(updatedUsers[0].balance);
+        const newBalance = debitResult.balanceAfter;
 
         return res.json({
             success: true,
             message: 'Thanh toán thành công',
             newBalance,
             purchaseId,
+            orderCode,
+            orderNumber: Number(unifiedOrder.order_number) || null,
+            internalId: unifiedOrder.internal_id,
+            externalReference: orderCode,
             productId: Number(productId),
             purchasedAt: now
         });
@@ -17975,6 +20167,7 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
             }
         }
         if (isAffiliateSchemaError(err)) return affiliateMigrationResponse(res);
+        if (err && err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
         console.error('Buy product error:', err);
         if (err.code === '23514') {
             return res.status(400).json({ success: false, error: 'Số dư không đủ (ràng buộc dữ liệu)' });
@@ -18852,34 +21045,35 @@ app.post('/api/admin/video-tasks/review', requireAdminToken, async (req, res) =>
             if (!Number.isSafeInteger(amount) || amount <= 0) {
                 throw new Error('Số tiền thưởng của video không hợp lệ.');
             }
-            const { rows: userRows } = await client.query(
-                "SELECT username, balance, deposit_history FROM public.users WHERE LOWER(username) = LOWER($1) FOR UPDATE",
-                [task.username]
-            );
-            if (!userRows.length) {
-                await client.query('ROLLBACK');
-                transactionOpen = false;
-                return res.status(409).json({
-                    success: false,
-                    error: 'Không tìm thấy tài khoản thành viên; video chưa được duyệt và chưa cộng thưởng.'
+            try {
+                user = await creditUserWalletTx(client, {
+                    username: task.username,
+                    amount,
+                    txType: 'credit',
+                    method: 'event_video',
+                    content: `Thưởng Video Event #${taskId}`,
+                    transactionId: `VIDEO_${taskId}`,
+                    idempotencyKey: `video_task:${taskId}`,
+                    referenceType: 'video_task',
+                    referenceId: String(taskId),
+                    actorType: 'admin',
+                    actorId: req.admin.username,
+                    ipAddress: getClientIp(req),
+                    notifyPrivateUser: false,
+                    notificationEventType: 'video_reward',
+                    appendDepositHistory: true
                 });
+            } catch (creditErr) {
+                if (creditErr.statusCode === 404) {
+                    await client.query('ROLLBACK');
+                    transactionOpen = false;
+                    return res.status(409).json({
+                        success: false,
+                        error: 'Không tìm thấy tài khoản thành viên; video chưa được duyệt và chưa cộng thưởng.'
+                    });
+                }
+                throw creditErr;
             }
-            user = userRows[0];
-            const depositHistory = safeParseJSON(user.deposit_history);
-            if (!Array.isArray(depositHistory)) throw new Error('Lịch sử ví thành viên không hợp lệ.');
-            depositHistory.push({
-                amount,
-                method: 'event_video',
-                content: `Thưởng Video Event #${taskId}`,
-                transactionId: `VIDEO_${taskId}`,
-                at: new Date().toISOString(),
-                addedBy: req.admin.username
-            });
-            await client.query(
-                `UPDATE public.users SET balance = balance + $1, deposit_history = $2
-                 WHERE LOWER(username) = LOWER($3)`,
-                [amount, JSON.stringify(depositHistory), user.username]
-            );
         }
 
         const nextStatus = action === 'approve' ? 'approved' : 'rejected';
@@ -20077,7 +22271,15 @@ function startBackgroundJobs() {
                     WHERE expires_at < NOW() - INTERVAL '5 minutes'
                 `);
             }).catch(err => console.error('Lỗi cleanup sessions:', err.message));
-        }, 10 * 60 * 1000)
+        }, 10 * 60 * 1000),
+        setInterval(() => {
+            runWithDistributedJobLock('unified-outbox-worker', () => processPendingOutboxEvents(25))
+                .catch(err => console.error('Outbox worker error:', err.message));
+        }, 15000),
+        setInterval(() => {
+            runWithDistributedJobLock('unified-order-reconcile', reconcileUnifiedOrdersSync)
+                .catch(err => console.error('Order reconcile error:', err.message));
+        }, 5 * 60 * 1000)
     );
     backgroundJobTimeouts.push(setTimeout(() => {
         runWithDistributedJobLock('band-enforcement', checkAndExecuteBands)
@@ -21955,6 +24157,7 @@ async function startServer() {
     await initForumTables();
     await initFindJobTables();
     await initNotificationTables();
+    await initUnifiedCommerceTables();
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
