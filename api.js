@@ -1159,20 +1159,41 @@ function hashSessionToken(token) {
     return crypto.createHash('sha256').update(String(token), 'utf8').digest('hex');
 }
 
-function hashRegistrationOtp(email, otp) {
+function registrationOtpSecretConfigurationState() {
     const secret = String(process.env.OTP_HASH_SECRET || '').trim();
-    if (Buffer.byteLength(secret, 'utf8') < 32) {
-        throw new Error('OTP_HASH_SECRET must contain at least 32 bytes.');
+    if (!secret) return 'missing';
+    if (Buffer.byteLength(secret, 'utf8') < 32 || isPlaceholderSecret(secret) ||
+        secret === String(JWT_SECRET || '').trim()) return 'invalid';
+    return 'ready';
+}
+
+function getRegistrationOtpSecret() {
+    const secret = String(process.env.OTP_HASH_SECRET || '').trim();
+    if (registrationOtpSecretConfigurationState() !== 'ready') {
+        const error = new Error('Registration OTP provider is not configured.');
+        error.code = 'OTP_PROVIDER_NOT_CONFIGURED';
+        throw error;
     }
-    if (isPlaceholderSecret(secret)) {
-        throw new Error('OTP_HASH_SECRET must not contain a template or placeholder value.');
-    }
+    return secret;
+}
+
+function hashRegistrationOtp(email, otp) {
+    const secret = getRegistrationOtpSecret();
     const normalizedEmail = String(email || '').trim().toLowerCase();
     const normalizedOtp = String(otp || '').trim();
     return crypto.createHmac('sha256', secret)
+        .update('registration-otp\0', 'utf8')
         .update(normalizedEmail, 'utf8')
         .update('\0', 'utf8')
         .update(normalizedOtp, 'utf8')
+        .digest('hex');
+}
+
+function hashRegistrationEmail(email) {
+    const secret = getRegistrationOtpSecret();
+    return crypto.createHmac('sha256', secret)
+        .update('registration-email\0', 'utf8')
+        .update(String(email || '').trim().toLowerCase(), 'utf8')
         .digest('hex');
 }
 
@@ -3711,6 +3732,15 @@ const SHOP_GOOGLE_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const REGISTRATION_AUTH_HEALTH = {
+    state: 'INITIALIZING',
+    checkedAt: null,
+    checks: {},
+    errorCodes: []
+};
+let registrationOtpStorageInitializationErrorCode = null;
+let registrationOtpEmailDeliveryVerified = false;
+let registrationOtpEmailDeliveryFailureObserved = false;
 const REGISTRATION_ACCOUNT_LIMIT = 5;
 const REGISTRATION_IP_LOCK_MESSAGE = 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.';
 const PASSWORD_RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
@@ -4069,12 +4099,16 @@ async function findR2ProductObjectKey(productId) {
 const ADMIN_USERNAME = String(process.env.ADMIN_TK_TYONCAOMMO || process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD_TYONCAOMMO || process.env.ADMIN_PASSWORD;
 
-if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN || !JWT_SECRET) {
-    console.error('❌ LỖI BẢO MẬT: Thiếu ADMIN_TK_TYONCAOMMO / ADMIN_PASSWORD_TYONCAOMMO (hoặc ADMIN_USERNAME / ADMIN_PASSWORD cũ) / ADMIN_PIN / JWT_SECRET');
+if (!JWT_SECRET) {
+    console.error('[AUTH] initialization_failed code=AUTH_SECRET_MISSING');
+    process.exit(1);
+}
+if (!ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_PIN) {
+    console.error('❌ LỖI BẢO MẬT: Thiếu ADMIN_TK_TYONCAOMMO / ADMIN_PASSWORD_TYONCAOMMO (hoặc ADMIN_USERNAME / ADMIN_PASSWORD cũ) / ADMIN_PIN');
     process.exit(1);
 }
 if (Buffer.byteLength(String(JWT_SECRET), 'utf8') < 32 || isPlaceholderSecret(JWT_SECRET)) {
-    console.error('❌ LỖI BẢO MẬT: JWT_SECRET phải là giá trị ngẫu nhiên riêng, tối thiểu 32 byte; không dùng placeholder trong .env.example.');
+    console.error('[AUTH] initialization_failed code=AUTH_SECRET_INVALID');
     process.exit(1);
 }
 
@@ -4304,16 +4338,18 @@ async function writeStorage(data, { strictGist = false } = {}) {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 const telegramOtpStore = new Map();
-const registerOtpStore = new Map();
 const passwordResetTokens = new Map();
+
+const registrationOtpCleanupInterval = setInterval(() => {
+    pool.query('DELETE FROM public.registration_otps WHERE expires_at <= NOW()')
+        .catch(error => console.error('[AUTH] registration_otp_cleanup_failed code=' + (error.code || error.name || 'UNKNOWN')));
+}, 5 * 60 * 1000);
+registrationOtpCleanupInterval.unref();
 
 setInterval(() => {
     const now = Date.now();
     for (const [k, v] of telegramOtpStore.entries()) {
         if (now > v.expiresAt) telegramOtpStore.delete(k);
-    }
-    for (const [k, v] of registerOtpStore.entries()) {
-        if (now > v.expiresAt) registerOtpStore.delete(k);
     }
     for (const [k, v] of passwordResetTokens.entries()) {
         if (now > v.expiresAt) passwordResetTokens.delete(k);
@@ -5510,6 +5546,274 @@ async function reverseEmployeeCommissionForOrder(client, orderCode, actor) {
         employeeTelegramId: employeeRows[0] ? String(employeeRows[0].telegram_id) : null,
         amount: Number(commission.amount)
     };
+}
+
+async function initRegistrationOtpStorage() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.registration_otps (
+            email_hash CHAR(64) PRIMARY KEY,
+            otp_hash CHAR(64) NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            last_sent_at TIMESTAMPTZ NOT NULL,
+            attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0 AND attempts <= 5),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CHECK (email_hash ~ '^[a-f0-9]{64}$'),
+            CHECK (otp_hash ~ '^[a-f0-9]{64}$')
+        )
+    `);
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS registration_otps_expiration_idx
+        ON public.registration_otps (expires_at)
+    `);
+    await pool.query('DELETE FROM public.registration_otps WHERE expires_at <= NOW()');
+}
+
+async function reserveRegistrationOtp(emailHash, otpHash) {
+    const client = await pool.connect();
+    let transactionOpen = false;
+    try {
+        await client.query('BEGIN');
+        transactionOpen = true;
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [emailHash]);
+        const { rows } = await client.query(
+            `SELECT last_sent_at
+             FROM public.registration_otps
+             WHERE email_hash = $1
+             FOR UPDATE`,
+            [emailHash]
+        );
+        if (rows.length) {
+            const elapsedMs = Date.now() - new Date(rows[0].last_sent_at).getTime();
+            if (elapsedMs < OTP_RESEND_COOLDOWN_MS) {
+                await client.query('COMMIT');
+                transactionOpen = false;
+                return { waitSeconds: Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000)) };
+            }
+        }
+        await client.query(
+            `INSERT INTO public.registration_otps
+                (email_hash, otp_hash, expires_at, last_sent_at, attempts, created_at)
+             VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 millisecond'), NOW(), 0, NOW())
+             ON CONFLICT (email_hash) DO UPDATE SET
+                otp_hash = EXCLUDED.otp_hash,
+                expires_at = EXCLUDED.expires_at,
+                last_sent_at = EXCLUDED.last_sent_at,
+                attempts = 0,
+                created_at = NOW()`,
+            [emailHash, otpHash, OTP_TTL_MS]
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        return { waitSeconds: 0 };
+    } catch (error) {
+        if (transactionOpen) {
+            try { await client.query('ROLLBACK'); } catch (_) { /* Preserve the original error. */ }
+        }
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
+async function deleteRegistrationOtp(emailHash, otpHash) {
+    await pool.query(
+        'DELETE FROM public.registration_otps WHERE email_hash = $1 AND otp_hash = $2',
+        [emailHash, otpHash]
+    );
+}
+
+function markRegistrationAuthDegraded(code, checkName) {
+    if (checkName) {
+        const currentState = REGISTRATION_AUTH_HEALTH.checks[checkName];
+        if (!currentState || currentState === 'checking' || currentState === 'ready') {
+            REGISTRATION_AUTH_HEALTH.checks[checkName] = 'error';
+        }
+    }
+    REGISTRATION_AUTH_HEALTH.state = 'DEGRADED';
+    REGISTRATION_AUTH_HEALTH.checkedAt = new Date().toISOString();
+    REGISTRATION_AUTH_HEALTH.errorCodes = Array.from(new Set([
+        ...REGISTRATION_AUTH_HEALTH.errorCodes,
+        code
+    ]));
+}
+
+function updateRegistrationAuthReadiness() {
+    const checks = Object.values(REGISTRATION_AUTH_HEALTH.checks);
+    if (REGISTRATION_AUTH_HEALTH.errorCodes.length > 0) {
+        REGISTRATION_AUTH_HEALTH.state = 'DEGRADED';
+    } else if (checks.length > 0 && checks.every(check => check === 'ready')) {
+        REGISTRATION_AUTH_HEALTH.state = 'READY';
+    } else {
+        REGISTRATION_AUTH_HEALTH.state = 'DEGRADED';
+    }
+    REGISTRATION_AUTH_HEALTH.checkedAt = new Date().toISOString();
+}
+
+function isDatabaseUnavailableError(error) {
+    const code = String(error && error.code || '').toUpperCase();
+    return /^(?:08|53|57P0)/.test(code) ||
+        /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)$/.test(code);
+}
+
+function withAuthenticationProbeTimeout(promise, timeoutMs = 8000) {
+    let timer;
+    return Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Authentication dependency probe timed out.')), timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
+async function initializeRegistrationAuthService() {
+    REGISTRATION_AUTH_HEALTH.state = 'INITIALIZING';
+    console.info('[AUTH] registration_auth_state=INITIALIZING');
+    REGISTRATION_AUTH_HEALTH.checkedAt = null;
+    REGISTRATION_AUTH_HEALTH.checks = {
+        tokenSession: 'checking',
+        passwordHashing: 'checking',
+        database: 'checking',
+        otpStore: 'checking',
+        otpProvider: 'checking',
+        emailProvider: 'checking'
+    };
+    REGISTRATION_AUTH_HEALTH.errorCodes = [];
+
+    if (registrationOtpStorageInitializationErrorCode) {
+        try {
+            await initRegistrationOtpStorage();
+            registrationOtpStorageInitializationErrorCode = null;
+        } catch (_) {
+            // Keep the structured initialization error recorded below.
+        }
+    }
+
+    try {
+        const jwtSecret = String(JWT_SECRET || '').trim();
+        if (!jwtSecret) {
+            markRegistrationAuthDegraded('AUTH_SECRET_MISSING', 'tokenSession');
+        } else if (Buffer.byteLength(jwtSecret, 'utf8') < 32 || isPlaceholderSecret(jwtSecret)) {
+            markRegistrationAuthDegraded('AUTH_SECRET_INVALID', 'tokenSession');
+        } else {
+            const probeToken = jwt.sign({ purpose: 'registration-auth-self-test' }, jwtSecret, {
+                algorithm: 'HS256',
+                issuer: 'tyoncaommo-registration-auth',
+                audience: 'tyoncaommo-api',
+                expiresIn: 30
+            });
+            jwt.verify(probeToken, jwtSecret, {
+                algorithms: ['HS256'],
+                issuer: 'tyoncaommo-registration-auth',
+                audience: 'tyoncaommo-api'
+            });
+            const sessionProbe = crypto.randomBytes(32).toString('hex');
+            if (!/^[a-f0-9]{64}$/.test(hashSessionToken(sessionProbe))) throw new Error('Session-token self-test failed.');
+            REGISTRATION_AUTH_HEALTH.checks.tokenSession = 'ready';
+        }
+
+        const otpSecretState = registrationOtpSecretConfigurationState();
+        if (otpSecretState !== 'ready') {
+            REGISTRATION_AUTH_HEALTH.checks.otpProvider = otpSecretState === 'missing'
+                ? 'missing_secret'
+                : 'invalid_secret';
+            markRegistrationAuthDegraded('OTP_PROVIDER_NOT_CONFIGURED', 'otpProvider');
+        } else {
+            try {
+                getRegistrationOtpSecret();
+                const otpProbe = hashRegistrationOtp('registration-self-test@example.invalid', '000000');
+                if (!/^[a-f0-9]{64}$/.test(otpProbe)) throw new Error('OTP hash self-test failed.');
+                REGISTRATION_AUTH_HEALTH.checks.otpProvider = 'ready';
+            } catch (_) {
+                markRegistrationAuthDegraded('OTP_PROVIDER_NOT_CONFIGURED', 'otpProvider');
+            }
+        }
+
+        try {
+            const probePassword = `auth-self-test-${crypto.randomBytes(16).toString('hex')}`;
+            const passwordHash = await bcrypt.hash(probePassword, BCRYPT_ROUNDS);
+            if (!await bcrypt.compare(probePassword, passwordHash)) throw new Error('Password hash self-test failed.');
+            REGISTRATION_AUTH_HEALTH.checks.passwordHashing = 'ready';
+        } catch (_) {
+            markRegistrationAuthDegraded('PASSWORD_HASHING_UNAVAILABLE', 'passwordHashing');
+        }
+
+        try {
+            await withAuthenticationProbeTimeout(Promise.all([
+                pool.query('SELECT 1'),
+                pool.query('SELECT 1 FROM public.users LIMIT 0'),
+                pool.query('SELECT 1 FROM public.sessions LIMIT 0')
+            ]));
+            REGISTRATION_AUTH_HEALTH.checks.database = 'ready';
+        } catch (_) {
+            markRegistrationAuthDegraded('DATABASE_UNAVAILABLE', 'database');
+        }
+
+        if (registrationOtpStorageInitializationErrorCode) {
+            markRegistrationAuthDegraded(registrationOtpStorageInitializationErrorCode, 'otpStore');
+        } else {
+            try {
+                await withAuthenticationProbeTimeout(pool.query('SELECT 1 FROM public.registration_otps LIMIT 0'));
+                REGISTRATION_AUTH_HEALTH.checks.otpStore = 'ready';
+            } catch (_) {
+                markRegistrationAuthDegraded('AUTH_INITIALIZATION_FAILED', 'otpStore');
+            }
+        }
+
+        const senderAddress = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_ADDRESS || 'security@tyoncaommo.vn');
+        const gmailCredentialsPresent = Boolean(
+            String(process.env.GMAIL_CLIENT_ID || '').trim() &&
+            String(process.env.GMAIL_CLIENT_SECRET || '').trim() &&
+            String(process.env.GMAIL_REFRESH_TOKEN || '').trim()
+        );
+        if (!gmailCredentialsPresent) {
+            REGISTRATION_AUTH_HEALTH.checks.emailProvider = 'missing_oauth_credentials';
+            markRegistrationAuthDegraded('EMAIL_PROVIDER_UNAVAILABLE', 'emailProvider');
+        } else if (!isValidEmail(senderAddress)) {
+            REGISTRATION_AUTH_HEALTH.checks.emailProvider = 'invalid_sender_address';
+            markRegistrationAuthDegraded('EMAIL_PROVIDER_UNAVAILABLE', 'emailProvider');
+        } else {
+            let providerFailureState = 'oauth_refresh_failed';
+            try {
+                const { token } = await withAuthenticationProbeTimeout(gmailOAuth2Client.getAccessToken());
+                if (!token || typeof gmailOAuth2Client.getTokenInfo !== 'function') {
+                    throw new Error('Gmail OAuth token validation is unavailable.');
+                }
+                const tokenInfo = await withAuthenticationProbeTimeout(gmailOAuth2Client.getTokenInfo(token));
+                const scopes = new Set(Array.isArray(tokenInfo.scopes) ? tokenInfo.scopes : []);
+                const canSendMail = [
+                    'https://www.googleapis.com/auth/gmail.send',
+                    'https://www.googleapis.com/auth/gmail.compose',
+                    'https://www.googleapis.com/auth/gmail.modify',
+                    'https://mail.google.com/'
+                ].some(scope => scopes.has(scope));
+                if (!canSendMail) {
+                    providerFailureState = 'missing_send_scope';
+                    throw new Error('Gmail OAuth token is missing a permitted send scope.');
+                }
+                if (registrationOtpEmailDeliveryFailureObserved) {
+                    markRegistrationAuthDegraded('EMAIL_PROVIDER_UNAVAILABLE', 'emailProvider');
+                } else {
+                    REGISTRATION_AUTH_HEALTH.checks.emailProvider = registrationOtpEmailDeliveryVerified
+                        ? 'ready'
+                        : 'delivery_unverified';
+                }
+            } catch (_) {
+                REGISTRATION_AUTH_HEALTH.checks.emailProvider = providerFailureState;
+                markRegistrationAuthDegraded('EMAIL_PROVIDER_UNAVAILABLE', 'emailProvider');
+            }
+        }
+
+        updateRegistrationAuthReadiness();
+    } catch (_) {
+        REGISTRATION_AUTH_HEALTH.state = 'ERROR';
+        REGISTRATION_AUTH_HEALTH.checkedAt = new Date().toISOString();
+        REGISTRATION_AUTH_HEALTH.errorCodes = ['AUTH_INITIALIZATION_FAILED'];
+        console.error('[AUTH] registration_auth_initialization_failed code=AUTH_INITIALIZATION_FAILED');
+    }
+
+    console.info(`[AUTH] registration_auth_state=${REGISTRATION_AUTH_HEALTH.state} ` +
+        `errorCodes=${REGISTRATION_AUTH_HEALTH.errorCodes.join(',') || 'none'}`);
+    return REGISTRATION_AUTH_HEALTH;
 }
 
 async function initRegistrationIpLimits() {
@@ -8700,32 +9004,52 @@ const emailTemplates = {
     forgotPassword: (fullName, resetUrl, token) => `
 <!DOCTYPE html>
 <html lang="vi">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Đặt lại mật khẩu</title></head>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Đặt lại mật khẩu - TYONCAOMMO.VN</title>
+</head>
 <body style="margin:0;padding:0;background:#f4f7fb;font-family:Arial,Helvetica,sans-serif;color:#14213d;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f7fb;padding:36px 12px;">
-    <tr><td align="center">
-      <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="width:100%;max-width:560px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
-        <tr><td style="padding:28px 24px;background:linear-gradient(120deg,#13234a,#2459de);color:#fff;">
-          <div style="font-size:11px;font-weight:700;letter-spacing:2px;text-transform:uppercase;">Password reset</div>
-          <h1 style="margin:8px 0 0;font-size:25px;line-height:1.25;">Đặt lại mật khẩu</h1>
-        </td></tr>
-        <tr><td style="padding:28px 24px 20px;font-size:14px;line-height:1.7;">
-          <p style="margin:0 0 12px;">Xin chào <strong>${escapeHtml(fullName || 'bạn')}</strong>,</p>
-          <p style="margin:0 0 18px;">Bạn vừa yêu cầu đặt lại mật khẩu cho tài khoản <strong>TYONCAOMMO.VN</strong>. Liên kết có hiệu lực trong 15 phút.</p>
-          <p style="margin:0 0 22px;"><a href="${escapeHtml(resetUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9px;background:#2563eb;color:#fff;text-decoration:none;font-weight:700;">Mở trang đặt lại mật khẩu</a></p>
-          <div style="padding:14px;border:1px solid #e2e8f0;border-radius:11px;background:#f8fafc;">
-            <div style="margin-bottom:7px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">LINK TRỰC TIẾP</div>
-            <a href="${escapeHtml(resetUrl)}" style="color:#2563eb;word-break:break-all;font-size:12px;">${escapeHtml(resetUrl)}</a>
-          </div>
-          <div style="margin-top:12px;padding:14px;border:1px solid #e2e8f0;border-radius:11px;background:#f8fafc;">
-            <div style="margin-bottom:7px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">TOKEN THỦ CÔNG</div>
-            <code style="font-size:13px;word-break:break-all;color:#14213d;">${escapeHtml(token)}</code>
-          </div>
-          <p style="margin:20px 0 0;color:#64748b;font-size:12px;">Nếu bạn không yêu cầu thao tác này, hãy bỏ qua email này.</p>
-        </td></tr>
-        <tr><td style="padding:18px 24px;border-top:1px solid #e2e8f0;text-align:center;color:#94a3b8;font-size:11px;">© ${new Date().getFullYear()} TYONCAOMMO.VN</td></tr>
-      </table>
-    </td></tr>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f4f7fb;padding:36px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;overflow:hidden;">
+          <tr>
+            <td style="padding:24px 28px;background-color:#193b93;background:linear-gradient(120deg,#13234a 0%,#2459de 100%);color:#ffffff;">
+              <div style="font-size:11px;font-weight:700;letter-spacing:2px;text-transform:uppercase;">PASSWORD RESET</div>
+              <h1 style="margin:8px 0 0;font-family:Arial,Helvetica,sans-serif;font-size:30px;font-weight:700;line-height:1.25;color:#ffffff;">Đặt lại mật khẩu</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.7;color:#14213d;">
+              <p style="margin:0 0 12px;">Xin chào <strong>${escapeHtml(fullName || 'bạn')}</strong>,</p>
+              <p style="margin:0 0 10px;">Bạn vừa yêu cầu đặt lại mật khẩu cho tài khoản TYONCAOMMO.VN.</p>
+              <p style="margin:0 0 20px;">Bấm nút bên dưới để mở trang đổi mật khẩu:</p>
+              <p style="margin:0 0 24px;">
+                <a href="${escapeHtml(resetUrl)}" style="display:inline-block;padding:14px 22px;border-radius:11px;background:#2563eb;color:#ffffff;text-decoration:none;font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;line-height:1.4;">Mở trang đặt lại mật khẩu</a>
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
+                <tr>
+                  <td style="padding:16px;">
+                    <div style="margin:0 0 8px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">LINK TRỰC TIẾP</div>
+                    <a href="${escapeHtml(resetUrl)}" style="color:#2563eb;font-size:12px;line-height:1.7;word-break:break-all;overflow-wrap:anywhere;text-decoration:underline;">${escapeHtml(resetUrl)}</a>
+                  </td>
+                </tr>
+              </table>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-top:14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
+                <tr>
+                  <td style="padding:16px;">
+                    <div style="margin:0 0 8px;color:#64748b;font-size:10px;font-weight:700;letter-spacing:1.5px;">TOKEN THỦ CÔNG</div>
+                    <code style="color:#14213d;font-family:Consolas,'Courier New',monospace;font-size:13px;line-height:1.7;word-break:break-all;overflow-wrap:anywhere;">${escapeHtml(token)}</code>
+                  </td>
+                </tr>
+              </table>
+              <p style="margin:20px 0 0;color:#64748b;font-size:12px;line-height:1.6;">Nếu bạn không yêu cầu thao tác này, hãy bỏ qua email này.</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
   </table>
 </body>
 </html>
@@ -17066,8 +17390,8 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
 app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distributedRegistrationEmailLimiter, async (req, res) => {
     try {
         const { email, lang: requestedLang } = req.body || {};
-        if (!email || !isValidEmail(email)) {
-            return res.status(400).json({ success: false, error: 'Email không hợp lệ' });
+        if (typeof email !== 'string' || email.length > 254 || !isValidEmail(email)) {
+            return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Email không hợp lệ' });
         }
         const emailKey = email.trim().toLowerCase();
         const configuredDefaultLang = String(process.env.OTP_EMAIL_DEFAULT_LANG || 'en').trim().toLowerCase();
@@ -17090,19 +17414,20 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             return res.status(400).json({ success: false, error: 'Email đã được đăng ký' });
         }
 
-        const existing = registerOtpStore.get(emailKey);
-        if (existing && existing.lastSentAt && Date.now() - existing.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
-            const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - existing.lastSentAt)) / 1000);
-            return res.status(429).json({ success: false, error: `Vui lòng chờ ${waitSec}s để gửi lại OTP` });
-        }
-
         const otp = generateOtp();
         let otpHash;
+        let emailHash;
         try {
             otpHash = hashRegistrationOtp(emailKey, otp);
+            emailHash = hashRegistrationEmail(emailKey);
         } catch (error) {
-            console.error('Registration OTP configuration error:', error.message);
-            return res.status(503).json({ success: false, error: 'Dịch vụ xác thực đăng ký chưa được cấu hình an toàn.' });
+            markRegistrationAuthDegraded('OTP_PROVIDER_NOT_CONFIGURED', 'otpProvider');
+            console.error('[AUTH] registration_otp_configuration_failed code=OTP_PROVIDER_NOT_CONFIGURED');
+            return res.status(503).json({
+                success: false,
+                code: 'OTP_PROVIDER_NOT_CONFIGURED',
+                error: 'Dịch vụ xác thực đăng ký chưa được cấu hình an toàn.'
+            });
         }
 
         const requestLocation = await resolveRequestLocation(req, emailLang);
@@ -17115,9 +17440,13 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             includeCodeInSubject: includeOtpInSubject
         });
 
-        registerOtpStore.set(emailKey, {
-            otpHash, expiresAt: Date.now() + OTP_TTL_MS, lastSentAt: Date.now(), attempts: 0
-        });
+        const reservation = await reserveRegistrationOtp(emailHash, otpHash);
+        if (reservation.waitSeconds > 0) {
+            return res.status(429).json({
+                success: false,
+                error: `Vui lòng chờ ${reservation.waitSeconds}s để gửi lại OTP`
+            });
+        }
 
         const mailSent = await sendEmailImmediate(
             emailKey,
@@ -17135,17 +17464,41 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
         );
 
         if (!mailSent) {
-            registerOtpStore.delete(emailKey);
+            registrationOtpEmailDeliveryFailureObserved = true;
+            await deleteRegistrationOtp(emailHash, otpHash).catch(error => {
+                console.error('[AUTH] failed_otp_reservation_cleanup code=' + (error.code || error.name || 'UNKNOWN'));
+            });
+            REGISTRATION_AUTH_HEALTH.state = 'DEGRADED';
+            REGISTRATION_AUTH_HEALTH.checkedAt = new Date().toISOString();
+            REGISTRATION_AUTH_HEALTH.checks.emailProvider = 'error';
+            REGISTRATION_AUTH_HEALTH.errorCodes = Array.from(new Set([
+                ...REGISTRATION_AUTH_HEALTH.errorCodes,
+                'EMAIL_PROVIDER_UNAVAILABLE'
+            ]));
             return res.status(503).json({
                 success: false,
                 error: 'Không gửi được email. Vui lòng thử lại hoặc nhận mã qua Telegram.',
-                code: 'EMAIL_QUOTA_EXCEEDED',
+                code: 'EMAIL_PROVIDER_UNAVAILABLE',
                 telegramAvailable: TELEGRAM_ENABLED,
                 telegramDeepLink: TELEGRAM_ENABLED
                     ? `https://t.me/${TELEGRAM_BOT_USERNAME}?start=register`
                     : null
             });
         }
+        registrationOtpEmailDeliveryVerified = true;
+        registrationOtpEmailDeliveryFailureObserved = false;
+        REGISTRATION_AUTH_HEALTH.checks.emailProvider = 'ready';
+        REGISTRATION_AUTH_HEALTH.errorCodes = REGISTRATION_AUTH_HEALTH.errorCodes
+            .filter(code => code !== 'EMAIL_PROVIDER_UNAVAILABLE');
+        updateRegistrationAuthReadiness();
+        recordSecurityEvent(req, {
+            category: 'registration_otp_sent',
+            severity: 1,
+            reason: 'A registration OTP email was accepted by the provider.',
+            evidence: { principalHash: hashLogIdentifier(emailKey), channel: 'email' },
+            recommendedAction: 'Review repeated OTP sends using source-IP and identifier rate-limit telemetry.',
+            responseStatus: 200
+        });
         return res.json({
             success: true,
             message: 'Đã gửi OTP tới email của bạn',
@@ -17155,8 +17508,22 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
                 : null
         });
     } catch (err) {
-        console.error('send-otp error:', err);
-        return res.status(500).json({ success: false, error: 'Lỗi server' });
+        const databaseUnavailable = isDatabaseUnavailableError(err);
+        const code = err?.code === 'OTP_PROVIDER_NOT_CONFIGURED'
+            ? 'OTP_PROVIDER_NOT_CONFIGURED'
+            : databaseUnavailable
+                ? 'DATABASE_UNAVAILABLE'
+                : 'AUTH_INITIALIZATION_FAILED';
+        console.error(`[AUTH] registration_otp_request_failed code=${code}`);
+        if (code === 'DATABASE_UNAVAILABLE') markRegistrationAuthDegraded(code, 'database');
+        if (code === 'OTP_PROVIDER_NOT_CONFIGURED') markRegistrationAuthDegraded(code, 'otpProvider');
+        return res.status(503).json({
+            success: false,
+            code,
+            error: code === 'OTP_PROVIDER_NOT_CONFIGURED'
+                ? 'Dịch vụ xác thực đăng ký chưa được cấu hình an toàn.'
+                : 'Dịch vụ đăng ký tạm thời không khả dụng.'
+        });
     }
 });
 
@@ -17179,6 +17546,7 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
             !email.trim() || !otp.trim()) {
             return res.status(400).json({
                 success: false,
+                code: 'REGISTRATION_VALIDATION_FAILED',
                 error: 'Thiếu thông tin (cần username, password, fullName, email, otp)'
             });
         }
@@ -17189,46 +17557,87 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
         const emailKey = emailTrim.toLowerCase();
         const otpTrim = String(otp).trim();
 
-        if (!isValidEmail(emailTrim)) return res.status(400).json({ success: false, error: 'Email không hợp lệ' });
-        if (!isValidUsername(usernameTrim)) return res.status(400).json({ success: false, error: 'Username không hợp lệ (≥4 ký tự, chỉ chữ/số/_)' });
-        if (password.length < 8) {
-            return res.status(400).json({ success: false, error: 'Mật khẩu phải ≥8 ký tự' });
+        if (emailTrim.length > 254 || !isValidEmail(emailTrim)) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Email không hợp lệ' });
+        if (!isValidUsername(usernameTrim) || usernameTrim.length > 100) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Username không hợp lệ (4–100 ký tự, chỉ chữ/số/_)' });
+        if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+            return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Mật khẩu phải có ít nhất 8 ký tự và không vượt quá 72 byte.' });
         }
-        if (fullNameTrim.length < 2) return res.status(400).json({ success: false, error: 'Họ tên quá ngắn' });
-        if (!/^\d{6}$/.test(otpTrim)) return res.status(400).json({ success: false, error: 'Mã xác thực phải gồm 6 chữ số' });
+        if (fullNameTrim.length < 2 || fullNameTrim.length > 200) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Họ tên phải có từ 2 đến 200 ký tự.' });
+        if (!/^\d{6}$/.test(otpTrim)) return res.status(400).json({ success: false, code: 'REGISTRATION_VALIDATION_FAILED', error: 'Mã xác thực phải gồm 6 chữ số' });
 
-        const storedOtp = registerOtpStore.get(emailKey);
+        const emailHash = hashRegistrationEmail(emailKey);
+        const submittedOtpHash = hashRegistrationOtp(emailKey, otpTrim);
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+
+        const { rows: otpRows } = await client.query(
+            `SELECT otp_hash, expires_at, attempts
+             FROM public.registration_otps
+             WHERE email_hash = $1
+             FOR UPDATE`,
+            [emailHash]
+        );
+        const storedOtp = otpRows[0];
         if (!storedOtp) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(400).json({
                 success: false,
                 error: 'Mã xác thực không tồn tại hoặc đã hết hạn. Vui lòng yêu cầu gửi mã mới.'
             });
         }
-        if (Date.now() > storedOtp.expiresAt) {
-            registerOtpStore.delete(emailKey);
+        if (Date.now() >= new Date(storedOtp.expires_at).getTime()) {
+            await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
+            await client.query('COMMIT');
+            transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Mã xác thực đã hết hạn. Vui lòng gửi mã mới.' });
         }
         if (storedOtp.attempts >= OTP_MAX_ATTEMPTS) {
-            registerOtpStore.delete(emailKey);
+            await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
+            await client.query('COMMIT');
+            transactionOpen = false;
             return res.status(429).json({ success: false, error: 'Bạn đã nhập sai mã quá nhiều lần. Vui lòng gửi mã mới.' });
         }
-        const submittedOtpHash = hashRegistrationOtp(emailKey, otpTrim);
-        if (!safeCompareToken(storedOtp.otpHash, submittedOtpHash)) {
-            storedOtp.attempts += 1;
-            if (storedOtp.attempts >= OTP_MAX_ATTEMPTS) {
-                registerOtpStore.delete(emailKey);
+        if (!safeCompareToken(storedOtp.otp_hash, submittedOtpHash)) {
+            const { rows: attemptRows } = await client.query(
+                `UPDATE public.registration_otps
+                 SET attempts = attempts + 1
+                 WHERE email_hash = $1
+                 RETURNING attempts`,
+                [emailHash]
+            );
+            const attempts = Number(attemptRows[0]?.attempts || OTP_MAX_ATTEMPTS);
+            if (attempts >= OTP_MAX_ATTEMPTS) {
+                recordSecurityEvent(req, {
+                    category: 'registration_otp_failure',
+                    severity: 2,
+                    reason: 'The registration OTP attempt limit was reached.',
+                    evidence: { principalHash: hashLogIdentifier(emailKey), attemptCount: attempts, decision: 'locked' },
+                    recommendedAction: 'Review source-IP rate-limit events and possible automated OTP guessing.',
+                    responseStatus: 429
+                });
+                await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
+                await client.query('COMMIT');
+                transactionOpen = false;
                 return res.status(429).json({ success: false, error: 'Bạn đã nhập sai mã quá nhiều lần. Vui lòng gửi mã mới.' });
             }
-            registerOtpStore.set(emailKey, storedOtp);
+            recordSecurityEvent(req, {
+                category: 'registration_otp_failure',
+                severity: 1,
+                reason: 'A registration OTP verification attempt did not match.',
+                evidence: { principalHash: hashLogIdentifier(emailKey), attemptCount: attempts, decision: 'mismatch' },
+                recommendedAction: 'Review repeated failures using source-IP and identifier rate-limit telemetry.',
+                responseStatus: 400
+            });
+            await client.query('COMMIT');
+            transactionOpen = false;
             return res.status(400).json({
                 success: false,
-                error: `Mã xác thực không chính xác. Bạn còn ${OTP_MAX_ATTEMPTS - storedOtp.attempts} lần thử.`
+                error: `Mã xác thực không chính xác. Bạn còn ${OTP_MAX_ATTEMPTS - attempts} lần thử.`
             });
         }
-
-        client = await pool.connect();
-        await client.query('BEGIN');
-        transactionOpen = true;
 
         const registrationIpHash = hashRegistrationIp(getClientIp(req));
         await client.query(
@@ -17376,10 +17785,22 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
         if (updatedIpLimitCount !== 1) {
             throw new Error('Không cập nhật được số lượt đăng ký theo IP.');
         }
+        await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
         await client.query('COMMIT');
         transactionOpen = false;
 
-        registerOtpStore.delete(emailKey);
+        recordSecurityEvent(req, {
+            category: 'user_registration',
+            severity: 1,
+            reason: 'An account was created after email OTP verification.',
+            evidence: {
+                principalHashA: hashLogIdentifier(usernameTrim),
+                principalHashB: hashLogIdentifier(emailKey),
+                flow: 'email_otp'
+            },
+            recommendedAction: 'Review repeated registrations correlated by source IP and hashed identifiers.',
+            responseStatus: 200
+        });
 
         createUserNotification({
             username: usernameTrim,
@@ -17412,9 +17833,27 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
                 error: 'Hệ thống affiliate chưa được khởi tạo. Vui lòng liên hệ quản trị viên.'
             });
         }
-        console.error('Register error:', err);
+        if (err?.code === 'OTP_PROVIDER_NOT_CONFIGURED') {
+            markRegistrationAuthDegraded('OTP_PROVIDER_NOT_CONFIGURED', 'otpProvider');
+            console.error('[AUTH] registration_failed code=OTP_PROVIDER_NOT_CONFIGURED');
+            return res.status(503).json({
+                success: false,
+                code: 'OTP_PROVIDER_NOT_CONFIGURED',
+                error: 'Dịch vụ xác thực đăng ký chưa được cấu hình an toàn.'
+            });
+        }
+        if (isDatabaseUnavailableError(err)) {
+            markRegistrationAuthDegraded('DATABASE_UNAVAILABLE', 'database');
+            console.error('[AUTH] registration_failed code=DATABASE_UNAVAILABLE');
+            return res.status(503).json({
+                success: false,
+                code: 'DATABASE_UNAVAILABLE',
+                error: 'Dịch vụ đăng ký tạm thời không khả dụng.'
+            });
+        }
+        console.error('[AUTH] registration_failed code=' + (err?.code === '23505' ? 'REGISTRATION_VALIDATION_FAILED' : 'AUTH_INITIALIZATION_FAILED'));
         if (err.code === '23505') return res.status(400).json({ success: false, error: 'Username hoặc Email đã tồn tại' });
-        return res.status(500).json({ success: false, error: 'Lỗi server' });
+        return res.status(500).json({ success: false, code: 'AUTH_INITIALIZATION_FAILED', error: 'Lỗi server' });
     } finally {
         if (client) client.release();
     }
@@ -17459,7 +17898,11 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
             emailTemplates.forgotPassword(user.full_name, resetUrl.href, token),
             'password-reset'
         );
-        if (!emailSent) throw new Error('Password reset email was not accepted by the mail provider.');
+        if (!emailSent) {
+            const error = new Error('Password reset email delivery failed.');
+            error.code = 'EMAIL_PROVIDER_UNAVAILABLE';
+            throw error;
+        }
 
         for (const [existingHash, existingRecord] of passwordResetTokens.entries()) {
             if (existingHash !== tokenHash && existingRecord.username === record.username) {
@@ -17472,8 +17915,19 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
         });
     } catch (err) {
         if (tokenHash) passwordResetTokens.delete(tokenHash);
-        console.error('Forgot password request failed:', err && (err.code || err.name) || 'Error');
-        return res.status(500).json({ success: false, error: 'Không thể gửi hướng dẫn đặt lại mật khẩu. Vui lòng thử lại.' });
+        const code = err?.code === 'EMAIL_PROVIDER_UNAVAILABLE'
+            ? 'EMAIL_PROVIDER_UNAVAILABLE'
+            : isDatabaseUnavailableError(err)
+                ? 'DATABASE_UNAVAILABLE'
+                : 'AUTH_INITIALIZATION_FAILED';
+        if (code === 'EMAIL_PROVIDER_UNAVAILABLE') markRegistrationAuthDegraded(code, 'emailProvider');
+        if (code === 'DATABASE_UNAVAILABLE') markRegistrationAuthDegraded(code, 'database');
+        console.error(`[AUTH] password_reset_request_failed code=${code}`);
+        return res.status(code === 'AUTH_INITIALIZATION_FAILED' ? 500 : 503).json({
+            success: false,
+            code,
+            error: 'Không thể gửi hướng dẫn đặt lại mật khẩu. Vui lòng thử lại.'
+        });
     }
 });
 
@@ -17485,8 +17939,8 @@ app.post('/api/reset-password', passwordResetApplyLimiter, async (req, res) => {
     if (!isValidEmail(email) || typeof newPassword !== 'string') {
         return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
     }
-    if (newPassword.length < 8) {
-        return res.status(400).json({ success: false, error: 'Mật khẩu phải có ít nhất 8 ký tự.' });
+    if (newPassword.length < 8 || Buffer.byteLength(newPassword, 'utf8') > 72) {
+        return res.status(400).json({ success: false, error: 'Mật khẩu phải có ít nhất 8 ký tự và tối đa 72 byte.' });
     }
     if (!/^[a-f0-9]{64}$/.test(token)) {
         return res.status(400).json({ success: false, error: 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.' });
@@ -17638,8 +18092,14 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
             expiresAt: expiresAt.toISOString() 
         });
     } catch (err) {
-        console.error('Login error:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
+        const code = isDatabaseUnavailableError(err) ? 'DATABASE_UNAVAILABLE' : 'AUTH_INITIALIZATION_FAILED';
+        if (code === 'DATABASE_UNAVAILABLE') markRegistrationAuthDegraded(code, 'database');
+        console.error(`[AUTH] login_failed code=${code}`);
+        res.status(code === 'DATABASE_UNAVAILABLE' ? 503 : 500).json({
+            success: false,
+            code,
+            error: 'Dịch vụ đăng nhập tạm thời không khả dụng.'
+        });
     }
 });
 
@@ -21656,8 +22116,8 @@ app.post('/api/change-password', requireUserSession, distributedPasswordChangeLi
         !oldPassword || !newPassword || oldPassword.length > 1024 || newPassword.length > 1024) {
         return res.status(400).json({ success: false, error: 'Vui lòng nhập thông tin mật khẩu hợp lệ.' });
     }
-    if (newPassword.length < 6) {
-        return res.status(400).json({ success: false, error: 'Mật khẩu mới phải có ít nhất 6 ký tự' });
+    if (newPassword.length < 6 || Buffer.byteLength(newPassword, 'utf8') > 72) {
+        return res.status(400).json({ success: false, error: 'Mật khẩu mới phải có ít nhất 6 ký tự và tối đa 72 byte.' });
     }
 
     let client;
@@ -23718,6 +24178,19 @@ app.get('/health/ready', async (req, res) => {
     } catch (_) {
         return res.status(503).json({ status: 'not_ready' });
     }
+});
+
+app.get('/api/admin/registration-auth/health', requireAdminToken, (req, res) => {
+    return initializeRegistrationAuthService().then(() => {
+        res.set('Cache-Control', 'no-store');
+        const status = REGISTRATION_AUTH_HEALTH.state;
+        return res.status(status === 'READY' ? 200 : 503).json({
+            status,
+            checkedAt: REGISTRATION_AUTH_HEALTH.checkedAt,
+            checks: { ...REGISTRATION_AUTH_HEALTH.checks },
+            errorCodes: [...REGISTRATION_AUTH_HEALTH.errorCodes]
+        });
+    });
 });
 
 app.get('/metrics', (req, res) => {
@@ -27146,6 +27619,14 @@ async function startServer() {
     await initEmployeeTelegramTables();
     await initBankEnvelopeSchema();
     await initRegistrationIpLimits();
+    try {
+        await initRegistrationOtpStorage();
+    } catch (error) {
+        registrationOtpStorageInitializationErrorCode = isDatabaseUnavailableError(error)
+            ? 'DATABASE_UNAVAILABLE'
+            : 'AUTH_INITIALIZATION_FAILED';
+        console.error(`[AUTH] registration_otp_storage_initialization_failed code=${registrationOtpStorageInitializationErrorCode}`);
+    }
     await initTuTienCheckinHistory();
     await initVideoTasksTable();
     await initPressTables();
@@ -27158,6 +27639,7 @@ async function startServer() {
     await initNotificationTables();
     await initUnifiedCommerceTables();
     await initializeBankEncryptionDatabase(pool);
+    await initializeRegistrationAuthService();
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
