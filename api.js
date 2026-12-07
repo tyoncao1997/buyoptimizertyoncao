@@ -126,7 +126,7 @@ function getExplicitLegacyEncryptionKey() {
 try {
     getCurrentEncryptionKey();
 } catch (error) {
-    console.error(`[CONFIG] ${CURRENT_SECRET_ENV} is unavailable; encrypted-data features are disabled: ${error.message}`);
+    console.error(`[CONFIG] ${CURRENT_SECRET_ENV} is unavailable; legacy API-key encryption and records encrypted with that key cannot be accessed.`);
 }
 
 function encryptWithKey(value, key, versioned) {
@@ -197,6 +197,531 @@ function decryptPartnerApiKey(record) {
     throw new Error('Encrypted value could not be authenticated with the configured key versions.', {
         cause: lastError
     });
+}
+
+const BANK_CIPHERTEXT_PREFIX = 'bank:v1:';
+const BANK_ENCRYPTION_ALGORITHM = 'AES-256-GCM';
+const BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE = CURRENT_SECRET_ENV;
+const bankEncryptionRuntime = {
+    configValidated: false,
+    currentConfig: null,
+    legacyRecordsObserved: 0,
+    encryptionFailures: 0,
+    decryptionFailures: 0,
+    unauthorizedAccesses: 0,
+    lastCheckedAt: null,
+    lastErrorCode: null,
+    status: 'ENCRYPTION_NOT_CONFIGURED'
+};
+
+function createBankEncryptionError(status, code, cause) {
+    const error = new Error('Bank data encryption operation failed.');
+    error.bankEncryptionStatus = status;
+    error.code = code;
+    if (cause) error.cause = cause;
+    return error;
+}
+
+function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}) {
+    const enabledValue = String(process.env.BANK_ENCRYPTION_ENABLED == null
+        ? 'true'
+        : process.env.BANK_ENCRYPTION_ENABLED).trim().toLowerCase();
+    if (!['true', '1', 'false', '0'].includes(enabledValue) || ['false', '0'].includes(enabledValue)) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_encryption_disabled_or_invalid');
+    }
+
+    const provider = String(process.env.BANK_ENCRYPTION_PROVIDER || 'env').trim().toLowerCase();
+    if (provider !== 'env') {
+        throw createBankEncryptionError('KEY_PROVIDER_UNAVAILABLE', 'unsupported_bank_key_provider');
+    }
+    const algorithm = String(process.env.BANK_ENCRYPTION_ALGORITHM || BANK_ENCRYPTION_ALGORITHM)
+        .trim().toUpperCase();
+    if (algorithm !== BANK_ENCRYPTION_ALGORITHM) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'unsupported_bank_encryption_algorithm');
+    }
+
+    const resolvedKeyVersion = String(keyVersion || process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1').trim();
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(resolvedKeyVersion)) {
+        throw createBankEncryptionError('KEY_VERSION_INVALID', 'invalid_bank_key_version');
+    }
+    const resolvedKeyReference = String(
+        keyReference || process.env.BANK_ENCRYPTION_KEY_REFERENCE || BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE
+    ).trim();
+    if (!/^(?:API_KEY_ENCRYPTION_SECRET|BANK_ENCRYPTION_KEK(?:_[A-Z0-9_]{1,32})?)$/.test(resolvedKeyReference)) {
+        throw createBankEncryptionError('KEY_PROVIDER_UNAVAILABLE', 'unsupported_bank_key_reference');
+    }
+    let secret;
+    try {
+        secret = readEncryptionSecret(resolvedKeyReference, 32);
+    } catch (error) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_invalid', error);
+    }
+    if (!secret) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_missing');
+    }
+    if (secret === String(JWT_SECRET || '').trim()) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_reuses_jwt_secret');
+    }
+    if (resolvedKeyReference !== BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE &&
+        secret === String(process.env.API_KEY_ENCRYPTION_SECRET || '').trim()) {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_reuses_partner_encryption_secret');
+    }
+
+    const kek = Buffer.from(crypto.hkdfSync(
+        'sha256',
+        Buffer.from(secret, 'utf8'),
+        Buffer.from('tyoncaommo-bank-envelope-encryption-v1', 'utf8'),
+        Buffer.from(`${resolvedKeyReference}:${resolvedKeyVersion}:KEK`, 'utf8'),
+        32
+    ));
+    return {
+        provider,
+        algorithm,
+        keyVersion: resolvedKeyVersion,
+        keyReference: resolvedKeyReference,
+        kek
+    };
+}
+
+function hasLegacyBankEncryptionKey() {
+    for (const [name, minBytes] of [[CURRENT_SECRET_ENV, 32], [LEGACY_SECRET_ENV, 1]]) {
+        try {
+            if (readEncryptionSecret(name, minBytes)) return true;
+        } catch {
+            // Invalid key material is not considered recoverable.
+        }
+    }
+    return false;
+}
+
+function encryptBankAead(value, key, aad) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(aad, 'utf8'));
+    const ciphertext = Buffer.concat([
+        cipher.update(Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8')),
+        cipher.final()
+    ]);
+    return {
+        ciphertext: ciphertext.toString('base64'),
+        iv: iv.toString('base64'),
+        tag: cipher.getAuthTag().toString('base64')
+    };
+}
+
+function decryptBankAead(ciphertext, ivValue, tagValue, key, aad) {
+    const iv = Buffer.from(String(ivValue || ''), 'base64');
+    const authTag = Buffer.from(String(tagValue || ''), 'base64');
+    const payload = Buffer.from(String(ciphertext || ''), 'base64');
+    if (iv.length !== 12 || authTag.length !== 16) {
+        throw new Error('Invalid AES-GCM nonce or authentication tag.');
+    }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(payload), decipher.final()]);
+}
+
+function bankPayloadAad(context) {
+    const normalizedContext = String(context || '').trim();
+    const isSelfTest = normalizedContext === 'bank_encryption_self_test';
+    const isRowBoundContext = /^(?:employee_withdrawal:(?:WD[A-Z0-9]{4,32}|ID\d{1,18})|affiliate_payout:\d{1,19}):[^:\r\n]{1,100}$/i.test(normalizedContext);
+    if (!isSelfTest && !isRowBoundContext) {
+        throw createBankEncryptionError('ENCRYPTION_FAILED', 'invalid_bank_data_context');
+    }
+    return `tyoncaommo:${normalizedContext}:bank-data:v1`;
+}
+
+function bankOwnerBinding(username) {
+    return crypto.createHash('sha256')
+        .update(String(username || '').trim().toLowerCase(), 'utf8')
+        .digest('hex');
+}
+
+function resolveBankDataContext(context, record) {
+    const type = String(context || '').trim().toLowerCase();
+    if (type === 'bank_encryption_self_test') return type;
+    if (type === 'employee_withdrawal') {
+        const withdrawalCode = String(record && record.withdrawal_code || '').trim();
+        const rowReference = withdrawalCode || `ID${String(record && record.id || '').trim()}`;
+        return `employee_withdrawal:${rowReference}:${bankOwnerBinding(record && record.username)}`;
+    }
+    if (type === 'affiliate_payout') {
+        return `affiliate_payout:${String(record && record.id || '').trim()}:${bankOwnerBinding(record && record.username)}`;
+    }
+    return String(context || '').trim();
+}
+
+function bankWrappedDekAad(keyReference, keyVersion) {
+    return `tyoncaommo:bank-dek:${keyReference}:${keyVersion}:v1`;
+}
+
+function encryptBankDetailsWithConfig(details, context, config) {
+    const dek = crypto.randomBytes(32);
+    const data = encryptBankAead(JSON.stringify(details), dek, bankPayloadAad(context));
+    const wrappedDek = encryptBankAead(
+        dek,
+        config.kek,
+        bankWrappedDekAad(config.keyReference, config.keyVersion)
+    );
+    return {
+        bank_details_encrypted: `${BANK_CIPHERTEXT_PREFIX}${data.ciphertext}`,
+        bank_details_iv: data.iv,
+        bank_details_tag: data.tag,
+        bank_details_wrapped_dek: wrappedDek.ciphertext,
+        bank_details_wrapped_dek_iv: wrappedDek.iv,
+        bank_details_wrapped_dek_tag: wrappedDek.tag,
+        bank_details_key_version: config.keyVersion,
+        bank_details_key_reference: config.keyReference,
+        bank_details_key_provider: config.provider,
+        bank_details_algorithm: config.algorithm
+    };
+}
+
+function decryptBankEnvelope(record, context) {
+    const keyVersion = String(record.bank_details_key_version || '').trim();
+    const keyReference = String(record.bank_details_key_reference || '').trim();
+    const algorithm = String(record.bank_details_algorithm || '').trim().toUpperCase();
+    if (!keyVersion || !keyReference || algorithm !== BANK_ENCRYPTION_ALGORITHM ||
+        !record.bank_details_wrapped_dek || !record.bank_details_wrapped_dek_iv || !record.bank_details_wrapped_dek_tag) {
+        throw createBankEncryptionError('DECRYPTION_FAILED', 'bank_envelope_metadata_invalid');
+    }
+    const config = getBankEncryptionConfig({ keyVersion, keyReference });
+    if (String(record.bank_details_key_provider || '').trim().toLowerCase() !== config.provider) {
+        throw createBankEncryptionError('KEY_PROVIDER_UNAVAILABLE', 'bank_ciphertext_provider_mismatch');
+    }
+    const wrappedDek = decryptBankAead(
+        record.bank_details_wrapped_dek,
+        record.bank_details_wrapped_dek_iv,
+        record.bank_details_wrapped_dek_tag,
+        config.kek,
+        bankWrappedDekAad(keyReference, keyVersion)
+    );
+    if (wrappedDek.length !== 32) throw new Error('Invalid wrapped data key length.');
+    const encryptedValue = String(record.bank_details_encrypted || '');
+    if (!encryptedValue.startsWith(BANK_CIPHERTEXT_PREFIX)) {
+        throw new Error('Unknown bank ciphertext version.');
+    }
+    const plaintext = decryptBankAead(
+        encryptedValue.slice(BANK_CIPHERTEXT_PREFIX.length),
+        record.bank_details_iv,
+        record.bank_details_tag,
+        wrappedDek,
+        bankPayloadAad(context)
+    ).toString('utf8');
+    return JSON.parse(plaintext);
+}
+
+function decryptLegacyBankDetails(record) {
+    const encryptedValue = String(record && record.bank_details_encrypted || '');
+    const hasVersionPrefix = /^v\d+:/.test(encryptedValue);
+    if (hasVersionPrefix && !encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX)) {
+        throw createBankEncryptionError('KEY_VERSION_INVALID', 'unsupported_legacy_bank_cipher_version');
+    }
+    const payload = encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX)
+        ? encryptedValue.slice(CIPHERTEXT_VERSION_PREFIX.length)
+        : encryptedValue;
+    const candidates = [];
+    for (const name of [CURRENT_SECRET_ENV, LEGACY_SECRET_ENV]) {
+        try {
+            const secret = readEncryptionSecret(name, name === CURRENT_SECRET_ENV ? 32 : 1);
+            if (secret && secret !== String(JWT_SECRET || '').trim()) {
+                const key = deriveEncryptionKey(secret);
+                if (!candidates.some(existing => existing.equals(key))) candidates.push(key);
+            }
+        } catch {
+            // Invalid legacy key material is skipped; no secret content is exposed.
+        }
+    }
+    for (const key of candidates) {
+        try {
+            return JSON.parse(decryptWithKey({
+                encryption_iv: record.bank_details_iv,
+                encryption_tag: record.bank_details_tag
+            }, payload, key));
+        } catch {
+            // Continue only across the configured key versions.
+        }
+    }
+    throw createBankEncryptionError('DECRYPTION_FAILED', 'legacy_bank_ciphertext_authentication_failed');
+}
+
+function encryptBankDetails(details, context) {
+    if (!bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.currentConfig) {
+        bankEncryptionRuntime.encryptionFailures += 1;
+        bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready';
+        recordBankSecurityAudit('bank_encryption_not_ready', context, bankEncryptionRuntime.lastErrorCode);
+        throw createBankEncryptionError(
+            bankEncryptionRuntime.status || 'ENCRYPTION_NOT_CONFIGURED',
+            bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready'
+        );
+    }
+    try {
+        return encryptBankDetailsWithConfig(details, context, bankEncryptionRuntime.currentConfig);
+    } catch (error) {
+        bankEncryptionRuntime.encryptionFailures += 1;
+        bankEncryptionRuntime.status = 'ENCRYPTION_FAILED';
+        bankEncryptionRuntime.configValidated = false;
+        bankEncryptionRuntime.lastErrorCode = 'bank_encryption_operation_failed';
+        recordBankSecurityAudit('bank_encryption_failed', context, bankEncryptionRuntime.lastErrorCode);
+        throw createBankEncryptionError('ENCRYPTION_FAILED', 'bank_encryption_operation_failed', error);
+    }
+}
+
+function decryptBankDetails(record, context) {
+    if (!bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.currentConfig) {
+        bankEncryptionRuntime.decryptionFailures += 1;
+        bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready';
+        recordBankSecurityAudit('bank_decryption_not_ready', context, bankEncryptionRuntime.lastErrorCode);
+        throw createBankEncryptionError(
+            bankEncryptionRuntime.status || 'ENCRYPTION_NOT_CONFIGURED',
+            bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready'
+        );
+    }
+    try {
+        const encryptedValue = String(record && record.bank_details_encrypted || '');
+        if (encryptedValue.startsWith(BANK_CIPHERTEXT_PREFIX)) {
+            return decryptBankEnvelope(record, resolveBankDataContext(context, record));
+        }
+        if (/^bank:/i.test(encryptedValue)) {
+            throw createBankEncryptionError('KEY_VERSION_INVALID', 'unsupported_bank_ciphertext_version');
+        }
+        if (!encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX)) {
+            throw new Error('Unsupported legacy bank ciphertext format.');
+        }
+        bankEncryptionRuntime.legacyRecordsObserved += 1;
+        bankEncryptionRuntime.status = 'KEY_ROTATION_REQUIRED';
+        return decryptLegacyBankDetails(record);
+    } catch (error) {
+        bankEncryptionRuntime.decryptionFailures += 1;
+        bankEncryptionRuntime.status = error.bankEncryptionStatus || 'DECRYPTION_FAILED';
+        bankEncryptionRuntime.lastErrorCode = 'bank_decryption_or_authentication_failed';
+        recordBankSecurityAudit('bank_decryption_failed', context, bankEncryptionRuntime.lastErrorCode);
+        throw createBankEncryptionError(
+            ['KEY_PROVIDER_UNAVAILABLE', 'KEY_VERSION_INVALID', 'ENCRYPTION_NOT_CONFIGURED'].includes(bankEncryptionRuntime.status)
+                ? bankEncryptionRuntime.status
+                : 'DECRYPTION_FAILED',
+            bankEncryptionRuntime.lastErrorCode,
+            error
+        );
+    }
+}
+
+function getBankEncryptionHealth() {
+    return {
+        status: bankEncryptionRuntime.status,
+        ready: bankEncryptionRuntime.configValidated &&
+            ['ENCRYPTION_READY', 'KEY_ROTATION_REQUIRED'].includes(bankEncryptionRuntime.status),
+        provider: String(process.env.BANK_ENCRYPTION_PROVIDER || 'env').trim().toLowerCase(),
+        algorithm: String(process.env.BANK_ENCRYPTION_ALGORITHM || BANK_ENCRYPTION_ALGORITHM).trim().toUpperCase(),
+        keyVersion: String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1').trim(),
+        keyReference: String(process.env.BANK_ENCRYPTION_KEY_REFERENCE || BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE).trim(),
+        keyProviderHealth: bankEncryptionRuntime.configValidated,
+        legacyRecordsObserved: bankEncryptionRuntime.legacyRecordsObserved,
+        encryptionFailures: bankEncryptionRuntime.encryptionFailures,
+        decryptionFailures: bankEncryptionRuntime.decryptionFailures,
+        unauthorizedAccesses: bankEncryptionRuntime.unauthorizedAccesses,
+        lastCheckedAt: bankEncryptionRuntime.lastCheckedAt,
+        lastErrorCode: bankEncryptionRuntime.lastErrorCode
+    };
+}
+
+function recordBankSecurityAudit(action, context, code, actor = 'system:bank-encryption') {
+    const safeContext = ['employee_withdrawal', 'affiliate_payout', 'bank_data'].includes(String(context || ''))
+        ? String(context)
+        : 'bank_data';
+    const safeCode = String(code || 'unspecified').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
+    void recordAdminActivityAfterChange(
+        String(actor || 'system:bank-encryption').slice(0, 100),
+        null,
+        String(action || 'bank_security_event').slice(0, 80),
+        safeContext,
+        null,
+        { code: safeCode }
+    );
+}
+
+function initializeBankEncryption() {
+    bankEncryptionRuntime.configValidated = false;
+    bankEncryptionRuntime.currentConfig = null;
+    bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
+    try {
+        const config = getBankEncryptionConfig();
+        const probe = { selfTest: crypto.randomBytes(24).toString('hex') };
+        const encrypted = encryptBankDetailsWithConfig(probe, 'bank_encryption_self_test', config);
+        const decrypted = decryptBankEnvelope(encrypted, 'bank_encryption_self_test');
+        if (JSON.stringify(decrypted) !== JSON.stringify(probe)) throw new Error('Bank encryption round-trip mismatch.');
+        const encryptedPayload = encrypted.bank_details_encrypted.slice(BANK_CIPHERTEXT_PREFIX.length);
+        const tampered = {
+            ...encrypted,
+            bank_details_encrypted: `${BANK_CIPHERTEXT_PREFIX}${encryptedPayload[0] === 'A' ? 'B' : 'A'}${encryptedPayload.slice(1)}`
+        };
+        let tamperRejected = false;
+        try {
+            decryptBankEnvelope(tampered, 'bank_encryption_self_test');
+        } catch {
+            tamperRejected = true;
+        }
+        if (!tamperRejected) throw new Error('Bank encryption tamper self-test failed.');
+        bankEncryptionRuntime.currentConfig = config;
+        bankEncryptionRuntime.configValidated = true;
+        bankEncryptionRuntime.status = 'ENCRYPTION_READY';
+        bankEncryptionRuntime.lastErrorCode = null;
+        console.info(`[BANK_ENCRYPTION] ENCRYPTION_READY provider=${config.provider} algorithm=${config.algorithm} keyVersion=${config.keyVersion} keyReference=${config.keyReference}`);
+    } catch (error) {
+        bankEncryptionRuntime.status = error.bankEncryptionStatus || 'ENCRYPTION_FAILED';
+        bankEncryptionRuntime.lastErrorCode = error.code || 'bank_encryption_self_test_failed';
+        console.error(`[BANK_ENCRYPTION] ${bankEncryptionRuntime.status} provider=${String(process.env.BANK_ENCRYPTION_PROVIDER || 'env')} keyVersion=${String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1')} errorCode=${bankEncryptionRuntime.lastErrorCode}`);
+        recordBankSecurityAudit('bank_encryption_startup_not_ready', 'bank_data', bankEncryptionRuntime.lastErrorCode);
+    }
+    return getBankEncryptionHealth();
+}
+
+function maskBankAccountNumber(value) {
+    const accountNumber = String(value || '').replace(/\s+/g, '');
+    if (!accountNumber) return '';
+    const visibleDigits = accountNumber.slice(-4);
+    return `${'*'.repeat(Math.max(4, accountNumber.length - visibleDigits.length))}${visibleDigits}`;
+}
+
+function maskBankAccountHolder(value) {
+    return String(value || '').trim().split(/\s+/).filter(Boolean).map(part =>
+        part.length <= 1 ? '*' : `${part[0]}${'*'.repeat(Math.min(6, part.length - 1))}`
+    ).join(' ');
+}
+
+function maskBankDetails(details) {
+    const bank = details && typeof details === 'object' ? details : {};
+    return {
+        ...(bank.bankName ? { bankName: String(bank.bankName) } : {}),
+        ...(bank.accountNumber ? { accountNumber: maskBankAccountNumber(bank.accountNumber) } : {}),
+        ...(bank.accountHolder ? { accountHolder: maskBankAccountHolder(bank.accountHolder) } : {})
+    };
+}
+
+function requireSecureBankTransport(req, res, next) {
+    const remoteAddress = String(req.socket && req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const isLoopback = remoteAddress === '::1' || remoteAddress === '127.0.0.1' || remoteAddress.startsWith('127.');
+    if (!IS_PRODUCTION || req.secure || isLoopback) return next();
+    bankEncryptionRuntime.unauthorizedAccesses += 1;
+    recordBankSecurityAudit('bank_tls_rejected', 'bank_data', 'tls_required', `ip:${getClientIp(req) || 'unknown'}`);
+    return res.status(426).json({ success: false, code: 'TLS_REQUIRED', error: 'Thông tin ngân hàng chỉ được truyền qua kết nối TLS.' });
+}
+
+async function countBankEncryptionRotationRows(client, tableName, includeLegacyQr = false) {
+    const legacyQrClause = includeLegacyQr ? ' OR qr_url IS NOT NULL' : '';
+    const legacyQrOrphanClause = includeLegacyQr
+        ? ' OR (bank_details_encrypted IS NULL AND qr_url IS NOT NULL)'
+        : '';
+    const { rows } = await client.query(
+        `SELECT COUNT(*)::BIGINT AS count
+         FROM public.${tableName}
+         WHERE (bank_details_encrypted IS NOT NULL
+                AND (bank_details_wrapped_dek IS NULL
+                     OR bank_details_key_version IS DISTINCT FROM $1
+                     OR bank_details_key_reference IS DISTINCT FROM $2
+                     OR bank_details_key_provider IS DISTINCT FROM $3
+                     OR bank_details_algorithm IS DISTINCT FROM $4${legacyQrClause}))${legacyQrOrphanClause}`,
+        [bankEncryptionRuntime.currentConfig.keyVersion,
+            bankEncryptionRuntime.currentConfig.keyReference,
+            bankEncryptionRuntime.currentConfig.provider,
+            BANK_ENCRYPTION_ALGORITHM]
+    );
+    return Number(rows[0] && rows[0].count) || 0;
+}
+
+async function checkStoredBankKeyReferences(client, tableName) {
+    const { rows } = await client.query(
+        `SELECT DISTINCT bank_details_key_version, bank_details_key_reference, bank_details_key_provider
+         FROM public.${tableName}
+         WHERE bank_details_wrapped_dek IS NOT NULL`
+    );
+    let unavailable = 0;
+    for (const row of rows) {
+        try {
+            const config = getBankEncryptionConfig({
+                keyVersion: row.bank_details_key_version,
+                keyReference: row.bank_details_key_reference
+            });
+            if (config.provider !== String(row.bank_details_key_provider || '').toLowerCase()) {
+                throw createBankEncryptionError('KEY_PROVIDER_UNAVAILABLE', 'bank_key_provider_unavailable');
+            }
+        } catch {
+            unavailable += 1;
+        }
+    }
+    return { checked: rows.length, unavailable };
+}
+
+async function reencryptBankRows(client, tableName, context, includeLegacyQr = false, batchLimit = 500) {
+    const legacyQrClause = includeLegacyQr ? ' OR qr_url IS NOT NULL' : '';
+    const legacyQrOrphanClause = includeLegacyQr
+        ? ' OR (bank_details_encrypted IS NULL AND qr_url IS NOT NULL)'
+        : '';
+    const { rows } = await client.query(
+        `SELECT id, username${includeLegacyQr ? ', withdrawal_code' : ''},
+                bank_details_encrypted, bank_details_iv, bank_details_tag,
+                bank_details_wrapped_dek, bank_details_wrapped_dek_iv,
+                bank_details_wrapped_dek_tag, bank_details_key_version,
+                bank_details_key_reference, bank_details_key_provider,
+                bank_details_algorithm${includeLegacyQr ? ', qr_url' : ''}
+         FROM public.${tableName}
+         WHERE (bank_details_encrypted IS NOT NULL
+                AND (bank_details_wrapped_dek IS NULL
+                     OR bank_details_key_version IS DISTINCT FROM $1
+                     OR bank_details_key_reference IS DISTINCT FROM $2
+                     OR bank_details_key_provider IS DISTINCT FROM $3
+                     OR bank_details_algorithm IS DISTINCT FROM $4${legacyQrClause}))${legacyQrOrphanClause}
+         ORDER BY id
+         LIMIT $5
+         FOR UPDATE`,
+        [bankEncryptionRuntime.currentConfig.keyVersion,
+            bankEncryptionRuntime.currentConfig.keyReference,
+            bankEncryptionRuntime.currentConfig.provider,
+            BANK_ENCRYPTION_ALGORITHM,
+            Math.max(1, Math.min(1000, Number(batchLimit) || 500))]
+    );
+    const qrUrlsCleared = includeLegacyQr ? rows.filter(row => row.qr_url != null).length : 0;
+    for (const row of rows) {
+        const bankDetails = decryptBankDetails(row, context);
+        const rowContext = resolveBankDataContext(context, row);
+        const envelope = encryptBankDetails(bankDetails, rowContext);
+        const verified = decryptBankEnvelope(envelope, rowContext);
+        if (JSON.stringify(verified) !== JSON.stringify(bankDetails)) {
+            throw createBankEncryptionError('ENCRYPTION_FAILED', 'bank_reencryption_round_trip_mismatch');
+        }
+        const updateFields = `bank_details_encrypted = $1,
+            bank_details_iv = $2,
+            bank_details_tag = $3,
+            bank_details_wrapped_dek = $4,
+            bank_details_wrapped_dek_iv = $5,
+            bank_details_wrapped_dek_tag = $6,
+            bank_details_key_version = $7,
+            bank_details_key_reference = $8,
+            bank_details_key_provider = $9,
+            bank_details_algorithm = $10`;
+        const values = [
+            envelope.bank_details_encrypted,
+            envelope.bank_details_iv,
+            envelope.bank_details_tag,
+            envelope.bank_details_wrapped_dek,
+            envelope.bank_details_wrapped_dek_iv,
+            envelope.bank_details_wrapped_dek_tag,
+            envelope.bank_details_key_version,
+            envelope.bank_details_key_reference,
+            envelope.bank_details_key_provider,
+            envelope.bank_details_algorithm,
+            row.id
+        ];
+        await client.query(
+            `UPDATE public.${tableName}
+             SET ${updateFields}${includeLegacyQr ? ', qr_url = NULL' : ''}${tableName === 'employee_withdrawals' ? ', updated_at = NOW()' : ''}
+             WHERE id = $11`,
+            values
+        );
+    }
+    const remaining = await countBankEncryptionRotationRows(client, tableName, includeLegacyQr);
+    return { processed: rows.length, remaining, qrUrlsCleared };
 }
 
 function hashSessionToken(token) {
@@ -557,14 +1082,15 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
     );
   }
   const startKey = crypto.randomBytes(6).toString('hex');
+  const orderInternalId = await getTelegramOfferOrderInternalId(orderType, orderId);
   try {
     const encryptedText = encryptPartnerApiKey(String(messageText || ''));
     await pool.query(
       `INSERT INTO public.telegram_order_messages
-           (start_key, order_type, order_id, chat_id, message_text_encrypted,
+           (start_key, order_type, order_id, order_internal_id, chat_id, message_text_encrypted,
             message_text_iv, message_text_tag)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [startKey, orderType, String(orderId), TELEGRAM_GROUP_ID,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID,
         encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag]
     );
   } catch (error) {
@@ -574,19 +1100,20 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
       // details. The callback resolves the order from its source table.
       await pool.query(
         `INSERT INTO public.telegram_order_messages
-             (start_key, order_type, order_id, chat_id, message_text_encrypted,
+             (start_key, order_type, order_id, order_internal_id, chat_id, message_text_encrypted,
               message_text_iv, message_text_tag)
-         VALUES ($1,$2,$3,$4,'','','')
+         VALUES ($1,$2,$3,$4,$5,'','','')
          ON CONFLICT (start_key) DO UPDATE SET
             order_type = EXCLUDED.order_type,
             order_id = EXCLUDED.order_id,
+            order_internal_id = EXCLUDED.order_internal_id,
             chat_id = EXCLUDED.chat_id,
             message_id = NULL,
             message_text_encrypted = '',
             message_text_iv = '',
             message_text_tag = '',
             created_at = NOW()`,
-        [startKey, orderType, String(orderId), TELEGRAM_GROUP_ID]
+        [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID]
       );
       console.warn(`[TG] Lưu offer ${orderType} ${orderId} dưới dạng tham chiếu đơn vì mã hóa nội dung không khả dụng.`);
     } catch (storageError) {
@@ -624,10 +1151,14 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
 async function buildTelegramOrderMessageFromSource(orderType, orderId) {
   if (orderType === 'order') {
     const { rows } = await pool.query(
-      `SELECT order_code, customer_name, customer_username, customer_phone,
+      `SELECT account_order.order_code, unified_order.order_number,
+              customer_name, customer_username, customer_phone,
               amount, paid_amount, status, plan, plan_name, remote_tool,
               remote_id, remote_pass, paid_at, created_at
-       FROM public.orders WHERE order_code = $1`,
+       FROM public.orders AS account_order
+       LEFT JOIN public.unified_orders AS unified_order
+         ON unified_order.order_code = account_order.order_code
+       WHERE account_order.order_code = $1`,
       [orderId]
     );
     const order = rows[0];
@@ -638,7 +1169,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
     return [
       '🔔 <b>ĐƠN HÀNG ĐÃ THANH TOÁN ĐỦ</b>',
       '',
-      `📦 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
+      `📦 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.order_number, order.order_code))}</code>`,
       `👤 Khách: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'N/A')}`,
       `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customer_phone || 'N/A')}`,
       `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
@@ -653,8 +1184,12 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
 
   if (orderType === 'automxh') {
     const { rows } = await pool.query(
-      `SELECT id, username, product_name, variant_name, link, amount, status, created_at
-       FROM public.automxh_api_orders WHERE id = $1`,
+      `SELECT source_order.id, unified_order.order_number, username, product_name,
+              variant_name, link, amount, status, created_at
+       FROM public.automxh_api_orders AS source_order
+       LEFT JOIN public.unified_orders AS unified_order
+         ON unified_order.order_code = 'AX-' || source_order.id::text
+       WHERE source_order.id = $1`,
       [orderId]
     );
     const order = rows[0];
@@ -663,7 +1198,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
     return [
       isNewOrder ? '🔔 <b>ĐƠN API AUTOMXH MỚI</b>' : '📦 <b>CẬP NHẬT ĐƠN API AUTOMXH</b>',
       '',
-      `🆔 Mã đơn: <code>AX-${escapeTelegramHtml(order.id)}</code>`,
+      `🆔 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.order_number, `AX-${order.id}`))}</code>`,
       `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
       `📦 Gói: ${escapeTelegramHtml(order.product_name)} — ${escapeTelegramHtml(order.variant_name)}`,
       `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
@@ -678,7 +1213,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
 
 async function loadTelegramOrderOffer(startKey) {
   const { rows } = await pool.query(
-    `SELECT start_key, order_type, order_id, chat_id, message_id,
+    `SELECT start_key, order_type, order_id, order_internal_id, chat_id, message_id,
             message_text_encrypted, message_text_iv, message_text_tag
      FROM public.telegram_order_messages
      WHERE start_key = $1 AND created_at >= NOW() - INTERVAL '90 days'`,
@@ -686,15 +1221,25 @@ async function loadTelegramOrderOffer(startKey) {
   );
   const row = rows[0];
   if (!row) return null;
-  const messageText = String(row.message_text_encrypted || '')
+  let messageText = String(row.message_text_encrypted || '')
     ? decryptPartnerApiKey({
         encrypted_key: row.message_text_encrypted,
         encryption_iv: row.message_text_iv,
         encryption_tag: row.message_text_tag
       })
     : await buildTelegramOrderMessageFromSource(row.order_type, row.order_id);
+  const displayOrderNumber = await getTelegramOfferDisplayOrderNumber(row.order_type, row.order_id);
+  if (displayOrderNumber) {
+    messageText = messageText.replace(
+      /(Mã đơn:\s*<code>).*?(<\/code>)/iu,
+      `$1${escapeTelegramHtml(formatOfficialOrderLabel(displayOrderNumber))}$2`
+    );
+  }
   return {
     startKey: row.start_key,
+    botOrderReference: row.start_key,
+    internalId: row.order_internal_id || await getTelegramOfferOrderInternalId(row.order_type, row.order_id),
+    displayOrderNumber,
     orderType: row.order_type,
     orderId: row.order_id,
     chatId: String(row.chat_id),
@@ -723,15 +1268,36 @@ async function markTelegramOrderOfferAccepted(ctx, startKey, statusLabel) {
 }
 
 async function notifyAdminNewPaidOrder(order) {
-  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
-    console.warn(`[TG] Không thể báo đơn ${order.orderCode}: chưa cấu hình TELEGRAM_GROUP_ID.`);
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_ENABLED || !TELEGRAM_BOT_USERNAME) {
+    console.warn(`[TG] Không thể báo đơn ${order.orderCode}: cấu hình Telegram chưa đầy đủ.`);
+    await recordOrderTelegramDelivery(
+      order.orderCode,
+      'failed',
+      'system',
+      null,
+      'Telegram bot hoặc group chưa được cấu hình.'
+    ).catch(error => console.error(`[TG] Không thể xếp hàng gửi lại đơn ${order.orderCode}:`, error.message));
     return false;
   }
 
+  const orderNumber = Number(order.orderNumber) || await getUnifiedOrderNumberByCode(order.orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, order.orderCode);
+  const normalizedStatus = String(order.status || 'paid').toLowerCase();
+  const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(normalizedStatus);
+  const statusLabels = {
+    paid: 'Chờ admin tiếp nhận',
+    processing: 'Đang xử lý',
+    completed: 'Hoàn thành',
+    cancelled: 'Đã hủy',
+    rejected: 'Từ chối',
+    expired: 'Hết hạn',
+    failed: 'Thất bại',
+    canceled: 'Đã hủy'
+  };
   const text = [
     '🔔 <b>ĐƠN HÀNG ĐÃ THANH TOÁN ĐỦ</b>',
     '',
-    `📦 Mã đơn: <code>${escapeTelegramHtml(order.orderCode)}</code>`,
+    `📦 Mã đơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`,
     `👤 Khách: ${escapeTelegramHtml(order.customerName || order.customerUsername || 'N/A')}`,
     `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customerPhone || 'N/A')}`,
     `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
@@ -739,7 +1305,7 @@ async function notifyAdminNewPaidOrder(order) {
     order.remoteTool ? `🖥 Công cụ hỗ trợ: ${escapeTelegramHtml(order.remoteTool)}` : '',
     order.remoteId ? `🆔 ID truy cập: <code>${escapeTelegramHtml(order.remoteId)}</code>` : '',
     order.remotePass ? `🔐 Mật khẩu truy cập: <code>${escapeTelegramHtml(order.remotePass)}</code>` : '',
-    '📌 Trạng thái: Chờ admin tiếp nhận',
+    `📌 Trạng thái: ${statusLabels[normalizedStatus] || 'Chờ admin tiếp nhận'}`,
     `⏰ ${new Date(order.paidAt || Date.now()).toLocaleString('vi-VN')}`
   ].filter(Boolean).join('\n');
 
@@ -751,7 +1317,7 @@ async function notifyAdminNewPaidOrder(order) {
 
   let sentMessage;
   try {
-    sentMessage = await sendGroupOrderOffer('order', order.orderCode, text);
+    sentMessage = await sendGroupOrderOffer('order', order.orderCode, text, { terminal });
   } catch (error) {
     try {
       await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, error.message);
@@ -771,15 +1337,86 @@ async function notifyAdminNewPaidOrder(order) {
   return true;
 }
 
-async function notifyAdminNewAutoMxhOrder(order) {
-  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
-    console.warn(`[TG] Không thể báo đơn API AutoMXH #${order.orderId}: chưa cấu hình TELEGRAM_GROUP_ID.`);
-    return;
+async function retryFailedTelegramOrderNotifications(limit = 10) {
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_BOT_USERNAME || !pool) {
+    return { claimed: 0, sent: 0, failed: 0 };
   }
+  const client = await pool.connect();
+  let orderCodes = [];
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT order_code
+       FROM public.admin_order_telegram_status
+       WHERE status = 'failed'
+         AND retry_kind = 'new_order'
+         AND next_retry_at IS NOT NULL
+         AND next_retry_at <= NOW()
+         AND attempts < max_attempts
+       ORDER BY next_retry_at ASC, attempted_at ASC
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED`,
+      [Math.max(1, Math.min(50, Number(limit) || 10))]
+    );
+    orderCodes = rows.map(row => String(row.order_code || '')).filter(Boolean);
+    for (const orderCode of orderCodes) {
+      await client.query(
+        `UPDATE public.admin_order_telegram_status
+         SET status = 'sending', attempted_by = 'system-retry', attempted_at = NOW(),
+             next_retry_at = NULL, updated_at = NOW()
+         WHERE order_code = $1 AND status = 'failed'`,
+        [orderCode]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  let sent = 0;
+  let failed = 0;
+  for (const orderCode of orderCodes) {
+    try {
+      const result = await retryTelegramOrderNotification(orderCode);
+      if (result) sent += 1;
+      else failed += 1;
+    } catch (error) {
+      await recordOrderTelegramDelivery(orderCode, 'failed', 'system-retry', null, error.message)
+        .catch(recordError => console.error(`[TG] Không thể xếp lại đơn ${orderCode}:`, recordError.message));
+      failed += 1;
+    }
+  }
+  return { claimed: orderCodes.length, sent, failed };
+}
+
+async function notifyAdminNewAutoMxhOrder(order) {
+  const orderCode = `AX-${order.orderId}`;
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_ENABLED || !TELEGRAM_BOT_USERNAME) {
+    console.warn(`[TG] Không thể báo đơn API AutoMXH #${order.orderId}: chưa cấu hình TELEGRAM_GROUP_ID.`);
+    await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, 'Telegram bot hoặc group chưa được cấu hình.');
+    return false;
+  }
+  const orderNumber = await getUnifiedOrderNumberByCode(`AX-${order.orderId}`);
+  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, `AX-${order.orderId}`);
+  const status = String(order.status || 'pending').toLowerCase();
+  const terminal = ['completed', 'rejected', 'failed', 'cancelled', 'canceled', 'expired'].includes(status);
+  const statusLabel = ({
+    pending: 'Chờ admin tiếp nhận · đã trừ ví',
+    processing: 'Đang xử lý',
+    completed: 'Hoàn thành',
+    rejected: 'Đã từ chối',
+    failed: 'Thất bại',
+    cancelled: 'Đã hủy',
+    canceled: 'Đã hủy',
+    expired: 'Hết hạn'
+  })[status] || 'Chờ admin tiếp nhận';
   const text = [
     '🔔 <b>ĐƠN API AUTOMXH MỚI</b>',
     '',
-    `🆔 Mã đơn: <code>AX-${escapeTelegramHtml(order.orderId)}</code>`,
+    `🆔 Mã đơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`,
     `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
     `📦 Gói: ${escapeTelegramHtml(order.productName)} — ${escapeTelegramHtml(order.variantName)}`,
     `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
@@ -787,56 +1424,212 @@ async function notifyAdminNewAutoMxhOrder(order) {
     '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
+  const telegramText = text.replace(/Trạng thái: [^\r\n]*/u, `Trạng thái: ${statusLabel}`);
+  await recordOrderTelegramDelivery(orderCode, 'sending', 'system');
   try {
-    await sendGroupOrderOffer('automxh', order.orderId, text);
+    const message = await sendGroupOrderOffer('automxh', order.orderId, telegramText, { terminal });
+    await recordOrderTelegramDelivery(orderCode, 'sent', 'system', message.message_id);
     console.log(`[TG] Đã báo nhóm đơn API AutoMXH #${order.orderId}`);
+    return true;
   } catch (error) {
+    await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, error.message)
+      .catch(statusError => console.error(`[TG] Không thể xếp hàng gửi lại đơn ${orderCode}:`, statusError.message));
     console.error('[TG] Lỗi gửi thông báo đơn API AutoMXH:', error.message);
+    return false;
   }
 }
 
 async function notifyAdminNewTikTokOrder(order) {
-  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID) {
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_ENABLED || !TELEGRAM_BOT_USERNAME) {
     console.warn(`[TG] Không thể báo đơn TikTok ${order.orderCode}: chưa cấu hình TELEGRAM_GROUP_ID.`);
-    return;
+    await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, 'Telegram bot hoặc group chưa được cấu hình.');
+    return false;
   }
+  const orderNumber = Number(order.orderNumber) || await getUnifiedOrderNumberByCode(order.orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, order.orderCode);
+  const normalizedStatus = String(order.status || 'paid').toLowerCase();
+  const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(normalizedStatus);
+  const statusLabels = {
+    paid: 'Chờ admin tiếp nhận',
+    processing: 'Đang xử lý',
+    completed: 'Hoàn thành',
+    cancelled: 'Đã hủy',
+    rejected: 'Từ chối',
+    expired: 'Hết hạn'
+  };
   const text = [
     '🔔 <b>ĐƠN MUA KÊNH TIKTOK MỚI</b>',
     '',
-    `🆔 Mã đơn: <code>${escapeTelegramHtml(order.orderCode)}</code>`,
+    `🆔 Mã đơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`,
     `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
     `📦 Kênh: ${escapeTelegramHtml(order.channelTitle)}`,
     `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
     '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
     `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
   ].join('\n');
+  const telegramText = text.replace(/Trạng thái: [^\r\n]*/u, `Trạng thái: ${statusLabels[normalizedStatus] || 'Chờ admin tiếp nhận'}`);
+  await recordOrderTelegramDelivery(order.orderCode, 'sending', 'system');
   try {
-    await sendGroupOrderOffer('tiktok', order.id, text);
+    const message = await sendGroupOrderOffer('tiktok', order.id, telegramText, { terminal });
+    await recordOrderTelegramDelivery(order.orderCode, 'sent', 'system', message.message_id);
     console.log(`[TG] Đã báo nhóm đơn TikTok ${order.orderCode}`);
+    return true;
   } catch (error) {
+    await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, error.message)
+      .catch(statusError => console.error(`[TG] Không thể xếp hàng gửi lại đơn ${order.orderCode}:`, statusError.message));
     console.error('[TG] Lỗi gửi thông báo đơn TikTok:', error.message);
+    return false;
   }
 }
 
-async function notifyAdminNewEmployeeWithdrawal(withdrawal, chatId = TELEGRAM_GROUP_ID) {
-  if (!BOT_TOKEN || !chatId) {
-    return { sent: false, error: 'Chưa cấu hình chat nhận thông báo Telegram.' };
+async function notifyAdminNewPressOrder(order) {
+  const orderCode = String(order && order.order_code || '').trim();
+  if (!orderCode) return false;
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !TELEGRAM_ENABLED || !TELEGRAM_BOT_USERNAME) {
+    await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, 'Telegram bot, webhook, username hoặc group chưa được cấu hình.');
+    return false;
   }
+  const orderNumber = Number(order.orderNumber || order.order_number) || await getUnifiedOrderNumberByCode(orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, orderCode);
+  const status = String(order.status || 'pending').toLowerCase();
+  const terminal = ['completed', 'rejected', 'failed', 'cancelled', 'canceled', 'expired', 'published'].includes(status);
+  const statusLabel = ({
+    pending: 'Chờ admin tiếp nhận',
+    processing: 'Đang xử lý',
+    completed: 'Hoàn thành',
+    published: 'Đã đăng bài',
+    rejected: 'Đã từ chối',
+    failed: 'Thất bại',
+    cancelled: 'Đã hủy',
+    canceled: 'Đã hủy',
+    expired: 'Hết hạn'
+  })[status] || 'Chờ admin tiếp nhận';
+  const text = [
+    '🔔 <b>ĐƠN LÊN BÁO MỚI</b>',
+    `🆔 Mã đơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`,
+    `👤 Khách: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'Khách hàng')}`,
+    `📰 Đầu báo: ${escapeTelegramHtml(order.publication_name || '—')}`,
+    `💰 Giá: <b>${fmtMoney(Number(order.price_vnd) || 0)}</b>`,
+    order.title ? `📝 Tiêu đề: ${escapeTelegramHtml(order.title)}` : '',
+    order.contact ? `📲 Liên hệ: ${escapeTelegramHtml(order.contact)}` : '',
+    order.docx_filename ? `📎 DOCX: ${escapeTelegramHtml(order.docx_filename)}` : '📎 DOCX: chưa đính kèm',
+    '📌 Trạng thái: Chờ admin tiếp nhận'
+  ].filter(Boolean).join('\n');
+  const telegramText = text.replace(/Trạng thái: [^\r\n]*/u, `Trạng thái: ${statusLabel}`);
+  await recordOrderTelegramDelivery(orderCode, 'sending', 'system');
+  try {
+    const message = await sendGroupOrderOffer('press', order.id, telegramText, { terminal });
+    await recordOrderTelegramDelivery(orderCode, 'sent', 'system', message.message_id);
+    return true;
+  } catch (error) {
+    await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, error.message)
+      .catch(statusError => console.error(`[TG] Không thể xếp hàng gửi lại đơn ${orderCode}:`, statusError.message));
+    console.error(`[TG] Không thể gửi thông báo đơn báo chí ${orderCode}:`, error.message);
+    return false;
+  }
+}
+
+async function retryTelegramOrderNotification(orderCode) {
+  const { rows: unifiedRows } = await pool.query(
+    `SELECT source, order_number FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+    [orderCode]
+  );
+  const unifiedOrder = unifiedRows[0];
+  if (!unifiedOrder) {
+    await recordOrderTelegramDelivery(orderCode, 'failed', 'system-retry', null, 'Không tìm thấy đơn thống nhất.', 'manual_status');
+    return false;
+  }
+
+  if (['order', 'optimizer', 'manual_admin'].includes(String(unifiedOrder.source || '').toLowerCase())) {
+    const { rows } = await pool.query(
+      `SELECT account_order.order_code, account_order.customer_name, account_order.customer_username,
+              account_order.customer_phone, account_order.amount, account_order.paid_amount,
+              account_order.status, account_order.plan, account_order.plan_name,
+              account_order.remote_tool, account_order.remote_id, account_order.remote_pass,
+              account_order.paid_at, account_order.created_at
+       FROM public.orders AS account_order WHERE account_order.order_code = $1 LIMIT 1`,
+      [orderCode]
+    );
+    const order = rows[0];
+    if (!order) throw new Error('Không tìm thấy đơn trong bảng orders.');
+    return notifyAdminNewPaidOrder({
+      ...order,
+      orderNumber: Number(unifiedOrder.order_number) || null,
+      amount: Number(order.amount) || 0,
+      paidAmount: Number(order.paid_amount) || 0,
+      paidAt: order.paid_at || order.created_at
+    });
+  }
+
+  if (String(unifiedOrder.source || '').toLowerCase() === 'automxh') {
+    const { rows } = await pool.query(
+      `SELECT id, username, product_name, variant_name, link, amount, status, created_at
+       FROM public.automxh_api_orders WHERE 'AX-' || id::text = $1 LIMIT 1`,
+      [orderCode]
+    );
+    if (!rows.length) throw new Error('Không tìm thấy đơn AutoMXH.');
+    const order = rows[0];
+    return notifyAdminNewAutoMxhOrder({
+      orderId: order.id,
+      username: order.username,
+      productName: order.product_name,
+      variantName: order.variant_name,
+      link: order.link,
+      amount: Number(order.amount) || 0,
+      status: order.status,
+      createdAt: order.created_at
+    });
+  }
+
+  if (String(unifiedOrder.source || '').toLowerCase() === 'tiktok') {
+    const { rows } = await pool.query(
+      `SELECT id, order_code, customer_username, channel_title, price_vnd, status, created_at
+       FROM public.tiktok_channel_orders WHERE order_code = $1 LIMIT 1`,
+      [orderCode]
+    );
+    if (!rows.length) throw new Error('Không tìm thấy đơn TikTok.');
+    const order = rows[0];
+    return notifyAdminNewTikTokOrder({
+      id: order.id,
+      orderCode: order.order_code,
+      orderNumber: Number(unifiedOrder.order_number) || null,
+      username: order.customer_username,
+      channelTitle: order.channel_title,
+      amount: Number(order.price_vnd) || 0,
+      status: order.status,
+      createdAt: order.created_at
+    });
+  }
+
+  if (String(unifiedOrder.source || '').toLowerCase() === 'press') {
+    const { rows } = await pool.query(
+      `SELECT id, order_code, customer_username, publication_name, title, contact,
+              docx_filename, price_vnd, status, created_at
+       FROM public.press_orders WHERE order_code = $1 LIMIT 1`,
+      [orderCode]
+    );
+    if (!rows.length) throw new Error('Không tìm thấy đơn báo chí.');
+    return notifyAdminNewPressOrder({ ...rows[0], orderNumber: Number(unifiedOrder.order_number) || null });
+  }
+
+  await recordOrderTelegramDelivery(orderCode, 'failed', 'system-retry', null, 'Loại đơn chưa có kênh gửi Telegram tự động.', 'manual_status');
+  return false;
+}
+
+async function notifyAdminNewEmployeeWithdrawal(withdrawal, privateChatId = null) {
+  if (!BOT_TOKEN || !bot) return { sent: false, error: 'Telegram bot chưa sẵn sàng.' };
   const bank = withdrawal.bankDetails || {};
-  const caption = [
-    '💸 <b>YÊU CẦU RÚT HOA HỒNG MỚI</b>',
+  const statusText = withdrawal.status === 'processing'
+    ? `Đang xử lý bởi Admin ${escapeTelegramHtml(withdrawal.claimedByTelegramId || '')}`
+    : 'Chờ Admin tiếp nhận';
+  const commonLines = [
+    '💸 <b>YÊU CẦU RÚT HOA HỒNG</b>',
     '',
     `🧾 Mã yêu cầu: <code>${escapeTelegramHtml(withdrawal.withdrawalCode)}</code>`,
     `👤 Nhân viên: <b>${escapeTelegramHtml(withdrawal.username)}</b>`,
     `💰 Số tiền: <b>${fmtMoney(withdrawal.amount)}</b>`,
-    `🏦 Ngân hàng: ${escapeTelegramHtml(bank.bankName || '')}`,
-    `🔢 Số tài khoản: <code>${escapeTelegramHtml(bank.accountNumber || '')}</code>`,
-    `🪪 Chủ tài khoản: ${escapeTelegramHtml(bank.accountHolder || '')}`,
-    `📌 Trạng thái: ${withdrawal.status === 'processing'
-      ? `Đang xử lý bởi Admin ${escapeTelegramHtml(withdrawal.claimedByTelegramId || '')}`
-      : 'Chờ Admin tiếp nhận'}`,
-    'QR là hướng dẫn chuyển khoản; không xác nhận giao dịch đã thanh toán.'
-  ].join('\n');
+    `📌 Trạng thái: ${statusText}`
+  ];
   const replyMarkup = withdrawal.status === 'processing'
     ? { inline_keyboard: [[
         { text: '📸 Gửi biên lai', callback_data: `wd:proof:${withdrawal.id}` },
@@ -846,27 +1639,81 @@ async function notifyAdminNewEmployeeWithdrawal(withdrawal, chatId = TELEGRAM_GR
         text: '✅ Tiếp nhận thanh toán',
         callback_data: `wd:claim:${withdrawal.id}`
       }]] };
-  try {
-    const message = await bot.telegram.sendPhoto(chatId, withdrawal.qrUrl, {
-      caption,
-      parse_mode: 'HTML',
-      reply_markup: replyMarkup
-    });
-    return { sent: true, messageId: message.message_id };
-  } catch (error) {
-    console.error(`[TG] Gửi QR rút tiền ${withdrawal.withdrawalCode} thất bại:`, error.message);
+
+  const privateText = [
+    ...commonLines,
+    '',
+    `🏦 Ngân hàng: ${escapeTelegramHtml(bank.bankName || '')}`,
+    `🔢 Số tài khoản: <code>${escapeTelegramHtml(bank.accountNumber || '')}</code>`,
+    `🪪 Chủ tài khoản: ${escapeTelegramHtml(bank.accountHolder || '')}`,
+    'Thông tin này chỉ gửi trong chat riêng của Admin; hãy kiểm tra trước khi chuyển khoản.'
+  ].join('\n');
+
+  if (privateChatId != null) {
     try {
-      const message = await bot.telegram.sendMessage(
-        chatId,
-        `${caption}\n\nQR: ${escapeTelegramHtml(withdrawal.qrUrl)}`,
-        { parse_mode: 'HTML', reply_markup: replyMarkup }
-      );
-      return { sent: true, messageId: message.message_id, qrImageWarning: error.message };
-    } catch (fallbackError) {
-      console.error(`[TG] Gửi thông báo rút tiền ${withdrawal.withdrawalCode} thất bại:`, fallbackError.message);
-      return { sent: false, error: fallbackError.message };
+      const message = await bot.telegram.sendMessage(String(privateChatId), privateText, {
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup
+      });
+      return { sent: true, messageId: message.message_id, chatId: String(privateChatId), private: true };
+    } catch (error) {
+      console.error(`[TG] Không thể gửi chi tiết rút tiền ${withdrawal.withdrawalCode} vào DM Admin; code=${error.code || error.name || 'Error'}`);
+      return { sent: false, error: 'Không gửi được thông tin vào DM riêng của Admin.' };
     }
   }
+
+  const deliveryResults = [];
+  try {
+    const { rows: adminChats } = await pool.query(
+      `SELECT telegram_id, chat_id FROM public.telegram_admin_chats ORDER BY telegram_id`
+    );
+    for (const adminChat of adminChats) {
+      if (!TELEGRAM_ADMIN_IDS.has(String(adminChat.telegram_id))) continue;
+      try {
+        const message = await bot.telegram.sendMessage(String(adminChat.chat_id), privateText, {
+          parse_mode: 'HTML',
+          reply_markup: replyMarkup
+        });
+        deliveryResults.push({ sent: true, messageId: message.message_id, chatId: String(adminChat.chat_id) });
+      } catch (error) {
+        console.warn(`[TG] Không thể gửi chi tiết rút tiền ${withdrawal.withdrawalCode} tới một DM Admin; code=${error.code || error.name || 'Error'}`);
+      }
+    }
+  } catch (error) {
+    console.error('[TG] Không thể tìm chat riêng Admin cho yêu cầu rút tiền:', error.code || error.name || 'Error');
+  }
+
+  if (deliveryResults.length) {
+    await recordAdminActivityAfterChange(
+      'system:bank-withdrawal-notifier',
+      null,
+      'employee_bank_details_sent_to_admin_dm',
+      'employee_withdrawal',
+      String(withdrawal.withdrawalCode || ''),
+      { privateRecipients: deliveryResults.length, channel: 'admin_private_telegram' }
+    );
+  }
+
+  let groupMessage = null;
+  if (TELEGRAM_GROUP_ID) {
+    try {
+      groupMessage = await bot.telegram.sendMessage(
+        TELEGRAM_GROUP_ID,
+        `${commonLines.join('\n')}\n\n${deliveryResults.length
+          ? 'Chi tiết tài khoản đã được gửi riêng cho Admin.'
+          : 'Admin hãy mở DM với bot và dùng /withdrawals để xem thông tin ngân hàng.'}`,
+        { parse_mode: 'HTML', reply_markup: replyMarkup }
+      );
+    } catch (error) {
+      console.error(`[TG] Không thể gửi thông báo rút tiền ${withdrawal.withdrawalCode} vào group; code=${error.code || error.name || 'Error'}`);
+    }
+  }
+  return {
+    sent: deliveryResults.some(result => result.sent),
+    messageId: groupMessage ? groupMessage.message_id : null,
+    chatId: groupMessage ? String(TELEGRAM_GROUP_ID) : null,
+    privateDeliveries: deliveryResults.length
+  };
 }
 
 const pendingActions = new Map();
@@ -874,6 +1721,15 @@ const pendingEmployeeFlows = new Map();
 const pendingOrderCancelNotes = new Map();
 const pendingWithdrawalProofs = new Map();
 const pendingWithdrawalRejections = new Map();
+
+async function deleteEmployeeBankInputMessage(ctx) {
+  if (!ctx || !ctx.chat || ctx.chat.type !== 'private' || !ctx.message || !ctx.message.message_id) return;
+  try {
+    await ctx.telegram.deleteMessage(ctx.chat.id, ctx.message.message_id);
+  } catch (error) {
+    console.warn(`[BANK_DATA] Could not delete private bank-input Telegram message; code=${error.code || error.name || 'Error'}`);
+  }
+}
 
 async function getAssignedTelegramOrder(orderCode, telegramId) {
   const result = await callApi('/api/telegram/employee/order-detail', { orderCode, telegramId });
@@ -898,7 +1754,7 @@ function telegramEmployeeOrderText(order, { detailsHidden = false } = {}) {
     rejected: 'Đã từ chối'
   };
   return [
-    `📦 <b>ĐƠN ${escapeTelegramHtml(order.orderCode)}</b>`,
+    `📦 <b>ĐƠN ${escapeTelegramHtml(formatOfficialOrderLabel(order.displayOrderNumber || order.orderNumber, order.orderCode))}</b>`,
     `Gói: ${escapeTelegramHtml(order.planName || order.plan || 'Dịch vụ')}`,
     `Khách: ${value(order.customerName || order.customerUsername, true)}`,
     `Số tiền: <b>${fmtMoney(order.amount)}</b>`,
@@ -967,14 +1823,14 @@ function renderTelegramEmployeeOrdersPage(orders, requestedPage = 0) {
   const pageOrders = orders.slice(start, start + EMPLOYEE_ORDERS_PAGE_SIZE);
   const text = pageOrders.length
     ? `📦 <b>ĐƠN CỦA BẠN</b> · ${page + 1}/${totalPages}\n\n` + pageOrders.map(order =>
-        `• <code>${escapeTelegramHtml(order.orderCode)}</code> — ${escapeTelegramHtml(order.planName || order.plan || 'Dịch vụ')}\n` +
+        `• <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.displayOrderNumber || order.orderNumber, order.orderCode))}</code> — ${escapeTelegramHtml(order.planName || order.plan || 'Dịch vụ')}\n` +
         `  ${fmtMoney(order.amount)} · ${escapeTelegramHtml(employeeOrderStatusLabel(order.status))}`
       ).join('\n\n')
     : '📦 <b>ĐƠN CỦA BẠN</b>\n\nBạn chưa có đơn nào được giao.';
   const keyboard = pageOrders.map(order => {
     const orderCode = String(order.orderCode || '');
     const buttons = [{
-      text: `📂 ${orderCode}`.slice(0, 40),
+      text: `📂 ${formatOfficialOrderLabel(order.displayOrderNumber || order.orderNumber, orderCode)}`.slice(0, 40),
       callback_data: `empord:open:${orderCode}:${page}`
     }];
     if (String(order.status || '').toLowerCase() === 'processing') {
@@ -1039,7 +1895,7 @@ bot.help(async (ctx) => {
     '/employee_report [username] — Báo cáo hoa hồng, số dư, tiền giữ và đã rút\n' +
     '/commission_rate [phần_trăm] — Xem/đổi tỷ lệ cho đơn mới (mặc định 20%)\n' +
     '/withdrawal_settings [tối_thiểu] [tối_đa|0] [on|off] — Xem/cấu hình rút tiền\n' +
-    '/withdrawals — Gửi lại các yêu cầu rút đang chờ kèm QR vào chat hiện tại\n' +
+    '/withdrawals — Xem yêu cầu rút và thông tin thanh toán trong DM riêng của Admin\n' +
     '/wallet_adjust &lt;username&gt; &lt;+/-số_tiền&gt; &lt;lý_do&gt; — Điều chỉnh ví có PIN và nhật ký\n' +
     '/contact — Mở liên hệ hỗ trợ\n' +
     '/cancel — Hủy thao tác nhập PIN/lý do đang chờ\n\n' +
@@ -1048,7 +1904,7 @@ bot.help(async (ctx) => {
     '<b>Quy trình nút</b>\n' +
     '• Group chỉ có nút “Tiếp nhận”; Admin/nhân viên mở DM để xem và xử lý đơn.\n' +
     '• Chỉ nhân viên được giao mới hoàn tất đơn; Admin có thể tiếp nhận đơn chưa được giao.\n' +
-    '• Rút tiền chỉ hoàn tất khi Admin đã tiếp nhận và gửi ảnh biên lai. QR không tự xác nhận thanh toán.\n' +
+    '• Chi tiết ngân hàng chỉ gửi trong DM Admin; rút tiền chỉ hoàn tất sau khi Admin gửi ảnh biên lai.\n' +
     '• Không gửi ADMIN_PIN trong group; /wallet_adjust dùng PIN cấu hình phía server.',
     { parse_mode: 'HTML', reply_markup: telegramContactKeyboard() }
   );
@@ -1091,7 +1947,7 @@ bot.command('pending', async (ctx) => {
     }
 
     const list = pending.slice(0, 10).map(o =>
-      `• <code>${escapeTelegramHtml(o.orderCode)}</code> — ${fmtMoney(o.amount)} — ${escapeTelegramHtml(String(o.customerName || 'N/A').replace(/\s+/g, ' ').slice(0, 80))}`
+      `• <code>${escapeTelegramHtml(formatOfficialOrderLabel(o.displayOrderNumber || o.orderNumber, o.orderCode))}</code> — ${fmtMoney(o.amount)} — ${escapeTelegramHtml(String(o.customerName || 'N/A').replace(/\s+/g, ' ').slice(0, 80))}`
     ).join('\n');
 
     await ctx.reply(
@@ -1374,7 +2230,7 @@ bot.command('admin', async ctx => {
     '/pending — Đơn đã thanh toán đang chờ\n' +
     '/wallet_adjust <username> <+/-amount> <reason> — Điều chỉnh số dư có audit/PIN\n' +
     '/employee_report [username] — Báo cáo hoa hồng/ví\n' +
-    '/withdrawals — Xem và gửi lại QR rút tiền\n' +
+    '/withdrawals — Xem chi tiết yêu cầu rút tiền trong DM Admin\n' +
     '/commission_rate — Xem/đổi tỷ lệ cho đơn mới\n' +
     '/withdrawal_settings — Xem/cấu hình mức rút',
     { parse_mode: 'HTML' }
@@ -1383,15 +2239,18 @@ bot.command('admin', async ctx => {
 
 bot.command('withdrawals', async ctx => {
   if (!isAdmin(ctx.from.id)) return;
+  if (ctx.chat.type !== 'private') {
+    return ctx.reply('Vì lý do bảo mật, hãy mở DM riêng với bot rồi dùng /withdrawals.');
+  }
   try {
-    const result = await callApi('/api/admin/telegram/employee-withdrawals', {}, 'GET');
+    const result = await callApi(`/api/admin/telegram/employee-withdrawals?telegramId=${encodeURIComponent(String(ctx.from.id))}`, {}, 'GET');
     const withdrawals = result.data && result.data.withdrawals;
     if (!result.success || !Array.isArray(withdrawals)) throw new Error(result.error || 'Không thể tải yêu cầu rút tiền.');
     if (!withdrawals.length) return ctx.reply('Không có yêu cầu rút tiền đang chờ.');
     for (const withdrawal of withdrawals.slice(0, 10)) {
       await notifyAdminNewEmployeeWithdrawal(withdrawal, ctx.chat.id);
     }
-    await ctx.reply(`Đã gửi ${Math.min(withdrawals.length, 10)} yêu cầu rút tiền đang chờ kèm QR vào chat này.`);
+    await ctx.reply(`Đã hiển thị ${Math.min(withdrawals.length, 10)} yêu cầu trong DM Admin bảo mật.`);
   } catch (error) {
     await ctx.reply(error.message || 'Không thể tải yêu cầu rút tiền.');
   }
@@ -1417,7 +2276,7 @@ bot.action(/^offer:([a-f0-9]{12})$/i, async ctx => {
         try {
           privateMessage = await ctx.telegram.sendMessage(
             ctx.from.id,
-            `Đang khóa đơn <code>${escapeTelegramHtml(data.orderCode)}</code> cho bạn…`,
+            `Đang khóa đơn <code>${escapeTelegramHtml(formatOfficialOrderLabel(data.displayOrderNumber || data.orderNumber, data.orderCode))}</code> cho bạn…`,
             { parse_mode: 'HTML' }
           );
         } catch (error) {
@@ -1616,9 +2475,10 @@ bot.action(/^(ord|ax|tk|pr):(hide|show|receive|claim|cancel|done|track):([^:]+)(
       chatId: telegramMessage.chat.id,
       messageId: telegramMessage.message_id
     });
+    const displayOrderNumber = await getTelegramOfferDisplayOrderNumber(normalizedOrderType, orderId);
     await ctx.answerCbQuery();
     return ctx.reply(
-      `Nhập ghi chú/lý do hủy và hoàn tiền cho đơn <code>${escapeTelegramHtml(orderId)}</code>.\n` +
+      `Nhập ghi chú/lý do hủy và hoàn tiền cho đơn <code>${escapeTelegramHtml(formatOfficialOrderLabel(displayOrderNumber, orderId))}</code>.\n` +
       'Ghi chú này sẽ hiển thị với khách trong mục “Ghi chú từ hệ thống” (5–1.000 ký tự).',
       { parse_mode: 'HTML' }
     );
@@ -2064,12 +2924,13 @@ bot.action(/^(complete|reject):(.+)$/, async (ctx) => {
   }
 
   const [, action, orderCode] = ctx.match;
-  pendingActions.set(ctx.from.id, { action, orderCode });
+  const displayOrderNumber = await getUnifiedOrderNumberByCode(orderCode);
+  pendingActions.set(ctx.from.id, { action, orderCode, displayOrderNumber });
   const actionName = action === 'complete' ? 'HOÀN THÀNH' : 'TỪ CHỐI';
 
   await ctx.answerCbQuery();
     await ctx.reply(
-    `🔐 Nhập mã PIN admin để <b>${actionName}</b> đơn <code>${orderCode}</code>:`,
+    `🔐 Nhập mã PIN admin để <b>${actionName}</b> đơn <code>${escapeTelegramHtml(formatOfficialOrderLabel(displayOrderNumber, orderCode))}</code>:`,
     { parse_mode: 'HTML' }
   );
 });
@@ -2080,10 +2941,11 @@ bot.action(/^ax:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
     return ctx.answerCbQuery('Vui lòng xử lý đơn trên trang quản trị; không nhập PIN trong nhóm.');
   }
   const [, action, orderId] = ctx.match;
-  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'automxh' });
+  const displayOrderNumber = await getTelegramOfferDisplayOrderNumber('automxh', orderId);
+  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'automxh', displayOrderNumber });
   await ctx.answerCbQuery();
   await ctx.reply(
-    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn AutoMXH <code>#${orderId}</code>:`,
+    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn AutoMXH <code>${escapeTelegramHtml(formatOfficialOrderLabel(displayOrderNumber, `AX-${orderId}`))}</code>:`,
     { parse_mode: 'HTML' }
   );
 });
@@ -2094,10 +2956,11 @@ bot.action(/^tk:(processing|completed|rejected):(\d{1,18})$/, async (ctx) => {
     return ctx.answerCbQuery('Vui lòng xử lý đơn trên trang quản trị; không nhập PIN trong nhóm.');
   }
   const [, action, orderId] = ctx.match;
-  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'tiktok' });
+  const displayOrderNumber = await getTelegramOfferDisplayOrderNumber('tiktok', orderId);
+  pendingActions.set(ctx.from.id, { action, orderId, orderType: 'tiktok', displayOrderNumber });
   await ctx.answerCbQuery();
   await ctx.reply(
-    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn TikTok #${orderId}:`,
+    `🔐 Nhập mã PIN admin để xác nhận <b>${action.toUpperCase()}</b> đơn TikTok <code>${escapeTelegramHtml(formatOfficialOrderLabel(displayOrderNumber, orderId))}</code>:`,
     { parse_mode: 'HTML' }
   );
 });
@@ -2133,7 +2996,10 @@ bot.on('text', async (ctx, next) => {
                 }
                 if (data.success) {
                     const orderId = pending.orderId || pending.orderCode;
-                    await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${escapeTelegramHtml(orderId)}</code>`, { parse_mode: 'HTML' });
+                    const displayOrderNumber = pending.displayOrderNumber ||
+                        await getTelegramOfferDisplayOrderNumber(pending.orderType || 'order', orderId);
+                    const displayOrderLabel = formatOfficialOrderLabel(displayOrderNumber, orderId);
+                    await ctx.reply(`${data.message || 'Thành công!'}\nĐơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`, { parse_mode: 'HTML' });
                 } else {
                     await ctx.reply(data.error || 'Lỗi xử lý');
                 }
@@ -2266,15 +3132,23 @@ bot.on('text', async (ctx, next) => {
     }
     if (flow.step === 'accountNumber') {
         const accountNumber = text.replace(/\s+/g, '');
-        if (!/^[A-Za-z0-9]{6,19}$/.test(accountNumber)) return ctx.reply('Số tài khoản cần gồm 6–19 ký tự chữ/số. Hãy nhập lại.');
+        if (!/^[A-Za-z0-9]{6,19}$/.test(accountNumber)) {
+            await deleteEmployeeBankInputMessage(ctx);
+            return ctx.reply('Số tài khoản cần gồm 6–19 ký tự chữ/số. Hãy nhập lại.');
+        }
         flow.accountNumber = accountNumber;
         flow.step = 'accountHolder';
         pendingEmployeeFlows.set(userId, flow);
+        await deleteEmployeeBankInputMessage(ctx);
         return ctx.reply('Nhập tên chủ tài khoản đúng như ngân hàng lưu (có thể nhập tiếng Việt có dấu):');
     }
     if (flow.step === 'accountHolder') {
         const accountHolder = normalizeBankAccountHolder(text);
-        if (!/^[A-Z0-9 ]{2,100}$/.test(accountHolder)) return ctx.reply('Tên chủ tài khoản không hợp lệ. Hãy nhập lại.');
+        if (!/^[A-Z0-9 ]{2,100}$/.test(accountHolder)) {
+            await deleteEmployeeBankInputMessage(ctx);
+            return ctx.reply('Tên chủ tài khoản không hợp lệ. Hãy nhập lại.');
+        }
+        await deleteEmployeeBankInputMessage(ctx);
         try {
             const result = await callApi('/api/telegram/employee/withdrawals', {
                 telegramId: String(userId),
@@ -2283,20 +3157,30 @@ bot.on('text', async (ctx, next) => {
                 accountNumber: flow.accountNumber,
                 accountHolder
             });
-            if (!result.success) return ctx.reply(result.error || 'Không thể tạo yêu cầu rút tiền.');
+            flow.accountNumber = '';
+            flow.bankBin = '';
+            flow.bankName = '';
+            if (!result.success) {
+                pendingEmployeeFlows.delete(userId);
+                return ctx.reply(result.error || 'Không thể tạo yêu cầu rút tiền. Hãy bắt đầu lại nếu muốn thử lần nữa.');
+            }
             pendingEmployeeFlows.delete(userId);
             const withdrawal = result.data.withdrawal;
             const notifyStatus = result.warning
                 ? `\n⚠️ ${result.warning} Admin có thể dùng /withdrawals để xem lại.`
-                : '\nQR chuyển khoản đã được gửi cho Admin.';
+                : '\nThông tin ngân hàng đã được gửi riêng cho Admin.';
             return ctx.reply(
                 `✅ Đã tạo yêu cầu <code>${escapeTelegramHtml(withdrawal.withdrawalCode)}</code>\n` +
                 `Số tiền: <b>${fmtMoney(withdrawal.amount)}</b>\n` +
                 `Số dư khả dụng còn: <b>${fmtMoney(withdrawal.wallet.available)}</b>\n` +
-                `${notifyStatus}\nQR không xác nhận tiền đã chuyển.`,
+                `${notifyStatus}\nYêu cầu chỉ hoàn tất sau khi Admin xác nhận giao dịch.`,
                 { parse_mode: 'HTML' }
             );
         } catch (error) {
+            flow.accountNumber = '';
+            flow.bankBin = '';
+            flow.bankName = '';
+            pendingEmployeeFlows.delete(userId);
             return ctx.reply(error.message || 'Không thể tạo yêu cầu rút tiền.');
         }
     }
@@ -2464,7 +3348,7 @@ if (crypto.createHash('sha256').update(SUPABASE_ROOT_CA_PEM).digest('hex') !== S
 function getPostgresConnectionOptions(connectionString) {
     const connectionUrl = String(connectionString || '').trim();
     if (!connectionUrl) {
-        return { connectionString: connectionUrl, ssl: { rejectUnauthorized: true } };
+        return { connectionString: connectionUrl, ssl: { rejectUnauthorized: true }, options: '-c timezone=UTC' };
     }
 
     let parsedUrl;
@@ -2509,14 +3393,19 @@ function getPostgresConnectionOptions(connectionString) {
     }
     const keyPassphrase = parsedUrl.searchParams.get('sslpassword');
     if (keyPassphrase) ssl.passphrase = keyPassphrase;
+    const configuredStartupOptions = parsedUrl.searchParams.get('options') || '';
 
     // node-postgres replaces the `ssl` object when SSL parameters remain in
     // the URL. Translate them above, then remove them and always require
     // verified TLS; a URL's sslmode must never silently disable verification.
-    for (const parameter of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword']) {
+    for (const parameter of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword', 'options']) {
         parsedUrl.searchParams.delete(parameter);
     }
-    return { connectionString: parsedUrl.toString(), ssl };
+    return {
+        connectionString: parsedUrl.toString(),
+        ssl,
+        options: [configuredStartupOptions, '-c timezone=UTC'].filter(Boolean).join(' ')
+    };
 }
 
 function readBoundedIntegerEnvironmentVariable(name, fallback, minimum, maximum) {
@@ -2570,13 +3459,16 @@ function createPostgresPoolConfig(connectionString, max, applicationName) {
 const pool = new Pool(createPostgresPoolConfig(process.env.DATABASE_URL, POSTGRES_POOL_SETTINGS.apiMax, 'tyoncao-api'));
 pool.on('error', (err) => console.error('[DB_POOL] api idle-client error:', err.code || err.name || 'Error'));
 
-async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messageId, errorMessage) {
+async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messageId, errorMessage, retryKind = 'new_order') {
     const normalizedCode = String(orderCode || '').trim().slice(0, 100);
     if (!normalizedCode) throw new Error('Thiếu mã đơn hàng khi ghi trạng thái Telegram.');
     await pool.query(
         `INSERT INTO public.admin_order_telegram_status
-            (order_code, status, attempted_by, attempted_at, telegram_message_id, sent_at, last_error, updated_at)
-         VALUES ($1, $2, $3, NOW(), $4, CASE WHEN $2 = 'sent' THEN NOW() ELSE NULL END, $5, NOW())
+            (order_code, status, attempted_by, attempted_at, telegram_message_id, sent_at,
+             last_error, retry_kind, attempts, next_retry_at, updated_at)
+         VALUES ($1, $2, $3, NOW(), $4, CASE WHEN $2 = 'sent' THEN NOW() ELSE NULL END,
+                 $5, $6, CASE WHEN $2 = 'failed' THEN 1 ELSE 0 END,
+                 CASE WHEN $2 = 'failed' AND $6 = 'new_order' THEN NOW() + INTERVAL '30 seconds' ELSE NULL END, NOW())
          ON CONFLICT (order_code) DO UPDATE SET
             status = EXCLUDED.status,
             attempted_by = EXCLUDED.attempted_by,
@@ -2584,13 +3476,27 @@ async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messa
             telegram_message_id = COALESCE(EXCLUDED.telegram_message_id, admin_order_telegram_status.telegram_message_id),
             sent_at = CASE WHEN EXCLUDED.status = 'sent' THEN EXCLUDED.sent_at ELSE admin_order_telegram_status.sent_at END,
             last_error = EXCLUDED.last_error,
+            retry_kind = EXCLUDED.retry_kind,
+            attempts = CASE
+                WHEN EXCLUDED.status = 'failed' THEN admin_order_telegram_status.attempts + 1
+                WHEN EXCLUDED.status = 'sent' THEN 0
+                ELSE admin_order_telegram_status.attempts
+            END,
+            next_retry_at = CASE
+                WHEN EXCLUDED.status = 'failed'
+                     AND EXCLUDED.retry_kind = 'new_order'
+                     AND admin_order_telegram_status.attempts + 1 < admin_order_telegram_status.max_attempts
+                    THEN NOW() + (LEAST(3600, (15 * POWER(2, admin_order_telegram_status.attempts + 1))::int) * INTERVAL '1 second')
+                ELSE NULL
+            END,
             updated_at = NOW()`,
         [
             normalizedCode,
             status,
             String(attemptedBy || 'system').slice(0, 100),
             messageId == null ? null : Number(messageId),
-            errorMessage ? String(errorMessage).slice(0, 500) : null
+            errorMessage ? String(errorMessage).slice(0, 500) : null,
+            String(retryKind || 'new_order').slice(0, 32)
         ]
     );
 }
@@ -3215,6 +4121,7 @@ async function initDB() {
     if (!pool) return;
     try {
         const { rows } = await pool.query('SELECT COUNT(*) FROM users');
+        await pool.query('ALTER TABLE public.users ADD COLUMN IF NOT EXISTS time_zone TEXT');
         console.log(`✅ Đã kết nối Supabase. Tổng số Users: ${rows[0].count}`);
     } catch (err) {
         console.error('❌ Lỗi kết nối Supabase:', err.message);
@@ -3565,8 +4472,19 @@ async function initAdminDashboardTables() {
                 telegram_message_id BIGINT,
                 sent_at TIMESTAMPTZ,
                 last_error VARCHAR(500),
+                retry_kind VARCHAR(32) NOT NULL DEFAULT 'new_order',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                next_retry_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
+        `);
+        await pool.query(`
+            ALTER TABLE public.admin_order_telegram_status
+                ADD COLUMN IF NOT EXISTS retry_kind VARCHAR(32) NOT NULL DEFAULT 'new_order',
+                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5,
+                ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ
         `);
         await pool.query(`
             CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
@@ -3742,6 +4660,13 @@ async function initEmployeeTelegramTables() {
                 bank_details_encrypted TEXT NOT NULL,
                 bank_details_iv VARCHAR(24) NOT NULL,
                 bank_details_tag VARCHAR(24) NOT NULL,
+                bank_details_wrapped_dek TEXT,
+                bank_details_wrapped_dek_iv VARCHAR(24),
+                bank_details_wrapped_dek_tag VARCHAR(24),
+                bank_details_key_version VARCHAR(64),
+                bank_details_key_reference VARCHAR(128),
+                bank_details_key_provider VARCHAR(24),
+                bank_details_algorithm VARCHAR(32),
                 qr_url TEXT,
                 status VARCHAR(16) NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending', 'processing', 'completed', 'rejected')),
@@ -3755,7 +4680,18 @@ async function initEmployeeTelegramTables() {
                 telegram_chat_id BIGINT,
                 telegram_message_id BIGINT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT employee_withdrawal_bank_envelope CHECK (
+                    (bank_details_wrapped_dek IS NULL AND bank_details_wrapped_dek_iv IS NULL
+                        AND bank_details_wrapped_dek_tag IS NULL AND bank_details_key_version IS NULL
+                        AND bank_details_key_reference IS NULL AND bank_details_key_provider IS NULL
+                        AND bank_details_algorithm IS NULL)
+                    OR
+                    (bank_details_wrapped_dek IS NOT NULL AND bank_details_wrapped_dek_iv IS NOT NULL
+                        AND bank_details_wrapped_dek_tag IS NOT NULL AND bank_details_key_version IS NOT NULL
+                        AND bank_details_key_reference IS NOT NULL AND bank_details_key_provider IS NOT NULL
+                        AND bank_details_algorithm = 'AES-256-GCM')
+                )
             )
         `);
         await pool.query(`
@@ -3764,6 +4700,13 @@ async function initEmployeeTelegramTables() {
                 ADD COLUMN IF NOT EXISTS bank_details_encrypted TEXT,
                 ADD COLUMN IF NOT EXISTS bank_details_iv VARCHAR(24),
                 ADD COLUMN IF NOT EXISTS bank_details_tag VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek TEXT,
+                ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek_iv VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek_tag VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_key_version VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS bank_details_key_reference VARCHAR(128),
+                ADD COLUMN IF NOT EXISTS bank_details_key_provider VARCHAR(24),
+                ADD COLUMN IF NOT EXISTS bank_details_algorithm VARCHAR(32),
                 ADD COLUMN IF NOT EXISTS qr_url TEXT,
                 ADD COLUMN IF NOT EXISTS claimed_by_telegram_id BIGINT,
                 ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ,
@@ -3778,6 +4721,29 @@ async function initEmployeeTelegramTables() {
         `);
         await pool.query(`ALTER TABLE public.employee_withdrawals ALTER COLUMN qr_url DROP NOT NULL`);
         await pool.query(`
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'employee_withdrawal_bank_envelope'
+                      AND conrelid = 'public.employee_withdrawals'::regclass
+                ) THEN
+                    ALTER TABLE public.employee_withdrawals
+                        ADD CONSTRAINT employee_withdrawal_bank_envelope
+                        CHECK (
+                            (bank_details_wrapped_dek IS NULL AND bank_details_wrapped_dek_iv IS NULL
+                                AND bank_details_wrapped_dek_tag IS NULL AND bank_details_key_version IS NULL
+                                AND bank_details_key_reference IS NULL AND bank_details_key_provider IS NULL
+                                AND bank_details_algorithm IS NULL)
+                            OR
+                            (bank_details_wrapped_dek IS NOT NULL AND bank_details_wrapped_dek_iv IS NOT NULL
+                                AND bank_details_wrapped_dek_tag IS NOT NULL AND bank_details_key_version IS NOT NULL
+                                AND bank_details_key_reference IS NOT NULL AND bank_details_key_provider IS NOT NULL
+                                AND bank_details_algorithm = 'AES-256-GCM')
+                        );
+                END IF;
+            END $$
+        `);
+        await pool.query(`
             CREATE INDEX IF NOT EXISTS employee_withdrawals_status_created_idx
             ON public.employee_withdrawals (status, created_at DESC)
         `);
@@ -3785,6 +4751,44 @@ async function initEmployeeTelegramTables() {
         console.error('Không thể khởi tạo hệ thống nhân viên Telegram/hoa hồng:', error.message);
         throw error;
     }
+}
+
+async function initBankEnvelopeSchema() {
+    if (!pool) return;
+    await pool.query(`
+        ALTER TABLE IF EXISTS public.affiliate_payouts
+            ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek TEXT,
+            ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek_iv VARCHAR(24),
+            ADD COLUMN IF NOT EXISTS bank_details_wrapped_dek_tag VARCHAR(24),
+            ADD COLUMN IF NOT EXISTS bank_details_key_version VARCHAR(64),
+            ADD COLUMN IF NOT EXISTS bank_details_key_reference VARCHAR(128),
+            ADD COLUMN IF NOT EXISTS bank_details_key_provider VARCHAR(24),
+            ADD COLUMN IF NOT EXISTS bank_details_algorithm VARCHAR(32)
+    `);
+    await pool.query(`
+        DO $$ BEGIN
+            IF to_regclass('public.affiliate_payouts') IS NOT NULL
+               AND NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'affiliate_payout_bank_envelope'
+                      AND conrelid = to_regclass('public.affiliate_payouts')
+               ) THEN
+                ALTER TABLE public.affiliate_payouts
+                    ADD CONSTRAINT affiliate_payout_bank_envelope
+                    CHECK (
+                        (bank_details_wrapped_dek IS NULL AND bank_details_wrapped_dek_iv IS NULL
+                            AND bank_details_wrapped_dek_tag IS NULL AND bank_details_key_version IS NULL
+                            AND bank_details_key_reference IS NULL AND bank_details_key_provider IS NULL
+                            AND bank_details_algorithm IS NULL)
+                        OR
+                        (bank_details_wrapped_dek IS NOT NULL AND bank_details_wrapped_dek_iv IS NOT NULL
+                            AND bank_details_wrapped_dek_tag IS NOT NULL AND bank_details_key_version IS NOT NULL
+                            AND bank_details_key_reference IS NOT NULL AND bank_details_key_provider IS NOT NULL
+                            AND bank_details_algorithm = 'AES-256-GCM')
+                    );
+            END IF;
+        END $$
+    `);
 }
 
 const TELEGRAM_EMPLOYEE_BANKS = Object.freeze([
@@ -3833,16 +4837,6 @@ function normalizeBankAccountHolder(value) {
         .toUpperCase()
         .replace(/[^A-Z0-9 ]/g, ' ')
         .replace(/\s+/g, ' ');
-}
-
-function buildEmployeeWithdrawalQrUrl(bank, accountNumber, accountHolder, withdrawalCode, amount) {
-    const base = `https://img.vietqr.io/image/${encodeURIComponent(bank.bin)}-${encodeURIComponent(accountNumber)}-compact2.png`;
-    const query = new URLSearchParams({
-        amount: String(amount),
-        addInfo: `TYON ${withdrawalCode}`,
-        accountName: accountHolder
-    });
-    return `${base}?${query.toString()}`;
 }
 
 async function getTelegramEmployee(client, telegramId) {
@@ -4773,18 +5767,68 @@ const ORDER_LIFECYCLE_TRANSITIONS = Object.freeze({
     REFUNDED: new Set(['REFUNDED'])
 });
 
-const EXTERNAL_REF_ELIGIBLE_SOURCES = new Set([
-    'tyon-shop',
-    'optimizer',
-    'blue-tick',
-    'automxh',
-    'order'
-]);
-
 function shouldShowExternalReference(source, externalReference) {
     if (!externalReference) return false;
     const normalizedSource = String(source || '').trim().toLowerCase();
-    return EXTERNAL_REF_ELIGIBLE_SOURCES.has(normalizedSource);
+    // TyonCao Shop has a customer-facing instant-delivery reference. Other
+    // order codes are backend identifiers and must not replace the numeric ID.
+    return normalizedSource === 'tyon-shop';
+}
+
+function formatOfficialOrderLabel(orderNumber, fallback = '') {
+    const safeNumber = Number(orderNumber);
+    return Number.isSafeInteger(safeNumber) && safeNumber > 0
+        ? `#${safeNumber}`
+        : String(fallback || '');
+}
+
+async function getUnifiedOrderNumberByCode(orderCode) {
+    const safeCode = String(orderCode || '').trim();
+    if (!safeCode) return null;
+    const { rows } = await pool.query(
+        `SELECT order_number FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+        [safeCode]
+    );
+    const orderNumber = Number(rows[0] && rows[0].order_number);
+    return Number.isSafeInteger(orderNumber) && orderNumber > 0 ? orderNumber : null;
+}
+
+async function getTelegramOfferOrderInternalId(orderType, orderId) {
+    const rawType = String(orderType || '').trim().toLowerCase();
+    const type = ({ ord: 'order', ax: 'automxh', tk: 'tiktok', pr: 'press' })[rawType] || rawType;
+    const id = String(orderId || '').trim();
+    if (!id) return null;
+
+    let orderCode = null;
+    if (type === 'order') {
+        orderCode = id;
+    } else if (type === 'automxh') {
+        orderCode = `AX-${id}`;
+    } else if (type === 'tiktok' || type === 'press') {
+        const sourceTable = type === 'tiktok' ? 'tiktok_channel_orders' : 'press_orders';
+        const { rows } = await pool.query(
+            `SELECT order_code FROM public.${sourceTable} WHERE id = $1 LIMIT 1`,
+            [id]
+        );
+        orderCode = rows[0] && rows[0].order_code;
+    }
+    if (!orderCode) return null;
+    const { rows } = await pool.query(
+        `SELECT internal_id FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+        [orderCode]
+    );
+    return rows[0] ? rows[0].internal_id : null;
+}
+
+async function getTelegramOfferDisplayOrderNumber(orderType, orderId) {
+    const internalId = await getTelegramOfferOrderInternalId(orderType, orderId);
+    if (!internalId) return null;
+    const { rows } = await pool.query(
+        `SELECT order_number FROM public.unified_orders WHERE internal_id = $1 LIMIT 1`,
+        [internalId]
+    );
+    const orderNumber = Number(rows[0] && rows[0].order_number);
+    return Number.isSafeInteger(orderNumber) && orderNumber > 0 ? orderNumber : null;
 }
 
 function mapLegacyToLifecycleStatus(legacyStatus, paidAmount = 0, totalAmount = 0) {
@@ -5235,7 +6279,8 @@ async function createUnifiedOrderTx(client, {
     createdAt = null,
     actorType = 'system',
     actorId = 'system',
-    providerName = null
+    providerName = null,
+    notifyTelegram = false
 }) {
     const safeOrderCode = String(orderCode || '').trim();
     if (!safeOrderCode) throw new Error('orderCode is required for unified_orders.');
@@ -5405,7 +6450,8 @@ async function createUnifiedOrderTx(client, {
             orderCode: safeOrderCode,
             orderNumber: Number(created.order_number),
             source: safeSource,
-            lifecycleStatus: resolvedLifecycle
+            lifecycleStatus: resolvedLifecycle,
+            notifyTelegram: Boolean(notifyTelegram)
         }
     });
 
@@ -5535,11 +6581,12 @@ function serializeUnifiedOrderForUser(row) {
         : null;
     const displayCode = extRef
         ? extRef
-        : (orderNumber ? String(orderNumber) : String(row.order_code || ''));
+        : (orderNumber ? String(orderNumber) : '');
     const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
     return {
         internalId: row.internal_id,
         orderNumber,
+        displayOrderNumber: orderNumber,
         orderCode: String(row.order_code || ''),
         displayCode,
         externalReference: extRef,
@@ -5585,6 +6632,7 @@ function serializeUnifiedOrderForAdmin(row) {
     return {
         internalId: row.internal_id,
         orderNumber,
+        displayOrderNumber: orderNumber || null,
         packageCode: row.order_code,
         orderCode: row.order_code,
         externalReference: extRef,
@@ -5642,11 +6690,10 @@ async function backfillUnifiedOrdersFromLegacy(client) {
             : planLower === 'manual_admin'
                 ? 'manual_admin'
                 : 'order';
-        const hasVcRef = /^VC-/i.test(String(row.order_code || ''));
         legacyRecords.push({
             orderCode: row.order_code,
-            externalReference: hasVcRef ? row.order_code : null,
-            showExternalReference: hasVcRef && ['optimizer', 'order'].includes(source),
+            externalReference: null,
+            showExternalReference: false,
             source,
             category: source === 'optimizer' ? 'Tối ưu hóa máy tính' : 'Dịch vụ',
             fulfillmentMode: 'manual',
@@ -5768,8 +6815,8 @@ async function backfillUnifiedOrdersFromLegacy(client) {
         const axCode = `AX-${row.id}`;
         legacyRecords.push({
             orderCode: axCode,
-            externalReference: axCode,
-            showExternalReference: true,
+            externalReference: null,
+            showExternalReference: false,
             source: 'automxh',
             category: 'Auto MXH',
             fulfillmentMode: 'auto_api',
@@ -5836,7 +6883,11 @@ async function backfillUnifiedOrdersFromLegacy(client) {
 
     legacyRecords.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
 
-    for (const rec of legacyRecords) {
+    const { rows: existingOrderRows } = await client.query('SELECT order_code FROM public.unified_orders');
+    const existingOrderCodes = new Set(existingOrderRows.map(r => String(r.order_code || '')));
+    const missingRecords = legacyRecords.filter(rec => rec.orderCode && !existingOrderCodes.has(String(rec.orderCode)));
+
+    for (const rec of missingRecords) {
         await createUnifiedOrderTx(client, rec);
     }
 
@@ -5847,6 +6898,7 @@ async function backfillUnifiedOrdersFromLegacy(client) {
             COALESCE((SELECT MAX(order_number) FROM public.unified_orders), 0) > 0
         )
     `);
+    return { totalScanned: legacyRecords.length, backfilled: missingRecords.length };
 }
 
 async function initUnifiedCommerceTables() {
@@ -5895,6 +6947,29 @@ async function initUnifiedCommerceTables() {
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
+        `);
+        await client.query(`
+            ALTER TABLE public.telegram_order_messages
+                ADD COLUMN IF NOT EXISTS order_internal_id UUID
+        `);
+        await client.query(`
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'telegram_order_messages_order_internal_id_fkey'
+                      AND conrelid = 'public.telegram_order_messages'::regclass
+                ) THEN
+                    ALTER TABLE public.telegram_order_messages
+                        ADD CONSTRAINT telegram_order_messages_order_internal_id_fkey
+                        FOREIGN KEY (order_internal_id)
+                        REFERENCES public.unified_orders(internal_id) ON DELETE SET NULL;
+                END IF;
+            END $$
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS telegram_order_messages_internal_order_idx
+                ON public.telegram_order_messages (order_internal_id, created_at DESC)
+                WHERE order_internal_id IS NOT NULL
         `);
         await client.query(`
             CREATE INDEX IF NOT EXISTS unified_orders_customer_created_idx
@@ -6053,9 +7128,8 @@ async function initUnifiedCommerceTables() {
                 WHERE status = 'pending'
         `);
 
-        await backfillUnifiedOrdersFromLegacy(client);
         await client.query('COMMIT');
-        console.log('✅ Unified Commerce Engine tables and backfill ready.');
+        console.log('✅ Unified Commerce Engine tables ready.');
     } catch (error) {
         try { await client.query('ROLLBACK'); } catch (_) {}
         console.error('❌ Không thể khởi tạo Unified Commerce Engine:', error.message);
@@ -6063,6 +7137,53 @@ async function initUnifiedCommerceTables() {
     } finally {
         client.release();
     }
+}
+
+async function runUnifiedCommerceBackfill() {
+    if (!pool) return { totalScanned: 0, backfilled: 0 };
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const summary = await backfillUnifiedOrdersFromLegacy(client);
+        await backfillTelegramOrderInternalReferences(client);
+        await client.query('COMMIT');
+        if (summary.backfilled > 0) {
+            console.log(`✅ [UnifiedCommerce] Đã đồng bộ ${summary.backfilled}/${summary.totalScanned} đơn lịch sử.`);
+        }
+        return summary;
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('❌ [UnifiedCommerce] Lỗi backfill đơn lịch sử:', error.message);
+        return { totalScanned: 0, backfilled: 0 };
+    } finally {
+        client.release();
+    }
+}
+
+async function backfillTelegramOrderInternalReferences(client) {
+    await client.query(`
+        UPDATE public.telegram_order_messages AS telegram_message
+        SET order_internal_id = unified_order.internal_id
+        FROM public.unified_orders AS unified_order
+        WHERE telegram_message.order_internal_id IS NULL
+          AND unified_order.order_code = CASE telegram_message.order_type
+              WHEN 'order' THEN telegram_message.order_id
+              WHEN 'automxh' THEN 'AX-' || telegram_message.order_id
+              WHEN 'tiktok' THEN (
+                  SELECT source_order.order_code
+                  FROM public.tiktok_channel_orders AS source_order
+                  WHERE source_order.id::text = telegram_message.order_id
+                  LIMIT 1
+              )
+              WHEN 'press' THEN (
+                  SELECT source_order.order_code
+                  FROM public.press_orders AS source_order
+                  WHERE source_order.id::text = telegram_message.order_id
+                  LIMIT 1
+              )
+              ELSE NULL
+          END
+    `);
 }
 
 async function processPendingOutboxEvents(limit = 25) {
@@ -6084,10 +7205,35 @@ async function processPendingOutboxEvents(limit = 25) {
         for (const evt of rows) {
             try {
                 if (evt.aggregate_type === 'order' && evt.payload && evt.payload.orderCode) {
-                    await client.query(
-                        `UPDATE public.unified_orders SET updated_at = NOW() WHERE internal_id = $1`,
+                    const { rows: orderRows } = await client.query(
+                        `SELECT order_code, source, lifecycle_status
+                         FROM public.unified_orders WHERE internal_id = $1 LIMIT 1`,
                         [evt.aggregate_id]
                     );
+                    const order = orderRows[0];
+                    if (order) {
+                        await client.query(
+                            `UPDATE public.unified_orders SET updated_at = NOW() WHERE internal_id = $1`,
+                            [evt.aggregate_id]
+                        );
+                        const source = String(order.source || '').toLowerCase();
+                        const shouldQueueTelegram =
+                            (evt.event_type === 'order.created' && evt.payload.notifyTelegram === true) ||
+                            (evt.event_type === 'order.status_changed' && source === 'manual_admin' &&
+                                String(evt.payload.toStatus || '').toUpperCase() === 'PAID');
+                        if (shouldQueueTelegram) {
+                            await client.query(
+                                `INSERT INTO public.admin_order_telegram_status
+                                    (order_code, status, attempted_by, attempted_at, last_error,
+                                     retry_kind, attempts, max_attempts, next_retry_at, updated_at)
+                                 VALUES ($1, 'failed', 'outbox', NOW(),
+                                         'Queued for Telegram delivery.', 'new_order', 0, 5,
+                                         NOW() + INTERVAL '60 seconds', NOW())
+                                 ON CONFLICT (order_code) DO NOTHING`,
+                                [order.order_code]
+                            );
+                        }
+                    }
                 }
                 await client.query(
                     `UPDATE public.outbox_events
@@ -6297,6 +7443,8 @@ function buildMimeRawMessage({
 async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = '', options = {}) {
     const safeOptions = options && typeof options === 'object' ? options : {};
     const logSubject = sanitizeEmailHeaderValue(safeOptions.logSubject || subject);
+    const requiresExplicitFromEmail = safeOptions.requireFromEmail === true;
+    const explicitFromEmail = sanitizeEmailHeaderValue(safeOptions.fromEmail || '');
 
     if (!['otp', 'password-reset'].includes(purpose)) {
         const error = 'Chỉ cho phép gửi email OTP hoặc xác thực đặt lại mật khẩu.';
@@ -6305,9 +7453,17 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
         return false;
     }
 
+    if (requiresExplicitFromEmail && (!explicitFromEmail || !isValidEmail(explicitFromEmail))) {
+        const error = 'OTP_EMAIL_FROM_ADDRESS is missing or invalid.';
+        console.error(`[Email] OTP sender configuration error: ${error}`);
+        await writeEmailLogToDB(to, logSubject, 'FAILED', error);
+        return false;
+    }
+
     if (!process.env.GMAIL_CLIENT_ID || !process.env.GMAIL_CLIENT_SECRET || !process.env.GMAIL_REFRESH_TOKEN) {
+        console.error('[Email] Gmail OAuth2 configuration error: GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, and GMAIL_REFRESH_TOKEN are required.');
         console.warn('⚠️ Chưa cấu hình GMAIL_API, không thể gửi mail.');
-        await writeEmailLogToDB(to, logSubject, 'FAILED', 'Missing GMAIL Config');
+        await writeEmailLogToDB(to, logSubject, 'FAILED', 'Missing Gmail OAuth2 credentials');
         return false;
     }
 
@@ -6321,9 +7477,9 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
             const { token } = await gmailOAuth2Client.getAccessToken();
-            const fromEmail = sanitizeEmailHeaderValue(
-                safeOptions.fromEmail || await resolveGmailSenderAddress(token)
-            );
+            const fromEmail = requiresExplicitFromEmail
+                ? explicitFromEmail
+                : sanitizeEmailHeaderValue(safeOptions.fromEmail || await resolveGmailSenderAddress(token));
             const message = buildMimeRawMessage({
                 to,
                 subject,
@@ -6350,14 +7506,28 @@ async function sendEmailCore(to, subject, htmlContent, retries = 3, purpose = ''
             });
 
             if (!response.ok) {
-                const errData = await response.json();
-                throw new Error(errData.error?.message || 'Gmail API error');
+                const errData = await response.json().catch(() => ({}));
+                const providerMessage = errData.error?.message || 'Gmail API error';
+                const error = new Error(providerMessage);
+                error.status = response.status;
+                if (requiresExplicitFromEmail &&
+                    (response.status === 400 || response.status === 403) &&
+                    /from header|sender|send.?as|not authorized|unauthori[sz]ed|permission/i.test(providerMessage)) {
+                    error.isOtpSenderConfigError = true;
+                    error.message = 'OTP_EMAIL_FROM_ADDRESS was rejected by Gmail. Verify that it is an authorized Gmail Send As alias and that the Gmail OAuth grant can send from it.';
+                }
+                throw error;
             }
 
             console.log(`[Email] Delivery succeeded recipientHash=${hashLogIdentifier(to)} attempt=${attempt}`);
             await writeEmailLogToDB(to, logSubject, 'SUCCESS');
             return true;
         } catch (error) {
+            if (error && error.isOtpSenderConfigError) {
+                console.error('[Email] OTP sender configuration error: OTP_EMAIL_FROM_ADDRESS is not an authorized Gmail Send As alias.');
+                await writeEmailLogToDB(to, logSubject, 'FAILED', error.message);
+                return false;
+            }
             console.error(`[Email] Delivery failed attempt=${attempt}/${retries}:`, error && (error.code || error.name) || 'Error');
             if (attempt === retries) {
                 await writeEmailLogToDB(to, logSubject, 'FAILED', error.message);
@@ -6632,7 +7802,7 @@ const emailTemplates = {
 </html>
 `,
 
-    otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'vi' }) => {
+    otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
         const copyByLang = {
             en: {
                 defaultAction: 'create account',
@@ -6653,7 +7823,7 @@ const emailTemplates = {
         const safeOtp = String(otp || '').trim();
         const safeLocation = sanitizeGeoLocationPart(location);
         const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
-        const brandName = sanitizeEmailHeaderValue(process.env.EMAIL_FROM_NAME || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
+        const safeBrandName = sanitizeEmailHeaderValue(brandName || process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
         const safeAction = sanitizeEmailHeaderValue(action || copy.defaultAction);
 
         const locationText = safeLocation ? `${copy.locationPrefix}${safeLocation}` : '';
@@ -6661,10 +7831,10 @@ const emailTemplates = {
         const outro = copy.outro(expiresInMinutes);
 
         return {
-            subject: copy.subject(brandName, safeOtp),
-            logSubject: copy.subject(brandName, '******'),
-            text: `${copy.intro(locationText, brandName, safeAction)} ${safeOtp}\n\n${outro}`,
-            html: `<p>${copy.intro(locationHtml, escapeHtml(brandName), `<strong>${escapeHtml(safeAction)}</strong>`)}</p><p><strong style="font-size:20px;letter-spacing:2px">${escapeHtml(safeOtp)}</strong></p><p>${escapeHtml(outro)}</p>`
+            subject: copy.subject(safeBrandName, includeCodeInSubject ? safeOtp : '').replace(/:\s*$/, ''),
+            logSubject: copy.subject(safeBrandName, includeCodeInSubject ? '******' : '').replace(/:\s*$/, ''),
+            text: `${copy.intro(locationText, safeBrandName, safeAction)}\n\n${safeOtp}\n\n${outro}`,
+            html: `<p>${copy.intro(locationHtml, escapeHtml(safeBrandName), `<strong>${escapeHtml(safeAction)}</strong>`)}</p><p><strong style="font-size:20px;letter-spacing:2px">${escapeHtml(safeOtp)}</strong></p><p>${escapeHtml(outro)}</p>`
         };
     }
 };
@@ -6672,6 +7842,107 @@ const emailTemplates = {
 /* ═══════════════════════════════════════════════════════════════════════════
    SECTION 17: EXPRESS SETUP
    ═══════════════════════════════════════════════════════════════════════════ */
+
+const TIME_ZONE_VALIDATION_CACHE_LIMIT = 256;
+const TIME_ZONE_FORMATTER_CACHE_LIMIT = 128;
+const TIME_ZONE_LOG_DEDUPE_MS = 5 * 60 * 1000;
+const timeZoneValidationCache = new Map();
+const timeZoneFormatterCache = new Map();
+const invalidTimeZoneLogCache = new Map();
+
+function cacheTimeZoneValue(cache, key, value, limit) {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > limit) cache.delete(cache.keys().next().value);
+    return value;
+}
+
+function normalizeIanaTimeZone(value) {
+    if (typeof value !== 'string') return null;
+    const candidate = value.trim();
+    if (!candidate || candidate.length > 100 || /[\r\n\0,]/.test(candidate)) return null;
+    if (timeZoneValidationCache.has(candidate)) {
+        const cached = timeZoneValidationCache.get(candidate);
+        timeZoneValidationCache.delete(candidate);
+        timeZoneValidationCache.set(candidate, cached);
+        return cached;
+    }
+    let normalized = null;
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+        normalized = candidate;
+    } catch (_) {
+        normalized = null;
+    }
+    return cacheTimeZoneValue(timeZoneValidationCache, candidate, normalized, TIME_ZONE_VALIDATION_CACHE_LIMIT);
+}
+
+function logInvalidTimeZone(value, source) {
+    const fingerprint = crypto.createHash('sha256').update(String(value || '').slice(0, 100), 'utf8').digest('hex').slice(0, 16);
+    const now = Date.now();
+    const lastLoggedAt = invalidTimeZoneLogCache.get(fingerprint) || 0;
+    if (now - lastLoggedAt < TIME_ZONE_LOG_DEDUPE_MS) return;
+    cacheTimeZoneValue(invalidTimeZoneLogCache, fingerprint, now, 512);
+    console.warn(`[TimeZone] Ignored invalid ${source} IANA timezone input; falling back safely.`);
+}
+
+function getTimeZoneFormatter(timeZone) {
+    const normalized = normalizeIanaTimeZone(timeZone) || 'UTC';
+    if (timeZoneFormatterCache.has(normalized)) {
+        const cached = timeZoneFormatterCache.get(normalized);
+        timeZoneFormatterCache.delete(normalized);
+        timeZoneFormatterCache.set(normalized, cached);
+        return cached;
+    }
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: normalized,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
+    return cacheTimeZoneValue(timeZoneFormatterCache, normalized, formatter, TIME_ZONE_FORMATTER_CACHE_LIMIT);
+}
+
+function getTimeZoneParts(date, timeZone) {
+    return Object.fromEntries(getTimeZoneFormatter(timeZone)
+        .formatToParts(date)
+        .filter(part => part.type !== 'literal')
+        .map(part => [part.type, part.value]));
+}
+
+function getZonedDateKey(date = new Date(), timeZone = 'UTC') {
+    const parts = getTimeZoneParts(date, timeZone);
+    return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function formatZonedIsoWithOffset(date, timeZone) {
+    const safeDate = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(safeDate.getTime())) return null;
+    const parts = getTimeZoneParts(safeDate, timeZone);
+    const year = Number(parts.year);
+    const month = Number(parts.month);
+    const day = Number(parts.day);
+    const hour = Number(parts.hour) % 24;
+    const minute = Number(parts.minute);
+    const second = Number(parts.second);
+    const milliseconds = safeDate.getUTCMilliseconds();
+    const localAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second, milliseconds);
+    const offsetMinutes = Math.round((localAsUtcMs - safeDate.getTime()) / 60000);
+    const sign = offsetMinutes >= 0 ? '+' : '-';
+    const absoluteOffset = Math.abs(offsetMinutes);
+    const datePart = `${String(year).padStart(4, '0')}-${parts.month}-${parts.day}`;
+    const timePart = `${String(hour).padStart(2, '0')}:${parts.minute}:${parts.second}.${String(milliseconds).padStart(3, '0')}`;
+    return `${datePart}T${timePart}${sign}${String(Math.floor(absoluteOffset / 60)).padStart(2, '0')}:${String(absoluteOffset % 60).padStart(2, '0')}`;
+}
+
+function createApiTimeMetadata(timeZone) {
+    const now = new Date();
+    const normalizedTimeZone = normalizeIanaTimeZone(timeZone) || 'UTC';
+    return {
+        server_time_utc: now.toISOString(),
+        user_timezone: normalizedTimeZone,
+        local_time: formatZonedIsoWithOffset(now, normalizedTimeZone)
+    };
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -7069,10 +8340,6 @@ const shopGoogleLoginLimiter = rateLimit({
     legacyHeaders: false,
     message: { success: false, error: 'Quá nhiều lần xác thực Google. Vui lòng thử lại sau.' }
 });
-const pollingLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, max: 500,
-    message: { error: 'Quá nhiều request. Vui lòng thử lại sau.' }
-});
 const notificationLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, max: 1000,
     message: { error: 'Quá nhiều request thông báo. Vui lòng thử lại sau.' }
@@ -7085,7 +8352,6 @@ const publicKeyLookupLimiter = rateLimit({
     message: { success: false, error: 'Quá nhiều lượt kiểm tra mã. Vui lòng thử lại sau.' }
 });
 
-app.use('/api/order-status/', pollingLimiter);
 app.use('/api/user/notifications', notificationLimiter);
 app.use('/api/admin/', adminLimiter);
 
@@ -7129,8 +8395,8 @@ app.use(cors({
     origin: CORS_ALLOWED_ORIGINS,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Idempotency-Key'],
-    exposedHeaders: ['X-Request-ID']
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Idempotency-Key', 'X-Time-Zone'],
+    exposedHeaders: ['X-Request-ID', 'X-Server-Time-UTC', 'X-User-Time-Zone']
 }));
 
 app.use((req, res, next) => {
@@ -7174,6 +8440,29 @@ app.use('/api/user/submit-kyc', express.json({ limit: '11mb' }));
 app.use('/api/press/orders', express.json({ limit: '14mb' }));
 app.use('/api/admin/forum/members', express.json({ limit: '7mb' }));
 app.use(express.json({ limit: '4mb' }));
+
+app.use((req, res, next) => {
+    const rawTimeZone = req.get('X-Time-Zone');
+    const browserTimeZone = normalizeIanaTimeZone(rawTimeZone);
+    if (rawTimeZone && !browserTimeZone) logInvalidTimeZone(rawTimeZone, 'request');
+    req.browserTimeZone = browserTimeZone;
+    req.accountTimeZone = null;
+    req.timeZone = browserTimeZone || 'UTC';
+    res.vary('X-Time-Zone');
+
+    const originalJson = res.json.bind(res);
+    res.json = body => {
+        const time = createApiTimeMetadata(req.timeZone || 'UTC');
+        res.setHeader('X-Server-Time-UTC', time.server_time_utc);
+        res.setHeader('X-User-Time-Zone', time.user_timezone);
+        if (body && typeof body === 'object' && !Array.isArray(body) && !Object.prototype.hasOwnProperty.call(body, 'time')) {
+            body = { ...body, time };
+        }
+        return originalJson(body);
+    };
+    return next();
+});
+
 setupTelegramWebhook(app);
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -7194,7 +8483,7 @@ async function requireUserSession(req, res, next) {
         const token = authHeader.substring(7);
         const tokenHash = hashSessionToken(token);
         const { rows } = await pool.query(`
-            SELECT s.*, u.status AS user_status
+            SELECT s.*, u.status AS user_status, u.time_zone AS user_time_zone
             FROM sessions s
             LEFT JOIN users u ON LOWER(s.username) = LOWER(u.username)
             WHERE s.token = $1 OR s.token = $2
@@ -7209,6 +8498,9 @@ async function requireUserSession(req, res, next) {
             return res.status(401).json({ success: false, error: 'Phiên không hợp lệ', code: 'INVALID_TOKEN' });
         }
         const session = rows[0];
+        req.accountTimeZone = normalizeIanaTimeZone(session.user_time_zone);
+        if (session.user_time_zone && !req.accountTimeZone) logInvalidTimeZone(session.user_time_zone, 'stored account');
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
         const now = Date.now();
         const lastActivity = new Date(session.last_activity).getTime();
         const createdAt = new Date(session.created_at).getTime();
@@ -7270,7 +8562,7 @@ async function requireAuthOnly(req, res, next) {
         const tokenHash = hashSessionToken(token);
 
         const { rows } = await pool.query(`
-            SELECT s.*, u.status AS user_status
+            SELECT s.*, u.status AS user_status, u.time_zone AS user_time_zone
             FROM sessions s
             LEFT JOIN users u ON LOWER(s.username) = LOWER(u.username)
             WHERE s.token = $1 OR s.token = $2
@@ -7286,6 +8578,9 @@ async function requireAuthOnly(req, res, next) {
         }
         
         const session = rows[0];
+        req.accountTimeZone = normalizeIanaTimeZone(session.user_time_zone);
+        if (session.user_time_zone && !req.accountTimeZone) logInvalidTimeZone(session.user_time_zone, 'stored account');
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
         const now = Date.now();
         const expiresAt = session.expires_at ? new Date(session.expires_at).getTime() : null;
         const createdAt = new Date(session.created_at).getTime();
@@ -8545,8 +9840,8 @@ async function createPcmbOrder(req, res) {
 
         const unifiedOrder = await createUnifiedOrderTx(client, {
             orderCode: newOrder.orderCode,
-            externalReference: newOrder.orderCode,
-            showExternalReference: true,
+            externalReference: null,
+            showExternalReference: false,
             source: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'optimizer' : 'order',
             category: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'Tối ưu hóa máy tính' : 'Dịch vụ',
             fulfillmentMode: 'manual',
@@ -8569,8 +9864,11 @@ async function createPcmbOrder(req, res) {
             paidAt,
             createdAt: paidAt,
             actorType: 'user',
-            actorId: dbUser.username
+            actorId: dbUser.username,
+            notifyTelegram: true
         });
+        newOrder.orderNumber = Number(unifiedOrder.order_number) || null;
+        newOrder.internalId = unifiedOrder.internal_id;
 
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
@@ -8589,6 +9887,7 @@ async function createPcmbOrder(req, res) {
             success: true,
             orderCode,
             orderNumber: Number(unifiedOrder.order_number) || null,
+            displayOrderNumber: Number(unifiedOrder.order_number) || null,
             internalId: unifiedOrder.internal_id,
             amount: totalAmount,
             packageOption,
@@ -8616,39 +9915,6 @@ async function createPcmbOrder(req, res) {
 
 app.post('/api/create-order', requireUserSession, requireActiveUser, createPcmbOrder);
 app.post('/api/create-optimizer-order', requireUserSession, requireActiveUser, createPcmbOrder);
-
-app.get('/api/order-status/:orderCode', requireUserSession, async (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    try {
-        const { orderCode } = req.params;
-        const { rows } = await pool.query(
-            `SELECT order_code, status, key, amount, paid_amount, paid_at, plan_name, note
-             FROM orders
-             WHERE order_code = $1 AND LOWER(customer_username) = LOWER($2)
-             LIMIT 1`,
-            [orderCode, req.username]
-        );
-        if (rows.length === 0) {
-            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
-        }
-        const o = rows[0];
-        
-        res.json({
-            success: true, 
-            orderCode: o.order_code, 
-            status: o.status,
-            key: (o.status === 'paid' || o.status === 'completed') ? o.key : null,
-            amount: Number(o.amount), 
-            paidAmount: Number(o.paid_amount || 0),
-            paidAt: o.paid_at, 
-            planName: o.plan_name,
-            note: o.note || ''
-        });
-    } catch (err) {
-        console.error('Lỗi check order:', err);
-        res.status(500).json({ success: false, error: 'Lỗi server' });
-    }
-});
 
 function isTyonShopPurchaseEntry(purchase) {
     if (!purchase || typeof purchase !== 'object') return false;
@@ -9307,9 +10573,12 @@ app.post('/api/assistant/chat', requireUserSession, requireActiveUser, assistant
 });
 
 function serializePressOrder(order) {
+    const displayOrderNumber = Number(order.order_number) || null;
     return {
         id: Number(order.id),
         order_code: order.order_code,
+        display_order_number: displayOrderNumber,
+        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
         customer_username: order.customer_username || null,
         publication_id: Number(order.publication_id),
         publication_key: order.publication_key,
@@ -9330,9 +10599,12 @@ function serializePressOrder(order) {
 }
 
 function serializeTikTokChannelOrder(order) {
+    const displayOrderNumber = Number(order.order_number) || null;
     return {
         id: String(order.id),
         order_code: String(order.order_code || ''),
+        display_order_number: displayOrderNumber,
+        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
         channel_id: Number(order.channel_id),
         channel_title: String(order.channel_title || ''),
         channel_username: String(order.channel_username || ''),
@@ -9363,9 +10635,12 @@ function serializeSmmService(service) {
 }
 
 function serializeSmmOrder(order) {
+    const displayOrderNumber = Number(order.order_number) || null;
     return {
         id: String(order.id),
         order_code: String(order.order_code || ''),
+        display_order_number: displayOrderNumber,
+        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
         customer_username: String(order.customer_username || ''),
         service_id: Number(order.service_id),
         platform: String(order.platform || ''),
@@ -9647,12 +10922,12 @@ app.get('/api/smm/orders', requireUserSession, async (req, res) => {
         const requestedLimit = Number.parseInt(req.query.limit, 10);
         const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 50) : 30;
         const { rows } = await pool.query(
-            `SELECT id, order_code, customer_username, service_id, platform, service_name,
-                    target_url, quantity, price_per_1000_vnd, charge_vnd, status,
-                    admin_note, refunded_at, created_at, updated_at
-             FROM public.smm_orders
-             WHERE LOWER(customer_username) = LOWER($1)
-             ORDER BY created_at DESC
+            `SELECT smm_order.*, unified_order.order_number
+             FROM public.smm_orders AS smm_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = smm_order.order_code
+             WHERE LOWER(smm_order.customer_username) = LOWER($1)
+             ORDER BY smm_order.created_at DESC
              LIMIT $2`,
             [req.username, limit]
         );
@@ -9702,12 +10977,12 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             [String(req.username).toLowerCase(), requestKey]
         );
         const { rows: previousOrders } = await client.query(
-            `SELECT id, order_code, customer_username, service_id, platform, service_name,
-                    target_url, quantity, price_per_1000_vnd, charge_vnd, status,
-                    admin_note, refunded_at, request_hash, created_at, updated_at
-             FROM public.smm_orders
-             WHERE LOWER(customer_username) = LOWER($1) AND request_key = $2
-             FOR UPDATE`,
+            `SELECT smm_order.*, unified_order.order_number
+             FROM public.smm_orders AS smm_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = smm_order.order_code
+             WHERE LOWER(smm_order.customer_username) = LOWER($1) AND smm_order.request_key = $2
+             FOR UPDATE OF smm_order`,
             [req.username, requestKey]
         );
         if (previousOrders.length) {
@@ -9820,7 +11095,7 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             actorType: 'user',
             actorId: user.username
         });
-        const notice = `Đơn SMM ${orderCode} đã thanh toán và đang chờ admin xử lý thủ công.`;
+        const notice = `Đơn SMM ${formatOfficialOrderLabel(unifiedOrder.order_number, orderCode)} đã thanh toán và đang chờ admin xử lý thủ công.`;
         await insertUserNotification(client, {
             username: user.username,
             title: 'Đã tạo đơn SMM — đang chờ xử lý',
@@ -9838,7 +11113,7 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             data: {
                 balance_after: debitResult.balanceAfter,
                 order: {
-                    ...serializeSmmOrder(inserted[0]),
+                    ...serializeSmmOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
                     orderNumber: Number(unifiedOrder.order_number) || null,
                     internalId: unifiedOrder.internal_id
                 }
@@ -10149,12 +11424,12 @@ app.get('/api/tiktok/orders', requireUserSession, async (req, res) => {
             ? Math.min(Math.max(requestedLimit, 1), 50)
             : 30;
         const { rows } = await pool.query(
-            `SELECT id, order_code, channel_id, channel_title, channel_username,
-                    category, market, followers, likes, price_vnd, status, admin_note,
-                    created_at, updated_at
-             FROM public.tiktok_channel_orders
-             WHERE LOWER(customer_username) = LOWER($1)
-             ORDER BY created_at DESC
+            `SELECT source_order.*, unified_order.order_number
+             FROM public.tiktok_channel_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = source_order.order_code
+             WHERE LOWER(source_order.customer_username) = LOWER($1)
+             ORDER BY source_order.created_at DESC
              LIMIT $2`,
             [req.username, limit]
         );
@@ -10279,17 +11554,18 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
             metadata: { followers: Number(channel.followers) || 0, likes: Number(channel.likes) || 0 },
             createdAt: inserted[0].created_at,
             actorType: 'user',
-            actorId: user.username
+            actorId: user.username,
+            notifyTelegram: true
         });
         await client.query('COMMIT');
         transactionOpen = false;
 
         const order = {
-            ...serializeTikTokChannelOrder(inserted[0]),
+            ...serializeTikTokChannelOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
             orderNumber: Number(unifiedOrder.order_number) || null,
             internalId: unifiedOrder.internal_id
         };
-        const orderNotice = `Đơn mua kênh TikTok ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
+        const orderNotice = `Đơn mua kênh TikTok ${formatOfficialOrderLabel(order.orderNumber, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
             title: 'Đã tạo đơn mua kênh — đang chờ xử lý',
@@ -10818,12 +12094,12 @@ app.get('/api/press/orders', requireUserSession, async (req, res) => {
             ? Math.min(Math.max(requestedLimit, 1), 50)
             : 20;
         const { rows } = await pool.query(
-            `SELECT id, order_code, publication_id, publication_key, publication_name,
-                    publication_url, title, contact, docx_object_key, docx_filename,
-                    price_vnd, status, admin_note, created_at, updated_at
-             FROM public.press_orders
-             WHERE LOWER(customer_username) = LOWER($1)
-             ORDER BY created_at DESC
+            `SELECT source_order.*, unified_order.order_number
+             FROM public.press_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = source_order.order_code
+             WHERE LOWER(source_order.customer_username) = LOWER($1)
+             ORDER BY source_order.created_at DESC
              LIMIT $2`,
             [req.username, limit]
         );
@@ -10982,7 +12258,8 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             systemNote: note || '',
             createdAt: inserted[0].created_at,
             actorType: 'user',
-            actorId: user.username
+            actorId: user.username,
+            notifyTelegram: true
         });
 
         await client.query('COMMIT');
@@ -10990,11 +12267,11 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         docxUploaded = false;
 
         const order = {
-            ...serializePressOrder(inserted[0]),
+            ...serializePressOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
             orderNumber: Number(unifiedOrder.order_number) || null,
             internalId: unifiedOrder.internal_id
         };
-        const orderNotice = `Đơn lên báo ${order.order_code} đã được thanh toán và đang chờ admin xử lý.`;
+        const orderNotice = `Đơn lên báo ${formatOfficialOrderLabel(order.orderNumber, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
             title: 'Đã tạo đơn lên báo — đang chờ xử lý',
@@ -11004,23 +12281,8 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             targetUrl: '/user/orders.html'
         }).catch(error => console.error('Không thể tạo thông báo đơn lên báo:', error.message));
 
-        if (TELEGRAM_ENABLED && bot && TELEGRAM_GROUP_ID) {
-            const message = [
-                '🔔 <b>ĐƠN LÊN BÁO MỚI</b>',
-                `🆔 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
-                `👤 Khách: ${escapeTelegramHtml(user.full_name || user.username)} (@${escapeTelegramHtml(user.username)})`,
-                `📰 Đầu báo: ${escapeTelegramHtml(publication.name)}`,
-                `💰 Giá: <b>${fmtMoney(price)}</b>`,
-                `📝 Tiêu đề: ${escapeTelegramHtml(title)}`,
-                `📲 Liên hệ: ${escapeTelegramHtml(contact)}`,
-                `📎 DOCX: ${escapeTelegramHtml(docx ? docx.name : 'chưa đính kèm')}`,
-                '📌 Trạng thái: Chờ admin tiếp nhận'
-            ].join('\n');
-            sendGroupOrderOffer('press', order.id, message)
-                .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
-        } else if (TELEGRAM_ENABLED && !TELEGRAM_GROUP_ID) {
-            console.warn(`Không gửi thông báo đơn báo chí ${order.order_code}: chưa cấu hình TELEGRAM_GROUP_ID.`);
-        }
+        notifyAdminNewPressOrder(order)
+            .catch(error => console.error('Không thể gửi Telegram đơn báo chí:', error.message));
 
         return res.status(201).json({
             success: true,
@@ -11369,28 +12631,37 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
 
     try {
         const { rows: orderRows } = await pool.query(
-            `SELECT order_code, customer_name, customer_username, customer_phone,
-                    plan_name, amount, paid_amount, status, created_at, paid_at, note
-             FROM public.orders
-             WHERE order_code = $1`,
+            `SELECT account_order.order_code, unified_order.order_number,
+                    account_order.customer_name, account_order.customer_username,
+                    account_order.customer_phone, account_order.plan_name,
+                    account_order.amount, account_order.paid_amount, account_order.status,
+                    account_order.created_at, account_order.paid_at, account_order.note
+             FROM public.orders AS account_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = account_order.order_code
+             WHERE account_order.order_code = $1`,
             [orderCode]
         );
         if (!orderRows.length) {
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
         }
         const order = orderRows[0];
+        const displayOrderLabel = formatOfficialOrderLabel(order.order_number, order.order_code);
         if (['pending', 'underpaid'].includes(order.status) || Number(order.paid_amount) < Number(order.amount)) {
             return res.status(409).json({ success: false, error: 'Đơn chưa được thanh toán đủ nên không thể gửi thông báo Telegram.' });
         }
 
         const { rows: lockRows } = await pool.query(
             `INSERT INTO public.admin_order_telegram_status
-                (order_code, status, attempted_by, attempted_at, updated_at)
-             VALUES ($1, 'sending', $2, NOW(), NOW())
+                (order_code, status, attempted_by, attempted_at, retry_kind, updated_at)
+             VALUES ($1, 'sending', $2, NOW(), 'manual_status', NOW())
              ON CONFLICT (order_code) DO UPDATE SET
                 status = 'sending',
                 attempted_by = EXCLUDED.attempted_by,
                 attempted_at = NOW(),
+                retry_kind = 'manual_status',
+                attempts = 0,
+                next_retry_at = NULL,
                 last_error = NULL,
                 updated_at = NOW()
              WHERE admin_order_telegram_status.status <> 'sending'
@@ -11417,7 +12688,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
         const text = [
             '📦 <b>CẬP NHẬT TRẠNG THÁI ĐƠN HÀNG</b>',
             '',
-            `🆔 Mã đơn: <code>${escapeTelegramHtml(order.order_code)}</code>`,
+            `🆔 Mã đơn: <code>${escapeTelegramHtml(displayOrderLabel)}</code>`,
             `👤 Khách hàng: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'Khách hàng')}`,
             order.customer_username ? `Tài khoản: <code>${escapeTelegramHtml(order.customer_username)}</code>` : '',
             order.customer_phone ? `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customer_phone)}` : '',
@@ -11435,7 +12706,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
             telegramMessage = await sendGroupOrderOffer('order', orderCode, text, { terminal });
         } catch (error) {
             try {
-                await recordOrderTelegramDelivery(orderCode, 'failed', req.admin.username, null, error.message);
+                await recordOrderTelegramDelivery(orderCode, 'failed', req.admin.username, null, error.message, 'manual_status');
             } catch (statusError) {
                 console.error(`Không thể lưu trạng thái Telegram lỗi của đơn ${orderCode}:`, statusError.message);
             }
@@ -11448,7 +12719,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
 
         let statusWarning = null;
         try {
-            await recordOrderTelegramDelivery(orderCode, 'sent', req.admin.username, telegramMessage.message_id);
+            await recordOrderTelegramDelivery(orderCode, 'sent', req.admin.username, telegramMessage.message_id, null, 'manual_status');
         } catch (error) {
             console.error(`Đã gửi Telegram đơn ${orderCode} nhưng không thể lưu trạng thái:`, error.message);
             statusWarning = 'Tin nhắn đã gửi nhưng máy chủ không lưu được trạng thái Telegram.';
@@ -11463,7 +12734,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
         );
         return res.json({
             success: true,
-            message: `Đã gửi trạng thái đơn ${orderCode} tới Telegram.`,
+            message: `Đã gửi trạng thái đơn ${displayOrderLabel} tới Telegram.`,
             telegramStatus: 'sent',
             telegramSentAt: new Date().toISOString(),
             statusWarning,
@@ -11625,6 +12896,7 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
             order: {
                 orderCode: order.order_code,
                 orderNumber: Number(unifiedOrder.order_number) || null,
+                displayOrderNumber: Number(unifiedOrder.order_number) || null,
                 internalId: unifiedOrder.internal_id,
                 customerName: order.customer_name,
                 customerUsername: order.customer_username || '',
@@ -12210,23 +13482,34 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
         let canClaim = false;
         let alreadyAssigned = false;
         let displayOrderCode = offer.orderId;
+        let displayOrderNumber = null;
         let currentStatus = 'pending';
         if (offer.orderType === 'order') {
             const { rows } = await pool.query(
-                `SELECT order_code, status, amount, paid_amount, assigned_employee,
-                        assigned_employee_telegram_id,
-                        customer_name, customer_username, customer_phone
-                 FROM public.orders WHERE order_code = $1`,
+                `SELECT account_order.order_code, unified_order.order_number,
+                        unified_order.internal_id AS unified_internal_id,
+                        account_order.status, account_order.amount, account_order.paid_amount,
+                        account_order.assigned_employee, account_order.assigned_employee_telegram_id,
+                        account_order.customer_name, account_order.customer_username,
+                        account_order.customer_phone
+                 FROM public.orders AS account_order
+                 LEFT JOIN public.unified_orders AS unified_order
+                   ON unified_order.order_code = account_order.order_code
+                 WHERE account_order.order_code = $1`,
                 [offer.orderId]
             );
             order = rows[0];
             if (!order || !['paid', 'processing'].includes(order.status)) {
                 return res.status(409).json({ success: false, error: 'Đơn không còn khả dụng để tiếp nhận.' });
             }
+            if (offer.internalId && order.unified_internal_id !== offer.internalId) {
+                return res.status(409).json({ success: false, error: 'Liên kết Bot không khớp bản ghi đơn hàng.' });
+            }
             if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
                 return res.status(409).json({ success: false, error: 'Đơn chưa thanh toán đủ.' });
             }
             displayOrderCode = order.order_code;
+            displayOrderNumber = Number(order.order_number) || null;
             currentStatus = order.status;
             if (employee) {
                 if (order.status === 'processing' && String(order.assigned_employee_telegram_id || '') === telegramId) {
@@ -12253,25 +13536,52 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
             }
         } else if (offer.orderType === 'automxh') {
             const { rows } = await pool.query(
-                `SELECT id, status FROM public.automxh_api_orders WHERE id = $1`, [offer.orderId]
+                `SELECT source_order.id, source_order.status, unified_order.order_number,
+                        unified_order.internal_id AS unified_internal_id
+                 FROM public.automxh_api_orders AS source_order
+                 LEFT JOIN public.unified_orders AS unified_order
+                   ON unified_order.order_code = 'AX-' || source_order.id::text
+                 WHERE source_order.id = $1`, [offer.orderId]
             );
             if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn AutoMXH.' });
+            if (offer.internalId && rows[0].unified_internal_id !== offer.internalId) {
+                return res.status(409).json({ success: false, error: 'Liên kết Bot không khớp bản ghi đơn hàng.' });
+            }
             currentStatus = rows[0].status;
             displayOrderCode = `AX-${rows[0].id}`;
+            displayOrderNumber = Number(rows[0].order_number) || null;
         } else if (offer.orderType === 'tiktok') {
             const { rows } = await pool.query(
-                `SELECT id, order_code, status FROM public.tiktok_channel_orders WHERE id = $1`, [offer.orderId]
+                `SELECT source_order.id, source_order.order_code, source_order.status,
+                        unified_order.order_number, unified_order.internal_id AS unified_internal_id
+                 FROM public.tiktok_channel_orders AS source_order
+                 LEFT JOIN public.unified_orders AS unified_order
+                   ON unified_order.order_code = source_order.order_code
+                 WHERE source_order.id = $1`, [offer.orderId]
             );
             if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn TikTok.' });
+            if (offer.internalId && rows[0].unified_internal_id !== offer.internalId) {
+                return res.status(409).json({ success: false, error: 'Liên kết Bot không khớp bản ghi đơn hàng.' });
+            }
             currentStatus = rows[0].status;
             displayOrderCode = rows[0].order_code || String(rows[0].id);
+            displayOrderNumber = Number(rows[0].order_number) || null;
         } else if (offer.orderType === 'press') {
             const { rows } = await pool.query(
-                `SELECT id, order_code, status FROM public.press_orders WHERE id = $1`, [offer.orderId]
+                `SELECT source_order.id, source_order.order_code, source_order.status,
+                        unified_order.order_number, unified_order.internal_id AS unified_internal_id
+                 FROM public.press_orders AS source_order
+                 LEFT JOIN public.unified_orders AS unified_order
+                   ON unified_order.order_code = source_order.order_code
+                 WHERE source_order.id = $1`, [offer.orderId]
             );
             if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn báo chí.' });
+            if (offer.internalId && rows[0].unified_internal_id !== offer.internalId) {
+                return res.status(409).json({ success: false, error: 'Liên kết Bot không khớp bản ghi đơn hàng.' });
+            }
             currentStatus = rows[0].status;
             displayOrderCode = rows[0].order_code || String(rows[0].id);
+            displayOrderNumber = Number(rows[0].order_number) || null;
         }
 
         if (!['paid', 'pending', 'processing', 'completed', 'published', 'rejected', 'cancelled', 'expired'].includes(currentStatus)) {
@@ -12294,6 +13604,10 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
             orderType: offer.orderType,
             orderId: offer.orderId,
             orderCode: displayOrderCode,
+            orderNumber: displayOrderNumber,
+            displayOrderNumber,
+            internalId: offer.internalId || null,
+            botOrderReference: offer.botOrderReference,
             status: currentStatus,
             customerName: order ? order.customer_name || '' : '',
             customerUsername: order ? order.customer_username || '' : '',
@@ -12377,16 +13691,25 @@ app.post('/api/telegram/employee/orders', requireAdminToken, requireTelegramInte
         const employee = await getTelegramEmployee(pool, telegramId);
         if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
-            `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
-                    customer_name, customer_username, customer_phone
-             FROM public.orders
-             WHERE assigned_employee_telegram_id = $1
-                OR (assigned_employee_telegram_id IS NULL AND LOWER(assigned_employee) = LOWER($2))
-             ORDER BY employee_claimed_at DESC NULLS LAST, created_at DESC LIMIT 100`,
+            `SELECT account_order.order_code, unified_order.order_number,
+                    account_order.plan, account_order.plan_name, account_order.amount,
+                    account_order.paid_amount, account_order.status, account_order.created_at,
+                    account_order.customer_name, account_order.customer_username,
+                    account_order.customer_phone
+             FROM public.orders AS account_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = account_order.order_code
+             WHERE account_order.assigned_employee_telegram_id = $1
+                OR (account_order.assigned_employee_telegram_id IS NULL
+                    AND LOWER(account_order.assigned_employee) = LOWER($2))
+             ORDER BY account_order.employee_claimed_at DESC NULLS LAST,
+                      account_order.created_at DESC LIMIT 100`,
             [telegramId, employee.username]
         );
         return res.json({ success: true, data: { orders: rows.map(row => ({
-            orderCode: row.order_code, plan: row.plan, planName: row.plan_name,
+            orderCode: row.order_code, orderNumber: Number(row.order_number) || null,
+            displayOrderNumber: Number(row.order_number) || null,
+            plan: row.plan, planName: row.plan_name,
             amount: Number(row.amount) || 0, paidAmount: Number(row.paid_amount) || 0,
             status: row.status, createdAt: row.created_at,
             customerName: row.customer_name || '', customerUsername: row.customer_username || '',
@@ -12405,19 +13728,29 @@ app.post('/api/telegram/employee/order-detail', requireAdminToken, requireTelegr
         const employee = await getTelegramEmployee(pool, telegramId);
         if (!employee) return res.status(403).json({ success: false, error: 'Chỉ thành viên group nhân viên mới dùng được.' });
         const { rows } = await pool.query(
-            `SELECT order_code, plan, plan_name, amount, paid_amount, status, created_at,
-                    customer_name, customer_username, customer_phone, remote_tool, remote_id,
-                    remote_pass, assigned_employee, employee_commission_rate_bps, employee_commission_amount
-             FROM public.orders
-             WHERE order_code = $1
-               AND (assigned_employee_telegram_id = $2
-                    OR (assigned_employee_telegram_id IS NULL AND LOWER(assigned_employee) = LOWER($3)))`,
+            `SELECT account_order.order_code, unified_order.order_number,
+                    account_order.plan, account_order.plan_name, account_order.amount,
+                    account_order.paid_amount, account_order.status, account_order.created_at,
+                    account_order.customer_name, account_order.customer_username,
+                    account_order.customer_phone, account_order.remote_tool,
+                    account_order.remote_id, account_order.remote_pass,
+                    account_order.assigned_employee, account_order.employee_commission_rate_bps,
+                    account_order.employee_commission_amount
+             FROM public.orders AS account_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = account_order.order_code
+             WHERE account_order.order_code = $1
+               AND (account_order.assigned_employee_telegram_id = $2
+                    OR (account_order.assigned_employee_telegram_id IS NULL
+                        AND LOWER(account_order.assigned_employee) = LOWER($3)))`,
             [orderCode, telegramId, employee.username]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Đơn không tồn tại hoặc chưa được giao cho bạn.' });
         const row = rows[0];
         return res.json({ success: true, data: { order: {
-            orderCode: row.order_code, plan: row.plan, planName: row.plan_name,
+            orderCode: row.order_code, orderNumber: Number(row.order_number) || null,
+            displayOrderNumber: Number(row.order_number) || null,
+            plan: row.plan, planName: row.plan_name,
             amount: Number(row.amount) || 0, paidAmount: Number(row.paid_amount) || 0,
             status: row.status, createdAt: row.created_at, customerName: row.customer_name || '',
             customerUsername: row.customer_username || '', customerPhone: row.customer_phone || '',
@@ -12488,11 +13821,19 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [normalizedTelegramId]);
         claimStage = 'order-lock';
         const { rows: orders } = await client.query(
-            `SELECT order_code, plan, plan_name, amount, paid_amount, status,
-                    customer_name, customer_username, customer_phone, remote_tool, remote_id, remote_pass,
-                    assigned_employee, assigned_employee_telegram_id, employee_claimed_at,
-                    employee_commission_rate_bps
-             FROM public.orders WHERE order_code = $1 FOR UPDATE`,
+            `SELECT account_order.order_code, account_order.plan, account_order.plan_name,
+                    account_order.amount, account_order.paid_amount, account_order.status,
+                    account_order.customer_name, account_order.customer_username,
+                    account_order.customer_phone, account_order.remote_tool,
+                    account_order.remote_id, account_order.remote_pass,
+                    account_order.assigned_employee, account_order.assigned_employee_telegram_id,
+                    account_order.employee_claimed_at, account_order.employee_commission_rate_bps,
+                    (SELECT unified_order.internal_id FROM public.unified_orders AS unified_order
+                     WHERE unified_order.order_code = account_order.order_code LIMIT 1) AS unified_internal_id,
+                    (SELECT unified_order.order_number FROM public.unified_orders AS unified_order
+                     WHERE unified_order.order_code = account_order.order_code LIMIT 1) AS order_number
+             FROM public.orders AS account_order
+             WHERE account_order.order_code = $1 FOR UPDATE OF account_order`,
             [normalizedOrderCode]
         );
         if (!orders.length) {
@@ -12500,8 +13841,21 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
         }
 
         const order = orders[0];
+        if (telegramOffer && telegramOffer.internalId && order.unified_internal_id !== telegramOffer.internalId) {
+            throw createTelegramClaimError(
+                'Liên kết Bot không khớp bản ghi đơn hàng.', 409, 'INVALID_ORDER_OFFER'
+            );
+        }
         claimStage = 'order-state-validation';
         if (order.status === 'processing' && String(order.assigned_employee_telegram_id || '') === normalizedTelegramId) {
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode: normalizedOrderCode,
+                nextLifecycleStatus: 'PROCESSING',
+                nextLegacyStatus: 'processing',
+                actorType: 'employee',
+                actorId: employee.username,
+                reason: `Nhân viên ${employee.username} đang xử lý đơn qua Telegram`
+            });
             await client.query('COMMIT');
             transactionOpen = false;
             return {
@@ -12509,6 +13863,8 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
                 message: 'Đơn đã được giao cho bạn.',
                 data: { order: {
                     orderCode: normalizedOrderCode,
+                    orderNumber: Number(order.order_number) || null,
+                    displayOrderNumber: Number(order.order_number) || null,
                     plan: order.plan,
                     planName: order.plan_name,
                     amount: Number(order.amount),
@@ -12565,10 +13921,18 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
         if (!updated.length) {
             throw createTelegramClaimError('Đơn vừa được nhân viên khác tiếp nhận.', 409, 'ORDER_ALREADY_ASSIGNED');
         }
+        await transitionUnifiedOrderStatusTx(client, {
+            orderCode: normalizedOrderCode,
+            nextLifecycleStatus: 'PROCESSING',
+            nextLegacyStatus: 'processing',
+            actorType: 'employee',
+            actorId: employee.username,
+            reason: `Nhân viên ${employee.username} tiếp nhận đơn qua Telegram`
+        });
 
         if (order.customer_username) {
             claimStage = 'buyer-notification';
-            const notice = `Đơn ${normalizedOrderCode} đã được nhân viên ${employee.username} tiếp nhận và đang xử lý.`;
+            const notice = `Đơn ${formatOfficialOrderLabel(order.order_number, normalizedOrderCode)} đã được nhân viên ${employee.username} tiếp nhận và đang xử lý.`;
             await client.query('SAVEPOINT employee_claim_notification');
             try {
                 await insertUserNotification(client, {
@@ -12608,6 +13972,8 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
             message: 'Đơn đã được tiếp nhận.',
             data: { order: {
                 orderCode: normalizedOrderCode,
+                orderNumber: Number(order.order_number) || null,
+                displayOrderNumber: Number(order.order_number) || null,
                 plan: order.plan,
                 planName: order.plan_name,
                 amount: Number(order.amount),
@@ -12695,10 +14061,14 @@ async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
 
         stage = 'order-lock';
         const { rows: orders } = await client.query(
-            `SELECT order_code, plan, plan_name, amount, paid_amount, status,
-                    assigned_employee, assigned_employee_telegram_id, customer_username,
-                    employee_commission_rate_bps
-             FROM public.orders WHERE order_code = $1 FOR UPDATE`,
+            `SELECT account_order.order_code, account_order.plan, account_order.plan_name,
+                    account_order.amount, account_order.paid_amount, account_order.status,
+                    account_order.assigned_employee, account_order.assigned_employee_telegram_id,
+                    account_order.customer_username, account_order.employee_commission_rate_bps,
+                    (SELECT unified_order.order_number FROM public.unified_orders AS unified_order
+                     WHERE unified_order.order_code = account_order.order_code LIMIT 1) AS order_number
+             FROM public.orders AS account_order
+             WHERE account_order.order_code = $1 FOR UPDATE OF account_order`,
             [normalizedOrderCode]
         );
         if (!orders.length) {
@@ -12745,7 +14115,7 @@ async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
             transactionOpen = false;
             return {
                 success: true,
-                message: `Đơn ${normalizedOrderCode} đã hoàn tất trước đó.`,
+                message: `Đơn ${formatOfficialOrderLabel(order.order_number, normalizedOrderCode)} đã hoàn tất trước đó.`,
                 data: { commission: {
                     amount: Number(existing.amount),
                     rateBps: Number(existing.rate_bps),
@@ -12811,7 +14181,7 @@ async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
             stage = 'completion-customer-notification';
             await client.query('SAVEPOINT employee_complete_notification');
             try {
-                const notice = `Đơn ${normalizedOrderCode} đã hoàn thành.`;
+                const notice = `Đơn ${formatOfficialOrderLabel(order.order_number, normalizedOrderCode)} đã hoàn thành.`;
                 await insertUserNotification(client, {
                     username: order.customer_username,
                     title: 'Đơn hàng đã hoàn thành',
@@ -12854,7 +14224,7 @@ async function completeTelegramEmployeeOrder({ orderCode, telegramId }) {
         transactionOpen = false;
         return {
             success: true,
-            message: `Đã hoàn tất đơn ${normalizedOrderCode}.`,
+            message: `Đã hoàn tất đơn ${formatOfficialOrderLabel(order.order_number, normalizedOrderCode)}.`,
             data: { commission: { amount: commissionAmount, rateBps, grossAmount }, employee: employee.username }
         };
     } catch (error) {
@@ -12894,7 +14264,7 @@ app.post('/api/telegram/orders/:orderCode/complete', requireAdminToken, requireT
     }
 });
 
-app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+app.post('/api/telegram/employee/withdrawals', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     const telegramId = String(req.body && req.body.telegramId || '').trim();
     const amount = Number(req.body && req.body.amount);
     const bank = getTelegramEmployeeBank(req.body && req.body.bankBin);
@@ -12947,31 +14317,40 @@ app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegra
             transactionOpen = false;
             return res.status(400).json({ success: false, error: 'Số dư khả dụng không đủ để rút.' });
         }
-        let encryptedBankDetails;
-        try {
-            encryptedBankDetails = encryptPartnerApiKey(JSON.stringify({
-                bankBin: bank.bin,
-                bankName: bank.name,
-                accountNumber,
-                accountHolder
-            }));
-        } catch (error) {
-            console.error('Mã hóa thông tin ngân hàng nhân viên thất bại:', error.message);
-            await client.query('ROLLBACK');
-            transactionOpen = false;
-            return res.status(503).json({ success: false, error: 'Máy chủ chưa cấu hình mã hóa an toàn thông tin ngân hàng.' });
-        }
         const withdrawalCode = `WD${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
         const bankDetails = { bankBin: bank.bin, bankName: bank.name, accountNumber, accountHolder };
-        const qrUrl = buildEmployeeWithdrawalQrUrl(bank, accountNumber, accountHolder, withdrawalCode, amount);
+        let encryptedBankDetails;
+        try {
+            encryptedBankDetails = encryptBankDetails(
+                bankDetails,
+                `employee_withdrawal:${withdrawalCode}:${bankOwnerBinding(employee.username)}`
+            );
+        } catch (error) {
+            console.error(`[BANK_ENCRYPTION] ${error.bankEncryptionStatus || 'ENCRYPTION_FAILED'} employee withdrawal rejected; code=${error.code || 'unknown'}`);
+            await client.query('ROLLBACK');
+            transactionOpen = false;
+            return res.status(503).json({
+                success: false,
+                code: error.bankEncryptionStatus || 'ENCRYPTION_NOT_CONFIGURED',
+                error: 'Hệ thống mã hóa thông tin ngân hàng chưa sẵn sàng.'
+            });
+        }
         const { rows } = await client.query(
             `INSERT INTO public.employee_withdrawals
                  (withdrawal_code, username, amount, bank_details_encrypted,
-                  bank_details_iv, bank_details_tag, status, telegram_chat_id)
-             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)
+                  bank_details_iv, bank_details_tag, bank_details_wrapped_dek,
+                  bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                  bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                  bank_details_algorithm,
+                  status, telegram_chat_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14)
              RETURNING id, withdrawal_code, username, amount, status, created_at`,
-            [withdrawalCode, employee.username, amount, encryptedBankDetails.encryptedKey,
-                encryptedBankDetails.iv, encryptedBankDetails.tag, telegramId]
+            [withdrawalCode, employee.username, amount,
+                encryptedBankDetails.bank_details_encrypted, encryptedBankDetails.bank_details_iv,
+                encryptedBankDetails.bank_details_tag, encryptedBankDetails.bank_details_wrapped_dek,
+                encryptedBankDetails.bank_details_wrapped_dek_iv, encryptedBankDetails.bank_details_wrapped_dek_tag,
+                encryptedBankDetails.bank_details_key_version, encryptedBankDetails.bank_details_key_reference,
+                encryptedBankDetails.bank_details_key_provider, encryptedBankDetails.bank_details_algorithm, null]
         );
         const withdrawal = rows[0];
         const inserted = await writeEmployeeWalletTransaction(client, {
@@ -12995,7 +14374,6 @@ app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegra
             username: withdrawal.username,
             amount: Number(withdrawal.amount),
             status: withdrawal.status,
-            qrUrl,
             createdAt: withdrawal.created_at,
             bankDetails
         };
@@ -13005,35 +14383,47 @@ app.post('/api/telegram/employee/withdrawals', requireAdminToken, requireTelegra
                 console.error('Rollback yêu cầu rút tiền nhân viên thất bại:', rollbackError.message);
             }
         }
-        console.error('Tạo yêu cầu rút tiền nhân viên thất bại:', error.message);
+        console.error('Tạo yêu cầu rút tiền nhân viên thất bại; code=', error.code || error.name || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể tạo yêu cầu rút tiền lúc này.' });
     } finally {
         if (client) client.release();
     }
 
     const notification = await notifyAdminNewEmployeeWithdrawal(createdWithdrawal);
-    if (notification.sent && notification.messageId) {
+    if (notification.messageId && notification.chatId) {
         pool.query(
             `UPDATE public.employee_withdrawals
              SET telegram_message_id = $1, telegram_chat_id = $2, updated_at = NOW()
              WHERE withdrawal_code = $3`,
-            [notification.messageId, TELEGRAM_GROUP_ID, createdWithdrawal.withdrawalCode]
+            [notification.messageId, notification.chatId, createdWithdrawal.withdrawalCode]
         ).catch(error => console.error('Không thể lưu thông tin tin nhắn yêu cầu rút:', error.message));
     }
     const wallet = await getEmployeeWalletSummary(pool, createdWithdrawal.username).catch(() => ({ available: 0, reserved: createdWithdrawal.amount, paid: 0 }));
+    const safeWithdrawal = { ...createdWithdrawal };
+    delete safeWithdrawal.bankDetails;
     return res.status(201).json({
         success: true,
         message: 'Đã tạo yêu cầu rút tiền và giữ số dư khả dụng.',
-        warning: notification.sent ? null : 'Yêu cầu đã được lưu nhưng Telegram group chưa nhận được thông báo.',
-        data: { withdrawal: { ...createdWithdrawal, wallet } }
+        warning: notification.sent ? null : 'Yêu cầu đã được lưu; chi tiết chưa gửi được vào DM Admin. Admin cần dùng /withdrawals trong DM riêng.',
+        data: { withdrawal: { ...safeWithdrawal, wallet } }
     });
 });
 
-app.get('/api/admin/telegram/employee-withdrawals', requireAdminToken, async (req, res) => {
+app.get('/api/admin/telegram/employee-withdrawals', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+    const adminTelegramId = String(req.query.telegramId || '').trim();
+    if (!TELEGRAM_ADMIN_IDS.has(adminTelegramId)) {
+        bankEncryptionRuntime.unauthorizedAccesses += 1;
+        recordBankSecurityAudit('employee_bank_details_access_denied', 'employee_withdrawal', 'telegram_admin_required', `telegram:${adminTelegramId || 'unknown'}`);
+        return res.status(403).json({ success: false, error: 'Chỉ Admin Telegram được xem thông tin này.' });
+    }
     try {
         const { rows } = await pool.query(
             `SELECT id, withdrawal_code, username, amount, bank_details_encrypted,
-                    bank_details_iv, bank_details_tag, qr_url, status, claimed_by_telegram_id,
+                    bank_details_iv, bank_details_tag, bank_details_wrapped_dek,
+                    bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                    bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                    bank_details_algorithm,
+                    status, claimed_by_telegram_id,
                     claimed_at, proof_file_id, created_at, completed_at, rejected_at, rejection_reason,
                     telegram_chat_id, telegram_message_id
              FROM public.employee_withdrawals
@@ -13041,20 +14431,13 @@ app.get('/api/admin/telegram/employee-withdrawals', requireAdminToken, async (re
              ORDER BY created_at ASC LIMIT 100`
         );
         const withdrawals = rows.map(row => {
-            const bankDetails = JSON.parse(decryptPartnerApiKey({
-                encrypted_key: row.bank_details_encrypted,
-                encryption_iv: row.bank_details_iv,
-                encryption_tag: row.bank_details_tag
-            }));
-            const bank = getTelegramEmployeeBank(bankDetails.bankBin);
+            const bankDetails = decryptBankDetails(row, 'employee_withdrawal');
             return {
                 id: String(row.id),
                 withdrawalCode: row.withdrawal_code,
                 username: row.username,
                 amount: Number(row.amount),
                 bankDetails,
-                qrUrl: bank ? buildEmployeeWithdrawalQrUrl(bank, bankDetails.accountNumber,
-                    bankDetails.accountHolder, row.withdrawal_code, Number(row.amount)) : '',
                 status: row.status,
                 claimedByTelegramId: row.claimed_by_telegram_id == null ? null : String(row.claimed_by_telegram_id),
                 claimedAt: row.claimed_at,
@@ -13064,9 +14447,22 @@ app.get('/api/admin/telegram/employee-withdrawals', requireAdminToken, async (re
                 telegramMessageId: row.telegram_message_id == null ? null : String(row.telegram_message_id)
             };
         });
+        await recordAdminActivityAfterChange(
+            `telegram:${adminTelegramId}`,
+            getClientIp(req),
+            'employee_bank_details_accessed',
+            'employee_withdrawal',
+            'pending',
+            { count: withdrawals.length, channel: 'admin_private_telegram' }
+        );
         return res.json({ success: true, data: { withdrawals } });
     } catch (error) {
-        console.error('Không thể tải yêu cầu rút của nhân viên:', error.message);
+        const status = error.bankEncryptionStatus || 'ENCRYPTION_FAILED';
+        if (error.bankEncryptionStatus) {
+            console.error(`[BANK_ENCRYPTION] ${status} employee withdrawal read failed; code=${error.code || 'unknown'}`);
+            return res.status(503).json({ success: false, code: status, error: 'Không thể giải mã thông tin ngân hàng.' });
+        }
+        console.error('Không thể tải yêu cầu rút của nhân viên:', error.code || error.name || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể tải yêu cầu rút tiền.' });
     }
 });
@@ -13082,8 +14478,7 @@ async function getEmployeeWithdrawalWithLock(client, withdrawalId) {
         [unlocked[0].username]
     );
     const { rows } = await client.query(
-        `SELECT id, withdrawal_code, username, amount, bank_details_encrypted,
-                bank_details_iv, bank_details_tag, qr_url, status, claimed_by_telegram_id,
+        `SELECT id, withdrawal_code, username, amount, status, claimed_by_telegram_id,
                 proof_file_id, telegram_chat_id, telegram_message_id
          FROM public.employee_withdrawals WHERE id = $1 FOR UPDATE`,
         [withdrawalId]
@@ -14455,7 +15850,17 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             return res.status(400).json({ success: false, error: 'Email không hợp lệ' });
         }
         const emailKey = email.trim().toLowerCase();
-        const emailLang = requestedLang === 'en' ? 'en' : 'vi';
+        const configuredDefaultLang = String(process.env.OTP_EMAIL_DEFAULT_LANG || 'en').trim().toLowerCase();
+        const defaultEmailLang = configuredDefaultLang === 'vi' ? 'vi' : 'en';
+        const normalizedRequestedLang = typeof requestedLang === 'string' ? requestedLang.trim().toLowerCase() : '';
+        const emailLang = normalizedRequestedLang === 'en' || normalizedRequestedLang === 'vi'
+            ? normalizedRequestedLang
+            : defaultEmailLang;
+        const otpFromName = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_NAME || 'TYONCAOMMO.VN SECURITY') || 'TYONCAOMMO.VN SECURITY';
+        const otpFromAddress = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_ADDRESS || 'security@tyoncaommo.vn');
+        const otpReplyTo = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_REPLY_TO || 'support@tyoncaommo.vn');
+        const otpBrand = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
+        const includeOtpInSubject = !/^(?:false|0|no|off)$/i.test(String(process.env.OTP_EMAIL_INCLUDE_CODE_IN_SUBJECT || 'true').trim());
 
         const { rows: dup } = await pool.query(
             'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1)',
@@ -14485,7 +15890,9 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             otp,
             location: requestLocation,
             ttlMinutes: Math.max(1, Math.round(OTP_TTL_MS / 60000)),
-            lang: emailLang
+            lang: emailLang,
+            brandName: otpBrand,
+            includeCodeInSubject: includeOtpInSubject
         });
 
         registerOtpStore.set(emailKey, {
@@ -14498,6 +15905,10 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter, distr
             otpEmail.html,
             'otp',
             {
+                fromName: otpFromName,
+                fromEmail: otpFromAddress,
+                replyTo: otpReplyTo,
+                requireFromEmail: true,
                 text: otpEmail.text,
                 logSubject: otpEmail.logSubject
             }
@@ -14980,6 +16391,10 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
             [dbUser.username, hashSessionToken(sessionToken), expiresAt]
         );
 
+        req.accountTimeZone = normalizeIanaTimeZone(dbUser.time_zone);
+        if (dbUser.time_zone && !req.accountTimeZone) logInvalidTimeZone(dbUser.time_zone, 'stored account');
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+
         const depositHistory = safeParseJSON(dbUser.deposit_history);
         const purchaseHistory = safeParseJSON(dbUser.purchase_history);
 
@@ -14989,6 +16404,8 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
             email: dbUser.email || '',
             balance: Number(dbUser.balance),
             status: dbUser.status || 'active',
+            timeZone: req.timeZone,
+            timeZonePreference: req.accountTimeZone,
             depositHistory, purchaseHistory
         };
         
@@ -17153,8 +18570,8 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
         const axOrderCode = `AX-${inserted[0].id}`;
         const unifiedOrder = await createUnifiedOrderTx(client, {
             orderCode: axOrderCode,
-            externalReference: axOrderCode,
-            showExternalReference: true,
+            externalReference: null,
+            showExternalReference: false,
             source: 'automxh',
             category: 'Auto MXH',
             fulfillmentMode: 'auto_api',
@@ -17173,7 +18590,8 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
             targetUrl: link,
             createdAt: inserted[0].created_at,
             actorType: 'api',
-            actorId: user.username
+            actorId: user.username,
+            notifyTelegram: true
         });
         await recordAffiliateCommission(client, {
             buyerUsername: user.username,
@@ -18068,7 +19486,7 @@ app.get('/api/user/affiliate/dashboard', requireUserSession, async (req, res) =>
     }
 });
 
-app.post('/api/user/affiliate/withdrawals', requireUserSession, requireActiveUser, async (req, res) => {
+app.post('/api/user/affiliate/withdrawals', requireSecureBankTransport, requireUserSession, requireActiveUser, async (req, res) => {
     const body = req.body || {};
     const method = body.method === 'wallet' || body.method === 'bank' ? body.method : '';
     const amountText = String(body.amount == null ? '' : body.amount).trim();
@@ -18105,18 +19523,6 @@ app.post('/api/user/affiliate/withdrawals', requireUserSession, requireActiveUse
     }
 
     let encryptedBankDetails = null;
-    if (bankDetails) {
-        try {
-            encryptedBankDetails = encryptPartnerApiKey(JSON.stringify(bankDetails));
-        } catch (error) {
-            console.error('Encrypt affiliate payout details error:', error.message);
-            return res.status(503).json({
-                success: false,
-                error: 'Chưa cấu hình mã hóa thông tin ngân hàng trên máy chủ.'
-            });
-        }
-    }
-
     let client;
     let transactionOpen = false;
     try {
@@ -18167,23 +19573,58 @@ app.post('/api/user/affiliate/withdrawals', requireUserSession, requireActiveUse
             return res.status(400).json({ success: false, error: 'Số dư hoa hồng khả dụng không đủ.' });
         }
 
+        const { rows: payoutIdRows } = await client.query(
+            `SELECT nextval(pg_get_serial_sequence('public.affiliate_payouts', 'id'))::BIGINT AS id`
+        );
+        const payoutId = payoutIdRows[0] && String(payoutIdRows[0].id);
+        if (!payoutId) throw new Error('Unable to allocate affiliate payout ID.');
+        if (bankDetails) {
+            try {
+                encryptedBankDetails = encryptBankDetails(
+                    bankDetails,
+                    `affiliate_payout:${payoutId}:${bankOwnerBinding(req.username)}`
+                );
+            } catch (error) {
+                await client.query('ROLLBACK');
+                transactionOpen = false;
+                console.error(`[BANK_ENCRYPTION] ${error.bankEncryptionStatus || 'ENCRYPTION_FAILED'} affiliate payout rejected; code=${error.code || 'unknown'}`);
+                return res.status(503).json({
+                    success: false,
+                    code: error.bankEncryptionStatus || 'ENCRYPTION_NOT_CONFIGURED',
+                    error: 'Hệ thống mã hóa thông tin ngân hàng chưa sẵn sàng.'
+                });
+            }
+        }
+
         const status = method === 'wallet' ? 'completed' : 'pending';
         const { rows: payoutRows } = await client.query(
             `INSERT INTO public.affiliate_payouts
-                 (username, amount, method, status, bank_details_encrypted,
-                  bank_details_iv, bank_details_tag, reviewed_at, reviewed_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7,
-                     CASE WHEN $4 = 'completed' THEN NOW() ELSE NULL END,
-                     CASE WHEN $4 = 'completed' THEN 'system' ELSE NULL END)
+                 (id, username, amount, method, status, bank_details_encrypted,
+                  bank_details_iv, bank_details_tag, bank_details_wrapped_dek,
+                  bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                  bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                  bank_details_algorithm,
+                  reviewed_at, reviewed_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                     CASE WHEN $5 = 'completed' THEN NOW() ELSE NULL END,
+                     CASE WHEN $5 = 'completed' THEN 'system' ELSE NULL END)
              RETURNING id, amount, method, status, created_at`,
             [
+                payoutId,
                 req.username,
                 amount,
                 method,
                 status,
-                encryptedBankDetails ? encryptedBankDetails.encryptedKey : null,
-                encryptedBankDetails ? encryptedBankDetails.iv : null,
-                encryptedBankDetails ? encryptedBankDetails.tag : null
+                encryptedBankDetails ? encryptedBankDetails.bank_details_encrypted : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_iv : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_tag : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_wrapped_dek : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_wrapped_dek_iv : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_wrapped_dek_tag : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_key_version : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_key_reference : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_key_provider : null,
+                encryptedBankDetails ? encryptedBankDetails.bank_details_algorithm : null
             ]
         );
         const payout = payoutRows[0];
@@ -18259,19 +19700,22 @@ app.post('/api/user/affiliate/withdrawals', requireUserSession, requireActiveUse
             }
         }
         if (isAffiliateSchemaError(error)) return affiliateMigrationResponse(res);
-        console.error('Create affiliate withdrawal error:', error.message);
+        console.error('Create affiliate withdrawal error; code=', error.code || error.name || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể tạo yêu cầu rút hoa hồng.' });
     } finally {
         if (client) client.release();
     }
 });
 
-app.get('/api/admin/affiliate/withdrawals', requireAdminToken, async (req, res) => {
+app.get('/api/admin/affiliate/withdrawals', requireSecureBankTransport, requireAdminToken, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         const { rows } = await pool.query(
             `SELECT id, username, amount, method, status,
                     bank_details_encrypted, bank_details_iv, bank_details_tag,
+                    bank_details_wrapped_dek, bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                    bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                    bank_details_algorithm,
                     created_at, reviewed_at
              FROM public.affiliate_payouts
              WHERE status = 'pending' AND method = 'bank'
@@ -18279,26 +19723,244 @@ app.get('/api/admin/affiliate/withdrawals', requireAdminToken, async (req, res) 
              LIMIT 100`
         );
         const data = rows.map(row => {
-            const bankDetails = JSON.parse(decryptPartnerApiKey({
-                encrypted_key: row.bank_details_encrypted,
-                encryption_iv: row.bank_details_iv,
-                encryption_tag: row.bank_details_tag
-            }));
+            const bankDetails = decryptBankDetails(row, 'affiliate_payout');
             return {
                 id: Number(row.id),
                 username: row.username,
                 amount: Number(row.amount),
                 method: row.method,
                 status: row.status,
-                bankDetails,
+                bankDetails: maskBankDetails(bankDetails),
+                bankDetailsMasked: true,
                 createdAt: row.created_at
             };
         });
+        await recordAdminActivityAfterChange(
+            req.admin.username,
+            getClientIp(req),
+            'affiliate_bank_payouts_listed',
+            'affiliate_payout',
+            'pending',
+            { count: data.length, bankDetailsMasked: true }
+        );
         return res.json({ success: true, data });
     } catch (error) {
         if (isAffiliateSchemaError(error)) return affiliateMigrationResponse(res);
-        console.error('Load affiliate withdrawals for admin error:', error.message);
+        if (error.bankEncryptionStatus) {
+            console.error(`[BANK_ENCRYPTION] ${error.bankEncryptionStatus} affiliate payout read failed; code=${error.code || 'unknown'}`);
+            return res.status(503).json({
+                success: false,
+                code: error.bankEncryptionStatus,
+                error: 'Không thể giải mã thông tin ngân hàng.'
+            });
+        }
+        console.error('Load affiliate withdrawals for admin error:', error.code || error.name || 'Error');
         return res.status(500).json({ success: false, error: 'Không thể tải yêu cầu rút hoa hồng.' });
+    }
+});
+
+const bankDetailsRevealLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Quá nhiều lần xem thông tin ngân hàng. Vui lòng thử lại sau.' }
+});
+
+app.post('/api/admin/affiliate/withdrawals/:id/bank-details', requireSecureBankTransport, requireAdminToken, bankDetailsRevealLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const payoutId = Number(req.params.id);
+    if (!Number.isSafeInteger(payoutId) || payoutId < 1 || !verifyPin(req.body && req.body.pin)) {
+        bankEncryptionRuntime.unauthorizedAccesses += 1;
+        recordBankSecurityAudit('affiliate_bank_details_reveal_denied', 'affiliate_payout', 'admin_pin_or_payout_invalid', req.admin && req.admin.username);
+        return res.status(403).json({ success: false, error: 'Cần xác thực Admin để xem thông tin đầy đủ.' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT id, username, bank_details_encrypted, bank_details_iv, bank_details_tag,
+                    bank_details_wrapped_dek, bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                    bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                    bank_details_algorithm
+             FROM public.affiliate_payouts
+             WHERE id = $1 AND method = 'bank' AND status = 'pending'
+             LIMIT 1`,
+            [payoutId]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy yêu cầu rút đang chờ.' });
+        const bankDetails = decryptBankDetails(rows[0], 'affiliate_payout');
+        await recordAdminActivityAfterChange(
+            req.admin.username,
+            getClientIp(req),
+            'affiliate_bank_details_revealed',
+            'affiliate_payout',
+            String(payoutId),
+            { username: rows[0].username, fields: ['bankName', 'accountNumber', 'accountHolder'] }
+        );
+        return res.json({ success: true, data: { bankDetails } });
+    } catch (error) {
+        if (!error.bankEncryptionStatus) bankEncryptionRuntime.decryptionFailures += 1;
+        bankEncryptionRuntime.status = error.bankEncryptionStatus || 'DECRYPTION_FAILED';
+        bankEncryptionRuntime.lastErrorCode = error.code || 'affiliate_bank_details_access_failed';
+        console.error(`[BANK_ENCRYPTION] ${bankEncryptionRuntime.status} affiliate payout reveal failed; code=${bankEncryptionRuntime.lastErrorCode}`);
+        return res.status(error.bankEncryptionStatus === 'KEY_VERSION_INVALID' ? 503 : 500).json({
+            success: false,
+            code: error.bankEncryptionStatus || 'DECRYPTION_FAILED',
+            error: 'Không thể giải mã thông tin ngân hàng.'
+        });
+    }
+});
+
+app.get('/api/admin/security/bank-encryption', requireSecureBankTransport, requireAdminToken, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const health = getBankEncryptionHealth();
+        const keyVersion = String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1').trim();
+        const keyReference = String(process.env.BANK_ENCRYPTION_KEY_REFERENCE || BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE).trim();
+        const keyProvider = String(process.env.BANK_ENCRYPTION_PROVIDER || 'env').trim().toLowerCase();
+        const { rows: employeeRows } = await pool.query(
+            `SELECT COUNT(*) FILTER (WHERE bank_details_encrypted IS NOT NULL AND
+                       (bank_details_wrapped_dek IS NULL OR bank_details_key_version IS DISTINCT FROM $1
+                        OR bank_details_key_reference IS DISTINCT FROM $2
+                        OR bank_details_key_provider IS DISTINCT FROM $3
+                        OR bank_details_algorithm IS DISTINCT FROM $4))::BIGINT AS rotation_count,
+                    COUNT(*) FILTER (WHERE bank_details_encrypted IS NOT NULL AND bank_details_wrapped_dek IS NULL)::BIGINT AS legacy_count,
+                    COUNT(*) FILTER (WHERE qr_url IS NOT NULL)::BIGINT AS legacy_qr_url_count
+             FROM public.employee_withdrawals`,
+            [keyVersion, keyReference, keyProvider, BANK_ENCRYPTION_ALGORITHM]
+        );
+        const employeeKeyHealth = health.ready
+            ? await checkStoredBankKeyReferences(pool, 'employee_withdrawals')
+            : { checked: 0, unavailable: 0 };
+        const { rows: tableRows } = await pool.query(
+            `SELECT to_regclass('public.affiliate_payouts') IS NOT NULL AS exists`
+        );
+        let affiliateRotationCount = 0;
+        let affiliateLegacyCount = 0;
+        let affiliateKeyHealth = { checked: 0, unavailable: 0 };
+        if (tableRows[0] && tableRows[0].exists) {
+            const { rows } = await pool.query(
+                `SELECT COUNT(*)::BIGINT AS rotation_count,
+                        COUNT(*) FILTER (WHERE bank_details_wrapped_dek IS NULL)::BIGINT AS legacy_count
+                 FROM public.affiliate_payouts
+                 WHERE bank_details_encrypted IS NOT NULL
+                   AND (bank_details_wrapped_dek IS NULL OR bank_details_key_version IS DISTINCT FROM $1
+                        OR bank_details_key_reference IS DISTINCT FROM $2
+                        OR bank_details_key_provider IS DISTINCT FROM $3
+                        OR bank_details_algorithm IS DISTINCT FROM $4)`,
+                [keyVersion, keyReference, keyProvider, BANK_ENCRYPTION_ALGORITHM]
+            );
+            affiliateRotationCount = Number(rows[0] && rows[0].rotation_count) || 0;
+            affiliateLegacyCount = Number(rows[0] && rows[0].legacy_count) || 0;
+            if (health.ready) affiliateKeyHealth = await checkStoredBankKeyReferences(pool, 'affiliate_payouts');
+        }
+        const rotationCount = (Number(employeeRows[0] && employeeRows[0].rotation_count) || 0) + affiliateRotationCount;
+        const legacyCount = (Number(employeeRows[0] && employeeRows[0].legacy_count) || 0) + affiliateLegacyCount;
+        const legacyQrUrlCount = Number(employeeRows[0] && employeeRows[0].legacy_qr_url_count) || 0;
+        const legacyKeyUnavailable = legacyCount > 0 && !hasLegacyBankEncryptionKey();
+        const unavailableKeyReferences = employeeKeyHealth.unavailable + affiliateKeyHealth.unavailable;
+        const status = !health.ready
+            ? health.status
+            : legacyKeyUnavailable
+                ? 'KEY_VERSION_INVALID'
+                : unavailableKeyReferences > 0
+                    ? 'KEY_PROVIDER_UNAVAILABLE'
+                    : (rotationCount > 0 || legacyQrUrlCount > 0)
+                        ? 'KEY_ROTATION_REQUIRED'
+                        : health.status;
+        return res.json({
+            success: true,
+            data: {
+                ...health,
+                status,
+                ready: health.ready && !legacyKeyUnavailable && unavailableKeyReferences === 0,
+                rotationCount,
+                legacyCiphertextCount: legacyCount,
+                legacyQrUrlCount,
+                keyReferencesChecked: employeeKeyHealth.checked + affiliateKeyHealth.checked,
+                unavailableKeyReferences,
+                keyProviderHealth: health.keyProviderHealth && unavailableKeyReferences === 0,
+                kmsConfigured: health.provider === 'kms' && health.keyProviderHealth
+            }
+        });
+    } catch (error) {
+        console.error(`[BANK_ENCRYPTION] Health check failed; code=${error.code || error.name || 'database_unavailable'}`);
+        return res.status(503).json({
+            success: false,
+            data: { ...getBankEncryptionHealth(), databaseCheck: 'unavailable' },
+            error: 'Không thể kiểm tra trạng thái schema mã hóa ngân hàng.'
+        });
+    }
+});
+
+app.post('/api/admin/security/bank-encryption/re-encrypt', requireSecureBankTransport, requireAdminToken, bankDetailsRevealLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const backupReference = String(req.body && req.body.backupReference || '').trim();
+    if (!verifyPin(req.body && req.body.pin) || !/^[A-Za-z0-9._:/-]{3,160}$/.test(backupReference)) {
+        bankEncryptionRuntime.unauthorizedAccesses += 1;
+        recordBankSecurityAudit('bank_encryption_migration_denied', 'bank_data', 'admin_pin_or_backup_reference_invalid', req.admin && req.admin.username);
+        return res.status(403).json({
+            success: false,
+            error: 'Xác thực Admin và mã tham chiếu backup hợp lệ là bắt buộc trước khi migration.'
+        });
+    }
+    if (!bankEncryptionRuntime.configValidated ||
+        !['ENCRYPTION_READY', 'KEY_ROTATION_REQUIRED'].includes(bankEncryptionRuntime.status)) {
+        return res.status(503).json({
+            success: false,
+            code: bankEncryptionRuntime.status,
+            error: 'Encryption provider chưa sẵn sàng; không thay đổi dữ liệu.'
+        });
+    }
+
+    let client;
+    let transactionOpen = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const employee = await reencryptBankRows(client, 'employee_withdrawals', 'employee_withdrawal', true, 500);
+        const { rows: tables } = await client.query(
+            `SELECT to_regclass('public.affiliate_payouts') IS NOT NULL AS exists`
+        );
+        const affiliate = tables[0] && tables[0].exists
+            ? await reencryptBankRows(client, 'affiliate_payouts', 'affiliate_payout', false, 500)
+            : { processed: 0, remaining: 0 };
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            getClientIp(req),
+            'bank_encryption_reencrypted',
+            'bank_data',
+            'batch',
+            { backupReference, employeeRows: employee.processed, affiliateRows: affiliate.processed }
+        );
+        await client.query('COMMIT');
+        transactionOpen = false;
+        const remaining = employee.remaining + affiliate.remaining;
+        bankEncryptionRuntime.legacyRecordsObserved = remaining;
+        bankEncryptionRuntime.status = remaining > 0 ? 'KEY_ROTATION_REQUIRED' : 'ENCRYPTION_READY';
+        bankEncryptionRuntime.lastErrorCode = null;
+        return res.json({
+            success: true,
+            data: {
+                status: bankEncryptionRuntime.status,
+                processed: employee.processed + affiliate.processed,
+                remaining,
+                batchLimit: 500,
+                legacyQrUrlsCleared: employee.qrUrlsCleared
+            }
+        });
+    } catch (error) {
+        if (client && transactionOpen) await client.query('ROLLBACK').catch(() => {});
+        const code = error.code || error.bankEncryptionStatus || 'bank_reencrypt_failed';
+        console.error(`[BANK_ENCRYPTION] Re-encryption batch rolled back; code=${code}`);
+        return res.status(503).json({
+            success: false,
+            code: error.bankEncryptionStatus || 'ENCRYPTION_FAILED',
+            error: 'Migration đã rollback; không có dữ liệu plaintext được ghi ra log.'
+        });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -18398,6 +20060,8 @@ app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
                 lastLoginAt: dbUser.previous_login_at || req.session.created_at || null,
                 previousLoginAt: dbUser.previous_login_at || null,
                 currentLoginAt: dbUser.last_login_at || req.session.created_at || null,
+                timeZone: req.timeZone || 'UTC',
+                timeZonePreference: req.accountTimeZone || null,
                 depositHistory: safeParseJSON(dbUser.deposit_history),
                 purchaseHistory: enrichUserPurchaseHistory(safeParseJSON(dbUser.purchase_history))
             }
@@ -18405,6 +20069,37 @@ app.get('/api/user/:username', requireAuthOnly, async (req, res, next) => {
     } catch (err) {
         console.error('Lỗi API Get User:', err);
         res.status(500).json({ success: false, error: 'Lỗi server' });
+    }
+});
+
+app.put('/api/user/timezone', requireUserSession, async (req, res) => {
+    const requestedTimeZone = req.body && (req.body.timeZone ?? req.body.timezone);
+    const shouldUseBrowserTimeZone = requestedTimeZone === null ||
+        requestedTimeZone === '' || req.body?.useBrowserTimeZone === true;
+    const normalizedTimeZone = shouldUseBrowserTimeZone
+        ? null
+        : normalizeIanaTimeZone(requestedTimeZone);
+    if (!shouldUseBrowserTimeZone && !normalizedTimeZone) {
+        return res.status(400).json({ success: false, error: 'A valid IANA timezone is required.', code: 'INVALID_TIME_ZONE' });
+    }
+
+    try {
+        const { rowCount } = await pool.query(
+            'UPDATE public.users SET time_zone = $1 WHERE LOWER(username) = LOWER($2)',
+            [normalizedTimeZone, req.username]
+        );
+        if (!rowCount) return res.status(404).json({ success: false, error: 'User not found.' });
+        req.accountTimeZone = normalizedTimeZone;
+        req.timeZone = normalizedTimeZone || req.browserTimeZone || 'UTC';
+        if (req.session) req.session.user_time_zone = normalizedTimeZone;
+        return res.json({
+            success: true,
+            timeZone: req.timeZone,
+            timeZonePreference: normalizedTimeZone
+        });
+    } catch (error) {
+        console.error('Update user timezone failed:', error.code || error.name || 'Error');
+        return res.status(500).json({ success: false, error: 'Could not update timezone preference.' });
     }
 });
 
@@ -18608,8 +20303,8 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
 
         const unifiedOrder = await createUnifiedOrderTx(client, {
             orderCode,
-            externalReference: orderCode,
-            showExternalReference: true,
+            externalReference: null,
+            showExternalReference: false,
             source: 'blue-tick',
             category: 'Tick xanh',
             fulfillmentMode: 'instant',
@@ -18910,6 +20605,8 @@ async function createGoogleUserSession(queryable, { email, fullName, picture, re
             email: dbUser.email || normalizedEmail,
             balance: Number(dbUser.balance),
             status: dbUser.status || 'active',
+            timeZone: normalizeIanaTimeZone(dbUser.time_zone) || null,
+            timeZonePreference: normalizeIanaTimeZone(dbUser.time_zone) || null,
             depositHistory: safeParseJSON(dbUser.deposit_history),
             purchaseHistory: safeParseJSON(dbUser.purchase_history),
             avatar: dbUser.avatar_url || null
@@ -19137,6 +20834,8 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
         });
         await client.query('COMMIT');
         transactionOpen = false;
+        req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
         return res.json(result);
     } catch (error) {
         if (client && transactionOpen) {
@@ -19289,6 +20988,8 @@ app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req,
         });
         await client.query('COMMIT');
         transactionOpen = false;
+        req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
         return res.json(result);
     } catch (error) {
         if (client && transactionOpen) {
@@ -19481,6 +21182,8 @@ app.post('/api/user/google-me', async (req, res) => {
             picture,
             rememberMe: rememberMe === true
         });
+        req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
         return res.json(result);
     } catch (err) {
         console.error('Google login failed:', err && (err.code || err.name) || 'Error');
@@ -20553,35 +22256,6 @@ app.post('/api/admin/confirm-key', requireAdminToken, async (req, res) => {
     } catch (err) {
         console.error('❌ confirm-key error:', err);
         res.status(err.status || 500).json({ error: 'Có lỗi xảy ra.' });
-    }
-});
-
-app.post('/api/check-key', publicKeyLookupLimiter, async (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    try {
-        const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
-        if (!key || key.length > 256) return res.status(400).json({ error: 'Key không hợp lệ.' });
-
-        await cleanupExpiredKeys();
-        const db = await readStorage();
-        const k = db.keys.find(x => typeof x.key === 'string' && x.key.toUpperCase() === key.toUpperCase());
-        if (!k) return res.status(404).json({ error: 'Key không tồn tại' });
-
-        const rem = calcRemainingTime(k.createdAt, k.status);
-        res.json({
-            success: true,
-            keyData: {
-                key: k.key,
-                plan: k.plan,
-                status: k.status,
-                createdAt: k.createdAt,
-                expiresAt: k.expiresAt,
-                remainingTime: rem && !rem.isExpired ? { hours: rem.hours, minutes: rem.minutes } : null
-            }
-        });
-    } catch (err) {
-        console.error('Check key error:', err);
-        res.status(500).json({ error: 'Lỗi server' });
     }
 });
 
@@ -21953,8 +23627,8 @@ async function initNotificationTables() {
                     total_sent INTEGER DEFAULT 0,
                     total_failed INTEGER DEFAULT 0,
                     status VARCHAR(20) DEFAULT 'pending',
-                    created_at TIMESTAMP DEFAULT NOW(),
-                    completed_at TIMESTAMP
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    completed_at TIMESTAMPTZ
                 );
             `);
         } else {
@@ -21981,7 +23655,7 @@ async function initNotificationTables() {
                     read_status VARCHAR(20) DEFAULT 'unread',
                     email_status VARCHAR(20) DEFAULT 'pending',
                     error_message TEXT,
-                    sent_at TIMESTAMP
+                    sent_at TIMESTAMPTZ
                 );
             `);
         } else {
@@ -22001,7 +23675,7 @@ async function initNotificationTables() {
                         ADD COLUMN IF NOT EXISTS read_status VARCHAR(20) DEFAULT 'unread',
                         ADD COLUMN IF NOT EXISTS email_status VARCHAR(20) DEFAULT 'pending',
                         ADD COLUMN IF NOT EXISTS error_message TEXT,
-                        ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP;
+                        ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ;
                 `);
             } else {
                 console.log('✅ [Notification] Bảng notification_recipients đã đúng cấu trúc.');
@@ -22021,7 +23695,7 @@ async function initNotificationTables() {
                     id SERIAL PRIMARY KEY,
                     email TEXT UNIQUE NOT NULL,
                     reason TEXT,
-                    created_at TIMESTAMP DEFAULT NOW()
+                    created_at TIMESTAMPTZ DEFAULT NOW()
                 );
             `);
         } else {
@@ -22029,6 +23703,36 @@ async function initNotificationTables() {
         }
 
         console.log('🔧 [Notification] Đang tạo index...');
+        const legacyTimestampColumns = [
+            ['notifications', 'created_at'],
+            ['notifications', 'completed_at'],
+            ['notification_recipients', 'sent_at'],
+            ['email_unsubscribes', 'created_at']
+        ];
+        let legacyTimestampTimeZone = null;
+        for (const [tableName, columnName] of legacyTimestampColumns) {
+            const { rows } = await client.query(
+                `SELECT data_type
+                 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+                [tableName, columnName]
+            );
+            if (rows[0] && rows[0].data_type === 'timestamp without time zone') {
+                if (!legacyTimestampTimeZone) {
+                    const configuredTimeZone = String(process.env.LEGACY_DB_TIMESTAMP_TIME_ZONE || 'UTC').trim();
+                    legacyTimestampTimeZone = normalizeIanaTimeZone(configuredTimeZone);
+                    if (!legacyTimestampTimeZone) {
+                        throw new Error('LEGACY_DB_TIMESTAMP_TIME_ZONE must be a valid IANA timezone.');
+                    }
+                }
+                await client.query(
+                    `ALTER TABLE public.${tableName}
+                     ALTER COLUMN ${columnName} TYPE TIMESTAMPTZ
+                     USING ${columnName} AT TIME ZONE '${legacyTimestampTimeZone}'`
+                );
+            }
+        }
+
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_notif_recipients_notif ON notification_recipients(notification_id);
             CREATE INDEX IF NOT EXISTS idx_unsub_email ON email_unsubscribes(LOWER(email));
@@ -22277,6 +23981,10 @@ function startBackgroundJobs() {
                 .catch(err => console.error('Outbox worker error:', err.message));
         }, 15000),
         setInterval(() => {
+            runWithDistributedJobLock('telegram-order-notification-retry', () => retryFailedTelegramOrderNotifications(10))
+                .catch(err => console.error('Telegram order notification retry error:', err.message));
+        }, 15000),
+        setInterval(() => {
             runWithDistributedJobLock('unified-order-reconcile', reconcileUnifiedOrdersSync)
                 .catch(err => console.error('Order reconcile error:', err.message));
         }, 5 * 60 * 1000)
@@ -22289,6 +23997,10 @@ function startBackgroundJobs() {
         runWithDistributedJobLock('legacy-password-migration', migratePlaintextPasswords)
             .catch(err => console.error('migratePassword error:', err.message));
     }, 5000));
+    backgroundJobTimeouts.push(setTimeout(() => {
+        runWithDistributedJobLock('unified-order-backfill', runUnifiedCommerceBackfill)
+            .catch(err => console.error('Unified backfill error:', err.message));
+    }, 1000));
     backgroundJobIntervals.concat(backgroundJobTimeouts).forEach(timer => timer.unref());
 }
 
@@ -24146,6 +25858,7 @@ async function startServer() {
     await initSePayPaymentIndexes();
     await initAdminDashboardTables();
     await initEmployeeTelegramTables();
+    await initBankEnvelopeSchema();
     await initRegistrationIpLimits();
     await initTuTienCheckinHistory();
     await initVideoTasksTable();
@@ -24158,6 +25871,7 @@ async function startServer() {
     await initFindJobTables();
     await initNotificationTables();
     await initUnifiedCommerceTables();
+    initializeBankEncryption();
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
@@ -24196,7 +25910,7 @@ async function startServer() {
         console.log(`🔑 Google OAuth: ${GOOGLE_CLIENT_ID ? '✅ Online' : '❌ Fail'}`);
         console.log(`🚫 Band System: ✅ Online`);
         console.log(`🌐 Frontend URL: ${FRONTEND_URL}`);
-        console.log(`🏦 Bank: ${SEPAY_BANK_CODE} - ${SEPAY_BANK_ACCOUNT}\n`);
+        console.log(`🏦 SePay bank account: ${SEPAY_BANK_WEBHOOK_CONFIGURED ? `${SEPAY_BANK_CODE} · ${maskBankAccountNumber(SEPAY_BANK_ACCOUNT)}` : 'not configured'}\n`);
 
         if (IS_PRODUCTION && !USE_GIST) {
             console.warn('[HA] Keys/feedback storage is local-file based; do not run multiple API instances with this storage mode.');
