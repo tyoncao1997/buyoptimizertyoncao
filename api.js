@@ -201,10 +201,20 @@ function decryptPartnerApiKey(record) {
 
 const BANK_CIPHERTEXT_PREFIX = 'bank:v1:';
 const BANK_ENCRYPTION_ALGORITHM = 'AES-256-GCM';
-const BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE = CURRENT_SECRET_ENV;
+const BANK_DATA_ENCRYPTION_KEY_ENV = 'BANK_DATA_ENCRYPTION_KEY';
+const BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE = BANK_DATA_ENCRYPTION_KEY_ENV;
 const bankEncryptionRuntime = {
+    state: 'INITIALIZING',
     configValidated: false,
     currentConfig: null,
+    databaseChecked: false,
+    databaseAvailable: false,
+    databaseSchemaValid: false,
+    databaseErrorCode: null,
+    storedKeyReferencesChecked: 0,
+    unavailableStoredKeyReferences: 0,
+    storedCiphertextRowsChecked: 0,
+    storedCiphertextFailures: 0,
     legacyRecordsObserved: 0,
     encryptionFailures: 0,
     decryptionFailures: 0,
@@ -244,15 +254,19 @@ function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}
     if (!/^[A-Za-z0-9._-]{1,64}$/.test(resolvedKeyVersion)) {
         throw createBankEncryptionError('KEY_VERSION_INVALID', 'invalid_bank_key_version');
     }
+    const configuredReference = process.env.BANK_ENCRYPTION_KEY_REFERENCE;
     const resolvedKeyReference = String(
-        keyReference || process.env.BANK_ENCRYPTION_KEY_REFERENCE || BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE
+        keyReference || configuredReference || BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE
     ).trim();
-    if (!/^(?:API_KEY_ENCRYPTION_SECRET|BANK_ENCRYPTION_KEK(?:_[A-Z0-9_]{1,32})?)$/.test(resolvedKeyReference)) {
+    if (!/^(?:BANK_DATA_ENCRYPTION_KEY|API_KEY_ENCRYPTION_SECRET|BANK_ENCRYPTION_KEK(?:_[A-Z0-9_]{1,32})?)$/.test(resolvedKeyReference)) {
         throw createBankEncryptionError('KEY_PROVIDER_UNAVAILABLE', 'unsupported_bank_key_reference');
+    }
+    if (!keyVersion && !keyReference && resolvedKeyReference === 'API_KEY_ENCRYPTION_SECRET') {
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_key_must_be_dedicated');
     }
     let secret;
     try {
-        secret = readEncryptionSecret(resolvedKeyReference, 32);
+        secret = readBankEncryptionKeySecret(resolvedKeyReference);
     } catch (error) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_invalid', error);
     }
@@ -262,9 +276,9 @@ function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}
     if (secret === String(JWT_SECRET || '').trim()) {
         throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_reuses_jwt_secret');
     }
-    if (resolvedKeyReference !== BANK_ENCRYPTION_DEFAULT_KEY_REFERENCE &&
+    if (resolvedKeyReference === BANK_DATA_ENCRYPTION_KEY_ENV &&
         secret === String(process.env.API_KEY_ENCRYPTION_SECRET || '').trim()) {
-        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_kek_reuses_partner_encryption_secret');
+        throw createBankEncryptionError('ENCRYPTION_NOT_CONFIGURED', 'bank_key_reuses_partner_encryption_secret');
     }
 
     const kek = Buffer.from(crypto.hkdfSync(
@@ -281,6 +295,27 @@ function getBankEncryptionConfig({ keyVersion = null, keyReference = null } = {}
         keyReference: resolvedKeyReference,
         kek
     };
+}
+
+function readBankEncryptionKeySecret(keyReference) {
+    if (keyReference === 'API_KEY_ENCRYPTION_SECRET') {
+        // Historical key reference only. New bank ciphertext must use a
+        // dedicated 256-bit bank key or a versioned bank KEK reference.
+        return readEncryptionSecret(keyReference, 32);
+    }
+    if (keyReference === BANK_DATA_ENCRYPTION_KEY_ENV || /^BANK_ENCRYPTION_KEK(?:_[A-Z0-9_]{1,32})?$/.test(keyReference)) {
+        const keyValue = keyReference === BANK_DATA_ENCRYPTION_KEY_ENV
+            ? String(process.env[BANK_DATA_ENCRYPTION_KEY_ENV] || '').trim()
+            : String(process.env[keyReference] || '').trim();
+        if (!keyValue) return null;
+        if (!/^[a-f0-9]{64}$/i.test(keyValue) || isPlaceholderSecret(keyValue)) {
+            throw new Error(`${keyReference} must be exactly 64 hexadecimal characters (32 random bytes).`);
+        }
+        return keyValue;
+    }
+    // Existing records keep their stored key reference and remain readable
+    // during rotation; new records default to the dedicated bank key above.
+    return readEncryptionSecret(keyReference, 32);
 }
 
 function hasLegacyBankEncryptionKey() {
@@ -447,14 +482,12 @@ function decryptLegacyBankDetails(record) {
 }
 
 function encryptBankDetails(details, context) {
-    if (!bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.currentConfig) {
+    const unavailable = getBankEncryptionOperationalFailure();
+    if (unavailable) {
         bankEncryptionRuntime.encryptionFailures += 1;
-        bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready';
+        bankEncryptionRuntime.lastErrorCode = unavailable.code;
         recordBankSecurityAudit('bank_encryption_not_ready', context, bankEncryptionRuntime.lastErrorCode);
-        throw createBankEncryptionError(
-            bankEncryptionRuntime.status || 'ENCRYPTION_NOT_CONFIGURED',
-            bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready'
-        );
+        throw createBankEncryptionError(unavailable.status, unavailable.code);
     }
     try {
         return encryptBankDetailsWithConfig(details, context, bankEncryptionRuntime.currentConfig);
@@ -469,14 +502,12 @@ function encryptBankDetails(details, context) {
 }
 
 function decryptBankDetails(record, context) {
-    if (!bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.currentConfig) {
+    const unavailable = getBankEncryptionOperationalFailure();
+    if (unavailable) {
         bankEncryptionRuntime.decryptionFailures += 1;
-        bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready';
+        bankEncryptionRuntime.lastErrorCode = unavailable.code;
         recordBankSecurityAudit('bank_decryption_not_ready', context, bankEncryptionRuntime.lastErrorCode);
-        throw createBankEncryptionError(
-            bankEncryptionRuntime.status || 'ENCRYPTION_NOT_CONFIGURED',
-            bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready'
-        );
+        throw createBankEncryptionError(unavailable.status, unavailable.code);
     }
     try {
         const encryptedValue = String(record && record.bank_details_encrypted || '');
@@ -508,10 +539,28 @@ function decryptBankDetails(record, context) {
 }
 
 function getBankEncryptionHealth() {
+    let state = bankEncryptionRuntime.state || 'INITIALIZING';
+    if (state !== 'INITIALIZING') {
+        if (['ENCRYPTION_FAILED', 'DECRYPTION_FAILED'].includes(bankEncryptionRuntime.status)) {
+            state = 'ERROR';
+        } else if (bankEncryptionRuntime.status === 'KEY_ROTATION_REQUIRED' ||
+            !bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.databaseAvailable ||
+            !bankEncryptionRuntime.databaseSchemaValid || bankEncryptionRuntime.unavailableStoredKeyReferences > 0 ||
+            bankEncryptionRuntime.storedCiphertextFailures > 0) {
+            state = 'DEGRADED';
+        } else {
+            state = 'READY';
+        }
+    }
     return {
+        state,
         status: bankEncryptionRuntime.status,
-        ready: bankEncryptionRuntime.configValidated &&
-            ['ENCRYPTION_READY', 'KEY_ROTATION_REQUIRED'].includes(bankEncryptionRuntime.status),
+        ready: state === 'READY',
+        encryptionConfigured: bankEncryptionRuntime.configValidated,
+        databaseChecked: bankEncryptionRuntime.databaseChecked,
+        databaseAvailable: bankEncryptionRuntime.databaseAvailable,
+        databaseSchemaValid: bankEncryptionRuntime.databaseSchemaValid,
+        databaseErrorCode: bankEncryptionRuntime.databaseErrorCode,
         provider: String(process.env.BANK_ENCRYPTION_PROVIDER || 'env').trim().toLowerCase(),
         algorithm: String(process.env.BANK_ENCRYPTION_ALGORITHM || BANK_ENCRYPTION_ALGORITHM).trim().toUpperCase(),
         keyVersion: String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1').trim(),
@@ -521,6 +570,10 @@ function getBankEncryptionHealth() {
         encryptionFailures: bankEncryptionRuntime.encryptionFailures,
         decryptionFailures: bankEncryptionRuntime.decryptionFailures,
         unauthorizedAccesses: bankEncryptionRuntime.unauthorizedAccesses,
+        storedKeyReferencesChecked: bankEncryptionRuntime.storedKeyReferencesChecked,
+        unavailableStoredKeyReferences: bankEncryptionRuntime.unavailableStoredKeyReferences,
+        storedCiphertextRowsChecked: bankEncryptionRuntime.storedCiphertextRowsChecked,
+        storedCiphertextFailures: bankEncryptionRuntime.storedCiphertextFailures,
         lastCheckedAt: bankEncryptionRuntime.lastCheckedAt,
         lastErrorCode: bankEncryptionRuntime.lastErrorCode
     };
@@ -538,12 +591,134 @@ function recordBankSecurityAudit(action, context, code, actor = 'system:bank-enc
         safeContext,
         null,
         { code: safeCode }
-    );
+    ).catch(error => {
+        console.error(`[BANK_ENCRYPTION] Audit write failed; code=${error.code || error.name || 'database_unavailable'}`);
+    });
 }
 
-function initializeBankEncryption() {
+function getBankEncryptionOperationalFailure() {
+    // Startup performs its crypto self-test and a small set of authenticated
+    // database probes before listening; those probes run while INITIALIZING.
+    if (bankEncryptionRuntime.state === 'INITIALIZING') return null;
+    if (!bankEncryptionRuntime.configValidated || !bankEncryptionRuntime.currentConfig) {
+        return {
+            status: bankEncryptionRuntime.status || 'ENCRYPTION_NOT_CONFIGURED',
+            code: bankEncryptionRuntime.lastErrorCode || 'bank_encryption_not_ready'
+        };
+    }
+    if (!bankEncryptionRuntime.databaseChecked || !bankEncryptionRuntime.databaseAvailable) {
+        return { status: 'DATABASE_UNAVAILABLE', code: bankEncryptionRuntime.databaseErrorCode || 'bank_database_unavailable' };
+    }
+    if (!bankEncryptionRuntime.databaseSchemaValid) {
+        return { status: 'DATABASE_SCHEMA_UNAVAILABLE', code: 'bank_encryption_schema_unavailable' };
+    }
+    if (bankEncryptionRuntime.unavailableStoredKeyReferences > 0) {
+        return { status: 'KEY_PROVIDER_UNAVAILABLE', code: 'bank_stored_key_reference_unavailable' };
+    }
+    if (bankEncryptionRuntime.storedCiphertextFailures > 0 ||
+        ['DECRYPTION_FAILED', 'ENCRYPTION_FAILED', 'KEY_VERSION_INVALID', 'KEY_PROVIDER_UNAVAILABLE'].includes(bankEncryptionRuntime.status)) {
+        return { status: bankEncryptionRuntime.status || 'DECRYPTION_FAILED', code: bankEncryptionRuntime.lastErrorCode || 'bank_ciphertext_unavailable' };
+    }
+    return null;
+}
+
+async function validateBankEncryptionDatabase(databasePool) {
+    const client = await databasePool.connect();
+    try {
+        await client.query('SELECT 1');
+        const { rows: tableRows } = await client.query(
+            `SELECT table_name, to_regclass('public.' || table_name) IS NOT NULL AS available
+             FROM (VALUES ('employee_withdrawals'), ('affiliate_payouts')) AS required(table_name)`
+        );
+        const availableTables = new Set(tableRows.filter(row => row.available).map(row => row.table_name));
+        const { rows: columnRows } = await client.query(
+            `SELECT table_name, column_name
+             FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name IN ('employee_withdrawals', 'affiliate_payouts')`
+        );
+        const columnsByTable = new Map();
+        for (const row of columnRows) {
+            if (!columnsByTable.has(row.table_name)) columnsByTable.set(row.table_name, new Set());
+            columnsByTable.get(row.table_name).add(row.column_name);
+        }
+        const requiredColumns = [
+            'id', 'username', 'bank_details_encrypted', 'bank_details_iv', 'bank_details_tag',
+            'bank_details_wrapped_dek', 'bank_details_wrapped_dek_iv', 'bank_details_wrapped_dek_tag',
+            'bank_details_key_version', 'bank_details_key_reference', 'bank_details_key_provider',
+            'bank_details_algorithm'
+        ];
+        const missingSchema = [];
+        for (const tableName of ['employee_withdrawals', 'affiliate_payouts']) {
+            if (!availableTables.has(tableName)) {
+                missingSchema.push(`${tableName}:table`);
+                continue;
+            }
+            const availableColumns = columnsByTable.get(tableName) || new Set();
+            for (const columnName of requiredColumns) {
+                if (!availableColumns.has(columnName)) missingSchema.push(`${tableName}:${columnName}`);
+            }
+        }
+
+        const keyHealth = { checked: 0, unavailable: 0 };
+        const ciphertextProbe = { checked: 0, failed: 0 };
+        let rotationCount = 0;
+        if (bankEncryptionRuntime.configValidated) {
+            for (const tableName of availableTables) {
+                const refs = await checkStoredBankKeyReferences(client, tableName);
+                keyHealth.checked += refs.checked;
+                keyHealth.unavailable += refs.unavailable;
+                rotationCount += await countBankEncryptionRotationRows(client, tableName, tableName === 'employee_withdrawals');
+                const selectedColumns = tableName === 'employee_withdrawals'
+                    ? `id, username, withdrawal_code, bank_details_encrypted, bank_details_iv,
+                       bank_details_tag, bank_details_wrapped_dek, bank_details_wrapped_dek_iv,
+                       bank_details_wrapped_dek_tag, bank_details_key_version, bank_details_key_reference,
+                       bank_details_key_provider, bank_details_algorithm`
+                    : `id, username, bank_details_encrypted, bank_details_iv, bank_details_tag,
+                       bank_details_wrapped_dek, bank_details_wrapped_dek_iv, bank_details_wrapped_dek_tag,
+                       bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
+                       bank_details_algorithm`;
+                const { rows: probes } = await client.query(
+                    `SELECT ${selectedColumns} FROM public.${tableName}
+                     WHERE bank_details_encrypted IS NOT NULL ORDER BY id DESC LIMIT 5`
+                );
+                for (const row of probes) {
+                    ciphertextProbe.checked += 1;
+                    try {
+                        decryptBankDetails(row, tableName === 'employee_withdrawals'
+                            ? 'employee_withdrawal'
+                            : 'affiliate_payout');
+                    } catch {
+                        ciphertextProbe.failed += 1;
+                    }
+                }
+            }
+        }
+        return {
+            schemaValid: missingSchema.length === 0,
+            missingSchema,
+            keyHealth,
+            ciphertextProbe,
+            rotationCount
+        };
+    } finally {
+        client.release();
+    }
+}
+
+async function initializeBankEncryption(databasePool = pool) {
+    bankEncryptionRuntime.state = 'INITIALIZING';
     bankEncryptionRuntime.configValidated = false;
     bankEncryptionRuntime.currentConfig = null;
+    bankEncryptionRuntime.databaseChecked = false;
+    bankEncryptionRuntime.databaseAvailable = false;
+    bankEncryptionRuntime.databaseSchemaValid = false;
+    bankEncryptionRuntime.databaseErrorCode = null;
+    bankEncryptionRuntime.legacyRecordsObserved = 0;
+    bankEncryptionRuntime.storedKeyReferencesChecked = 0;
+    bankEncryptionRuntime.unavailableStoredKeyReferences = 0;
+    bankEncryptionRuntime.storedCiphertextRowsChecked = 0;
+    bankEncryptionRuntime.storedCiphertextFailures = 0;
     bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
     try {
         const config = getBankEncryptionConfig();
@@ -567,13 +742,65 @@ function initializeBankEncryption() {
         bankEncryptionRuntime.configValidated = true;
         bankEncryptionRuntime.status = 'ENCRYPTION_READY';
         bankEncryptionRuntime.lastErrorCode = null;
-        console.info(`[BANK_ENCRYPTION] ENCRYPTION_READY provider=${config.provider} algorithm=${config.algorithm} keyVersion=${config.keyVersion} keyReference=${config.keyReference}`);
+        console.info(`[BANK_ENCRYPTION] Crypto self-test passed; provider=${config.provider} algorithm=${config.algorithm} keyVersion=${config.keyVersion} keyReference=${config.keyReference}`);
     } catch (error) {
         bankEncryptionRuntime.status = error.bankEncryptionStatus || 'ENCRYPTION_FAILED';
         bankEncryptionRuntime.lastErrorCode = error.code || 'bank_encryption_self_test_failed';
         console.error(`[BANK_ENCRYPTION] ${bankEncryptionRuntime.status} provider=${String(process.env.BANK_ENCRYPTION_PROVIDER || 'env')} keyVersion=${String(process.env.BANK_ENCRYPTION_KEY_VERSION || 'v1')} errorCode=${bankEncryptionRuntime.lastErrorCode}`);
         recordBankSecurityAudit('bank_encryption_startup_not_ready', 'bank_data', bankEncryptionRuntime.lastErrorCode);
     }
+
+    if (!databasePool) {
+        bankEncryptionRuntime.databaseErrorCode = 'bank_database_pool_missing';
+        if (bankEncryptionRuntime.configValidated) {
+            bankEncryptionRuntime.status = 'DATABASE_UNAVAILABLE';
+            bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.databaseErrorCode;
+        }
+    } else {
+        try {
+            const databaseHealth = await validateBankEncryptionDatabase(databasePool);
+            bankEncryptionRuntime.databaseChecked = true;
+            bankEncryptionRuntime.databaseAvailable = true;
+            bankEncryptionRuntime.databaseSchemaValid = databaseHealth.schemaValid;
+            bankEncryptionRuntime.storedKeyReferencesChecked = databaseHealth.keyHealth.checked;
+            bankEncryptionRuntime.unavailableStoredKeyReferences = databaseHealth.keyHealth.unavailable;
+            bankEncryptionRuntime.storedCiphertextRowsChecked = databaseHealth.ciphertextProbe.checked;
+            bankEncryptionRuntime.storedCiphertextFailures = databaseHealth.ciphertextProbe.failed;
+            bankEncryptionRuntime.legacyRecordsObserved = databaseHealth.rotationCount;
+            if (!databaseHealth.schemaValid) {
+                bankEncryptionRuntime.status = 'DATABASE_SCHEMA_UNAVAILABLE';
+                bankEncryptionRuntime.lastErrorCode = 'bank_encryption_schema_unavailable';
+            } else if (databaseHealth.keyHealth.unavailable > 0) {
+                bankEncryptionRuntime.status = 'KEY_PROVIDER_UNAVAILABLE';
+                bankEncryptionRuntime.lastErrorCode = 'bank_stored_key_reference_unavailable';
+            } else if (databaseHealth.ciphertextProbe.failed > 0) {
+                bankEncryptionRuntime.status = 'DECRYPTION_FAILED';
+                bankEncryptionRuntime.lastErrorCode = 'bank_stored_ciphertext_probe_failed';
+            } else if (databaseHealth.rotationCount > 0) {
+                bankEncryptionRuntime.status = 'KEY_ROTATION_REQUIRED';
+                bankEncryptionRuntime.lastErrorCode = 'bank_ciphertext_rotation_required';
+            } else if (bankEncryptionRuntime.configValidated) {
+                bankEncryptionRuntime.status = 'ENCRYPTION_READY';
+                bankEncryptionRuntime.lastErrorCode = null;
+            }
+        } catch (error) {
+            bankEncryptionRuntime.databaseChecked = true;
+            bankEncryptionRuntime.databaseAvailable = false;
+            bankEncryptionRuntime.databaseErrorCode = error.code || 'bank_database_unavailable';
+            if (bankEncryptionRuntime.configValidated) {
+                bankEncryptionRuntime.status = 'DATABASE_UNAVAILABLE';
+                bankEncryptionRuntime.lastErrorCode = bankEncryptionRuntime.databaseErrorCode;
+            }
+            console.error(`[BANK_ENCRYPTION] Database startup check failed; code=${bankEncryptionRuntime.databaseErrorCode}`);
+        }
+    }
+    const hasFatalCryptoFailure = ['ENCRYPTION_FAILED', 'DECRYPTION_FAILED'].includes(bankEncryptionRuntime.status);
+    const canBeReady = bankEncryptionRuntime.configValidated && bankEncryptionRuntime.databaseAvailable &&
+        bankEncryptionRuntime.databaseSchemaValid && bankEncryptionRuntime.unavailableStoredKeyReferences === 0 &&
+        bankEncryptionRuntime.storedCiphertextFailures === 0 && bankEncryptionRuntime.status === 'ENCRYPTION_READY';
+    bankEncryptionRuntime.state = canBeReady ? 'READY' : hasFatalCryptoFailure ? 'ERROR' : 'DEGRADED';
+    bankEncryptionRuntime.lastCheckedAt = new Date().toISOString();
+    console.info(`[BANK_ENCRYPTION] state=${bankEncryptionRuntime.state} status=${bankEncryptionRuntime.status} db=${bankEncryptionRuntime.databaseAvailable ? 'connected' : 'unavailable'} schema=${bankEncryptionRuntime.databaseSchemaValid ? 'valid' : 'invalid'} errorCode=${bankEncryptionRuntime.lastErrorCode || 'none'}`);
     return getBankEncryptionHealth();
 }
 
@@ -683,7 +910,27 @@ async function reencryptBankRows(client, tableName, context, includeLegacyQr = f
     );
     const qrUrlsCleared = includeLegacyQr ? rows.filter(row => row.qr_url != null).length : 0;
     for (const row of rows) {
-        const bankDetails = decryptBankDetails(row, context);
+        let bankDetails;
+        if (row.bank_details_encrypted) {
+            bankDetails = decryptBankDetails(row, context);
+        } else if (includeLegacyQr && row.qr_url != null) {
+            bankDetails = {};
+        } else {
+            throw createBankEncryptionError('DECRYPTION_FAILED', 'bank_legacy_record_has_no_ciphertext');
+        }
+        if (!bankDetails || typeof bankDetails !== 'object' || Array.isArray(bankDetails)) {
+            throw createBankEncryptionError('DECRYPTION_FAILED', 'bank_payload_shape_invalid');
+        }
+        if (includeLegacyQr && row.qr_url != null) {
+            const legacyQrUrl = String(row.qr_url);
+            if (Buffer.byteLength(legacyQrUrl, 'utf8') > 16384) {
+                throw createBankEncryptionError('ENCRYPTION_FAILED', 'bank_legacy_qr_payload_too_large');
+            }
+            if (bankDetails.legacyQrUrl && bankDetails.legacyQrUrl !== legacyQrUrl) {
+                throw createBankEncryptionError('DECRYPTION_FAILED', 'bank_legacy_qr_payload_conflict');
+            }
+            bankDetails = { ...bankDetails, legacyQrUrl };
+        }
         const rowContext = resolveBankDataContext(context, row);
         const envelope = encryptBankDetails(bankDetails, rowContext);
         const verified = decryptBankEnvelope(envelope, rowContext);
@@ -715,7 +962,7 @@ async function reencryptBankRows(client, tableName, context, includeLegacyQr = f
         ];
         await client.query(
             `UPDATE public.${tableName}
-             SET ${updateFields}${includeLegacyQr ? ', qr_url = NULL' : ''}${tableName === 'employee_withdrawals' ? ', updated_at = NOW()' : ''}
+             SET ${updateFields}${includeLegacyQr && row.qr_url != null ? ', qr_url = NULL' : ''}${tableName === 'employee_withdrawals' ? ', updated_at = NOW()' : ''}
              WHERE id = $11`,
             values
         );
@@ -1151,7 +1398,7 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
 async function buildTelegramOrderMessageFromSource(orderType, orderId) {
   if (orderType === 'order') {
     const { rows } = await pool.query(
-      `SELECT account_order.order_code, unified_order.order_number,
+      `SELECT account_order.order_code, unified_order.order_number, unified_order.display_order_code,
               customer_name, customer_username, customer_phone,
               amount, paid_amount, status, plan, plan_name, remote_tool,
               remote_id, remote_pass, paid_at, created_at
@@ -1169,7 +1416,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
     return [
       '🔔 <b>ĐƠN HÀNG ĐÃ THANH TOÁN ĐỦ</b>',
       '',
-      `📦 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.order_number, order.order_code))}</code>`,
+      `📦 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.display_order_code || order.order_number, order.order_code))}</code>`,
       `👤 Khách: ${escapeTelegramHtml(order.customer_name || order.customer_username || 'N/A')}`,
       `📲 Liên hệ (SĐT/Telegram): ${escapeTelegramHtml(order.customer_phone || 'N/A')}`,
       `💰 Số tiền: <b>${fmtMoney(order.amount)}</b>`,
@@ -1184,7 +1431,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
 
   if (orderType === 'automxh') {
     const { rows } = await pool.query(
-      `SELECT source_order.id, unified_order.order_number, username, product_name,
+      `SELECT source_order.id, unified_order.order_number, unified_order.display_order_code, username, product_name,
               variant_name, link, amount, status, created_at
        FROM public.automxh_api_orders AS source_order
        LEFT JOIN public.unified_orders AS unified_order
@@ -1198,7 +1445,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
     return [
       isNewOrder ? '🔔 <b>ĐƠN API AUTOMXH MỚI</b>' : '📦 <b>CẬP NHẬT ĐƠN API AUTOMXH</b>',
       '',
-      `🆔 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.order_number, `AX-${order.id}`))}</code>`,
+      `🆔 Mã đơn: <code>${escapeTelegramHtml(formatOfficialOrderLabel(order.display_order_code || order.order_number, `AX-${order.id}`))}</code>`,
       `👤 Thành viên: <b>${escapeTelegramHtml(order.username)}</b>`,
       `📦 Gói: ${escapeTelegramHtml(order.product_name)} — ${escapeTelegramHtml(order.variant_name)}`,
       `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
@@ -1280,8 +1527,8 @@ async function notifyAdminNewPaidOrder(order) {
     return false;
   }
 
-  const orderNumber = Number(order.orderNumber) || await getUnifiedOrderNumberByCode(order.orderCode);
-  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, order.orderCode);
+  const displayCode = order.displayOrderCode || await getUnifiedOrderNumberByCode(order.orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(displayCode || order.orderNumber, order.orderCode);
   const normalizedStatus = String(order.status || 'paid').toLowerCase();
   const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(normalizedStatus);
   const statusLabels = {
@@ -1399,8 +1646,8 @@ async function notifyAdminNewAutoMxhOrder(order) {
     await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, 'Telegram bot hoặc group chưa được cấu hình.');
     return false;
   }
-  const orderNumber = await getUnifiedOrderNumberByCode(`AX-${order.orderId}`);
-  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, `AX-${order.orderId}`);
+  const displayCode = await getUnifiedOrderNumberByCode(`AX-${order.orderId}`);
+  const displayOrderLabel = formatOfficialOrderLabel(displayCode, `AX-${order.orderId}`);
   const status = String(order.status || 'pending').toLowerCase();
   const terminal = ['completed', 'rejected', 'failed', 'cancelled', 'canceled', 'expired'].includes(status);
   const statusLabel = ({
@@ -1445,8 +1692,8 @@ async function notifyAdminNewTikTokOrder(order) {
     await recordOrderTelegramDelivery(order.orderCode, 'failed', 'system', null, 'Telegram bot hoặc group chưa được cấu hình.');
     return false;
   }
-  const orderNumber = Number(order.orderNumber) || await getUnifiedOrderNumberByCode(order.orderCode);
-  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, order.orderCode);
+  const displayCode = order.displayOrderCode || await getUnifiedOrderNumberByCode(order.orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(displayCode || order.orderNumber, order.orderCode);
   const normalizedStatus = String(order.status || 'paid').toLowerCase();
   const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(normalizedStatus);
   const statusLabels = {
@@ -1489,8 +1736,8 @@ async function notifyAdminNewPressOrder(order) {
     await recordOrderTelegramDelivery(orderCode, 'failed', 'system', null, 'Telegram bot, webhook, username hoặc group chưa được cấu hình.');
     return false;
   }
-  const orderNumber = Number(order.orderNumber || order.order_number) || await getUnifiedOrderNumberByCode(orderCode);
-  const displayOrderLabel = formatOfficialOrderLabel(orderNumber, orderCode);
+  const displayCode = order.displayOrderCode || await getUnifiedOrderNumberByCode(orderCode);
+  const displayOrderLabel = formatOfficialOrderLabel(displayCode || order.orderNumber || order.order_number, orderCode);
   const status = String(order.status || 'pending').toLowerCase();
   const terminal = ['completed', 'rejected', 'failed', 'cancelled', 'canceled', 'expired', 'published'].includes(status);
   const statusLabel = ({
@@ -1531,7 +1778,7 @@ async function notifyAdminNewPressOrder(order) {
 
 async function retryTelegramOrderNotification(orderCode) {
   const { rows: unifiedRows } = await pool.query(
-    `SELECT source, order_number FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+    `SELECT source, order_number, display_order_code FROM public.unified_orders WHERE order_code = $1 OR display_order_code = $1 LIMIT 1`,
     [orderCode]
   );
   const unifiedOrder = unifiedRows[0];
@@ -1539,6 +1786,7 @@ async function retryTelegramOrderNotification(orderCode) {
     await recordOrderTelegramDelivery(orderCode, 'failed', 'system-retry', null, 'Không tìm thấy đơn thống nhất.', 'manual_status');
     return false;
   }
+  const displayOrderCode = unifiedOrder.display_order_code || null;
 
   if (['order', 'optimizer', 'manual_admin'].includes(String(unifiedOrder.source || '').toLowerCase())) {
     const { rows } = await pool.query(
@@ -1555,6 +1803,7 @@ async function retryTelegramOrderNotification(orderCode) {
     return notifyAdminNewPaidOrder({
       ...order,
       orderNumber: Number(unifiedOrder.order_number) || null,
+      displayOrderCode,
       amount: Number(order.amount) || 0,
       paidAmount: Number(order.paid_amount) || 0,
       paidAt: order.paid_at || order.created_at
@@ -1593,6 +1842,7 @@ async function retryTelegramOrderNotification(orderCode) {
       id: order.id,
       orderCode: order.order_code,
       orderNumber: Number(unifiedOrder.order_number) || null,
+      displayOrderCode,
       username: order.customer_username,
       channelTitle: order.channel_title,
       amount: Number(order.price_vnd) || 0,
@@ -1609,7 +1859,7 @@ async function retryTelegramOrderNotification(orderCode) {
       [orderCode]
     );
     if (!rows.length) throw new Error('Không tìm thấy đơn báo chí.');
-    return notifyAdminNewPressOrder({ ...rows[0], orderNumber: Number(unifiedOrder.order_number) || null });
+    return notifyAdminNewPressOrder({ ...rows[0], orderNumber: Number(unifiedOrder.order_number) || null, displayOrderCode });
   }
 
   await recordOrderTelegramDelivery(orderCode, 'failed', 'system-retry', null, 'Loại đơn chưa có kênh gửi Telegram tự động.', 'manual_status');
@@ -4017,9 +4267,19 @@ async function getUserByUsername(username) {
 
 async function getOrdersFromSupabase() {
     try {
-        const { rows } = await pool.query('SELECT * FROM orders ORDER BY created_at DESC');
+        const { rows } = await pool.query(
+            `SELECT legacy_order.*, unified_order.order_number, unified_order.order_type,
+                    unified_order.fulfillment_mode, unified_order.display_order_code,
+                    unified_order.internal_id
+             FROM public.orders AS legacy_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = legacy_order.order_code
+             ORDER BY legacy_order.created_at DESC`
+        );
         return rows.map(o => ({
-            orderCode: o.order_code, key: o.key, plan: o.plan, planName: o.plan_name,
+            ...serializeOrderIdentifierFields(o),
+            orderCode: o.display_order_code || formatOfficialOrderLabel(o.order_number, o.order_code),
+            technicalOrderCode: o.order_code, key: o.key, plan: o.plan, planName: o.plan_name,
             customerName: o.customer_name, amount: Number(o.amount), status: o.status,
             createdAt: o.created_at, paidAt: o.paid_at, paidAmount: Number(o.paid_amount || 0),
             transactionId: o.transaction_id, sepayTransactionId: o.sepay_transaction_id,
@@ -5775,22 +6035,89 @@ function shouldShowExternalReference(source, externalReference) {
     return normalizedSource === 'tyon-shop';
 }
 
-function formatOfficialOrderLabel(orderNumber, fallback = '') {
+function generateInstantOrderCode() {
+    const randomHex = crypto.randomBytes(7).toString('hex').toUpperCase();
+    return `TC-${randomHex.slice(0, 8)}-${randomHex.slice(8, 14)}`;
+}
+
+async function generateManualOrderNumberTx(client) {
+    const { rows } = await client.query(
+        `SELECT nextval('public.manual_order_number_seq') AS order_number`
+    );
+    return Number(rows[0] && rows[0].order_number);
+}
+
+function resolveFulfillmentMode(mode, context = 'order') {
+    const normalized = String(mode || '').trim().toLowerCase();
+    if (['instant', 'manual', 'queued'].includes(normalized)) return normalized;
+    console.warn(`[OrderIdentity] Unknown fulfillment mode for ${String(context)}; using safe manual default.`);
+    return 'manual';
+}
+
+function resolveOrderType(fulfillmentMode, context = 'order') {
+    const mode = resolveFulfillmentMode(fulfillmentMode, context);
+    return mode === 'instant' ? 'instant' : 'manual';
+}
+
+function resolveDisplayOrderCode({
+    displayOrderCode = null,
+    fulfillmentMode = 'manual',
+    orderNumber = null,
+    generateInstant = true
+} = {}) {
+    const existing = String(displayOrderCode || '').trim();
+    if (existing) return existing;
+    const mode = resolveFulfillmentMode(fulfillmentMode);
+    if (mode === 'instant') return generateInstant ? generateInstantOrderCode() : null;
     const safeNumber = Number(orderNumber);
+    if (Number.isSafeInteger(safeNumber) && safeNumber > 0) return `#${safeNumber}`;
+    return null;
+}
+
+function formatOfficialOrderLabel(orderNumberOrCode, fallback = '') {
+    const candidate = String(orderNumberOrCode == null ? '' : orderNumberOrCode).trim();
+    if (/^(?:[A-Z0-9]{2,4}-[A-F0-9]{8}-[A-F0-9]{6}|#\d{1,20})$/i.test(candidate)) {
+        return candidate.startsWith('#') ? candidate : candidate.toUpperCase();
+    }
+    const safeNumber = Number(orderNumberOrCode);
     return Number.isSafeInteger(safeNumber) && safeNumber > 0
         ? `#${safeNumber}`
         : String(fallback || '');
+}
+
+async function getUnifiedOrderByDisplayCode(displayCode, client = pool) {
+    const safeCode = String(displayCode || '').trim();
+    if (!safeCode || !client) return null;
+    const { rows } = await client.query(
+        `SELECT * FROM public.unified_orders
+         WHERE display_order_code = $1 OR order_code = $1
+            OR external_reference = $1
+         ORDER BY CASE WHEN display_order_code = $1 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [safeCode]
+    );
+    return rows[0] || null;
+}
+
+async function resolveOrderIdentifier(identifier, client = pool) {
+    const requestedCode = String(identifier || '').trim();
+    const order = await getUnifiedOrderByDisplayCode(requestedCode, client);
+    return {
+        order,
+        technicalOrderCode: order ? String(order.order_code || '') : requestedCode,
+        displayOrderCode: order ? String(order.display_order_code || '') : requestedCode
+    };
 }
 
 async function getUnifiedOrderNumberByCode(orderCode) {
     const safeCode = String(orderCode || '').trim();
     if (!safeCode) return null;
     const { rows } = await pool.query(
-        `SELECT order_number FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+        `SELECT display_order_code FROM public.unified_orders
+         WHERE order_code = $1 OR display_order_code = $1 LIMIT 1`,
         [safeCode]
     );
-    const orderNumber = Number(rows[0] && rows[0].order_number);
-    return Number.isSafeInteger(orderNumber) && orderNumber > 0 ? orderNumber : null;
+    return rows[0] ? String(rows[0].display_order_code || '') || null : null;
 }
 
 async function getTelegramOfferOrderInternalId(orderType, orderId) {
@@ -5814,7 +6141,8 @@ async function getTelegramOfferOrderInternalId(orderType, orderId) {
     }
     if (!orderCode) return null;
     const { rows } = await pool.query(
-        `SELECT internal_id FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+        `SELECT internal_id FROM public.unified_orders
+         WHERE order_code = $1 OR display_order_code = $1 LIMIT 1`,
         [orderCode]
     );
     return rows[0] ? rows[0].internal_id : null;
@@ -5824,11 +6152,10 @@ async function getTelegramOfferDisplayOrderNumber(orderType, orderId) {
     const internalId = await getTelegramOfferOrderInternalId(orderType, orderId);
     if (!internalId) return null;
     const { rows } = await pool.query(
-        `SELECT order_number FROM public.unified_orders WHERE internal_id = $1 LIMIT 1`,
+        `SELECT display_order_code FROM public.unified_orders WHERE internal_id = $1 LIMIT 1`,
         [internalId]
     );
-    const orderNumber = Number(rows[0] && rows[0].order_number);
-    return Number.isSafeInteger(orderNumber) && orderNumber > 0 ? orderNumber : null;
+    return rows[0] ? String(rows[0].display_order_code || '') || null : null;
 }
 
 function mapLegacyToLifecycleStatus(legacyStatus, paidAmount = 0, totalAmount = 0) {
@@ -6064,7 +6391,12 @@ async function creditUserWalletTx(client, {
             content || notificationText || 'Cập nhật số dư ví',
             actorType,
             actorId,
-            JSON.stringify({ ...metadata, method, silentPublicGroup: true })
+            JSON.stringify({
+                ...metadata,
+                ...(orderCode ? { displayOrderCode: String(orderCode) } : {}),
+                method,
+                silentPublicGroup: true
+            })
         ]
     );
 
@@ -6078,7 +6410,7 @@ async function creditUserWalletTx(client, {
             beforeState: { balance: balanceBefore },
             afterState: { balance: balanceAfter },
             ipAddress,
-            metadata: { amount: creditAmount, method, referenceType, referenceId, walletTxId }
+            metadata: { amount: creditAmount, method, referenceType, referenceId, walletTxId, displayOrderCode: orderCode || null }
         });
     }
 
@@ -6246,6 +6578,7 @@ async function recordPaymentTransactionTx(client, {
 
 async function createUnifiedOrderTx(client, {
     orderCode,
+    displayOrderCode: requestedDisplayOrderCode = null,
     externalReference = null,
     showExternalReference = null,
     source,
@@ -6285,6 +6618,10 @@ async function createUnifiedOrderTx(client, {
     const safeOrderCode = String(orderCode || '').trim();
     if (!safeOrderCode) throw new Error('orderCode is required for unified_orders.');
     const safeSource = String(source || 'order').trim().toLowerCase();
+    const requestedMode = String(fulfillmentMode || '').trim().toLowerCase();
+    const classificationNeedsReview = !['instant', 'manual', 'queued'].includes(requestedMode);
+    const resolvedFulfillmentMode = resolveFulfillmentMode(fulfillmentMode, safeSource);
+    const resolvedOrderType = resolveOrderType(resolvedFulfillmentMode, safeSource);
     const safeAmount = Math.max(0, Number(amount) || 0);
     const safePaidAmount = Math.max(0, Number(paidAmount) || 0);
     const resolvedLifecycle = ORDER_LIFECYCLE_STATES.includes(lifecycleStatus)
@@ -6302,7 +6639,8 @@ async function createUnifiedOrderTx(client, {
         : shouldShowExternalReference(safeSource, resolvedExternalRef);
 
     const { rows: existing } = await client.query(
-        `SELECT internal_id, order_number, order_code, external_reference, show_external_reference,
+        `SELECT internal_id, order_number, order_code, order_type, fulfillment_mode,
+                display_order_code, external_reference, show_external_reference,
                 lifecycle_status, legacy_status, created_at
          FROM public.unified_orders
          WHERE order_code = $1
@@ -6314,61 +6652,131 @@ async function createUnifiedOrderTx(client, {
     }
 
     const internalId = crypto.randomUUID();
-    const { rows: inserted } = await client.query(
-        `INSERT INTO public.unified_orders (
-            internal_id, order_number, order_code, external_reference, show_external_reference,
-            source, category, fulfillment_mode, customer_username, customer_name, customer_phone,
-            product_id, plan_code, plan_name, quantity, amount, paid_amount, currency,
-            payment_status, lifecycle_status, legacy_status, payment_method, payment_reference,
-            idempotency_key, remote_tool, remote_id, remote_pass, target_url, delivery_key,
-            system_note, admin_note, metadata, paid_at, completed_at, created_at, updated_at
-         ) VALUES (
-            $1, nextval('public.global_order_number_seq'), $2, $3, $4,
-            $5, $6, $7, $8, $9, $10,
-            $11, $12, $13, $14, $15, $16, 'VND',
-            $17, $18, $19, $20, $21,
-            $22, $23, $24, $25, $26, $27,
-            $28, $29, $30::jsonb, $31, $32, COALESCE($33::timestamptz, NOW()), NOW()
-         )
-         RETURNING internal_id, order_number, order_code, external_reference, show_external_reference,
-                   lifecycle_status, legacy_status, created_at`,
+    let created = null;
+    for (let attempt = 1; attempt <= 5 && !created; attempt += 1) {
+        const orderNumber = resolvedOrderType === 'manual'
+            ? await generateManualOrderNumberTx(client)
+            : null;
+        const displayOrderCode = resolveDisplayOrderCode({
+            displayOrderCode: attempt === 1 ? requestedDisplayOrderCode : null,
+            fulfillmentMode: resolvedFulfillmentMode,
+            orderNumber
+        });
+        const { rows: inserted } = await client.query(
+            `INSERT INTO public.unified_orders (
+                internal_id, order_number, order_code, order_type, fulfillment_mode,
+                display_order_code, external_reference, show_external_reference,
+                source, category, customer_username, customer_name, customer_phone,
+                product_id, plan_code, plan_name, quantity, amount, paid_amount, currency,
+                payment_status, lifecycle_status, legacy_status, payment_method, payment_reference,
+                idempotency_key, remote_tool, remote_id, remote_pass, target_url, delivery_key,
+                system_note, admin_note, metadata, paid_at, completed_at, created_at, updated_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18, $19, 'VND',
+                $20, $21, $22, $23, $24,
+                $25, $26, $27, $28, $29, $30,
+                $31, $32, $33::jsonb, $34, $35, COALESCE($36::timestamptz, NOW()), NOW()
+             )
+             ON CONFLICT DO NOTHING
+             RETURNING internal_id, order_number, order_code, order_type, fulfillment_mode,
+                       display_order_code, external_reference, show_external_reference,
+                       lifecycle_status, legacy_status, created_at`,
+            [
+                internalId,
+                orderNumber,
+                safeOrderCode,
+                resolvedOrderType,
+                resolvedFulfillmentMode,
+                displayOrderCode,
+                resolvedExternalRef,
+                resolvedShowExtRef,
+                safeSource,
+                String(category || 'Service'),
+                customerUsername ? String(customerUsername) : null,
+                String(customerName || customerUsername || ''),
+                String(customerPhone || ''),
+                productId != null ? String(productId) : null,
+                planCode != null ? String(planCode) : null,
+                String(planName || 'Order'),
+                Math.max(1, Number.parseInt(quantity, 10) || 1),
+                safeAmount,
+                safePaidAmount,
+                resolvedPaymentStatus,
+                resolvedLifecycle,
+                resolvedLegacy,
+                paymentMethod ? String(paymentMethod) : null,
+                paymentReference ? String(paymentReference) : null,
+                idempotencyKey ? String(idempotencyKey) : null,
+                remoteTool ? String(remoteTool) : null,
+                remoteId ? String(remoteId) : null,
+                remotePass ? String(remotePass) : null,
+                targetUrl ? String(targetUrl) : null,
+                deliveryKey ? String(deliveryKey) : null,
+                String(systemNote || ''),
+                String(adminNote || ''),
+                JSON.stringify(metadata || {}),
+                paidAt || (resolvedPaymentStatus === 'paid' ? (createdAt || new Date().toISOString()) : null),
+                completedAt || (resolvedLifecycle === 'COMPLETED' ? (createdAt || new Date().toISOString()) : null),
+                createdAt || null
+            ]
+        );
+        created = inserted[0] || null;
+        if (!created) {
+            if (requestedDisplayOrderCode && attempt === 1) {
+                console.warn(`[OrderIdentity] Legacy display code collision for ${safeOrderCode}; issuing a fresh code without changing the existing order.`);
+            }
+            const { rows: raced } = await client.query(
+                `SELECT internal_id, order_number, order_code, order_type, fulfillment_mode,
+                        display_order_code, external_reference, show_external_reference,
+                        lifecycle_status, legacy_status, created_at
+                 FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+                [safeOrderCode]
+            );
+            if (raced.length) return raced[0];
+        }
+    }
+    if (!created) throw new Error('Unable to issue a unique order display code after 5 attempts.');
+
+    await client.query(
+        `INSERT INTO public.audit_logs
+            (actor_type, actor_id, action, entity_type, entity_id, after_state, metadata)
+         VALUES ($1, $2, 'order.identifier_issued', 'order', $3, $4::jsonb, $5::jsonb)`,
         [
+            actorType || 'system',
+            String(actorId || customerUsername || 'system'),
             internalId,
-            safeOrderCode,
-            resolvedExternalRef,
-            resolvedShowExtRef,
-            safeSource,
-            String(category || 'Dịch vụ'),
-            String(fulfillmentMode || 'manual'),
-            customerUsername ? String(customerUsername) : null,
-            String(customerName || customerUsername || ''),
-            String(customerPhone || ''),
-            productId != null ? String(productId) : null,
-            planCode != null ? String(planCode) : null,
-            String(planName || 'Đơn hàng'),
-            Math.max(1, Number.parseInt(quantity, 10) || 1),
-            safeAmount,
-            safePaidAmount,
-            resolvedPaymentStatus,
-            resolvedLifecycle,
-            resolvedLegacy,
-            paymentMethod ? String(paymentMethod) : null,
-            paymentReference ? String(paymentReference) : null,
-            idempotencyKey ? String(idempotencyKey) : null,
-            remoteTool ? String(remoteTool) : null,
-            remoteId ? String(remoteId) : null,
-            remotePass ? String(remotePass) : null,
-            targetUrl ? String(targetUrl) : null,
-            deliveryKey ? String(deliveryKey) : null,
-            String(systemNote || ''),
-            String(adminNote || ''),
-            JSON.stringify(metadata || {}),
-            paidAt || (resolvedPaymentStatus === 'paid' ? (createdAt || new Date().toISOString()) : null),
-            completedAt || (resolvedLifecycle === 'COMPLETED' ? (createdAt || new Date().toISOString()) : null),
-            createdAt || null
+            JSON.stringify({
+                displayOrderCode: created.display_order_code,
+                orderType: resolvedOrderType,
+                fulfillmentMode: resolvedFulfillmentMode
+            }),
+            JSON.stringify({ source: safeSource, technicalOrderCode: safeOrderCode })
         ]
     );
-    const created = inserted[0];
+    if (classificationNeedsReview) {
+        await client.query(
+            `INSERT INTO public.order_identifier_review
+                (internal_id, technical_order_code, observed_fulfillment_mode, reason)
+             VALUES ($1, $2, $3, 'Order creation did not provide a recognized fulfillment configuration; safe manual policy applied.')
+             ON CONFLICT (internal_id) DO NOTHING`,
+            [internalId, safeOrderCode, requestedMode || null]
+        );
+    }
+    if (paymentReference) {
+        await client.query(
+            `UPDATE public.wallet_transactions
+             SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb
+             WHERE id::text = $2`,
+            [JSON.stringify({
+                displayOrderCode: created.display_order_code,
+                orderType: created.order_type,
+                fulfillmentMode: created.fulfillment_mode,
+                orderInternalId: internalId
+            }), String(paymentReference)]
+        );
+    }
 
     const orderItems = Array.isArray(items) && items.length
         ? items
@@ -6396,7 +6804,7 @@ async function createUnifiedOrderTx(client, {
         );
     }
 
-    if (fulfillmentMode === 'instant' && resolvedLifecycle === 'COMPLETED') {
+    if (resolvedFulfillmentMode === 'instant' && resolvedLifecycle === 'COMPLETED') {
         const steps = [
             { from: null, to: 'PENDING_PAYMENT', legacy: 'pending', reason: 'Khởi tạo đơn hàng tức thì' },
             { from: 'PENDING_PAYMENT', to: 'PAID', legacy: 'paid', reason: 'Xác nhận thanh toán ví thành công' },
@@ -6425,7 +6833,7 @@ async function createUnifiedOrderTx(client, {
          VALUES ($1, $2, $3, $4::jsonb, $5)`,
         [
             internalId,
-            String(fulfillmentMode || 'manual'),
+            resolvedFulfillmentMode,
             resolvedLifecycle === 'COMPLETED' ? 'fulfilled' : resolvedLifecycle.toLowerCase(),
             JSON.stringify(deliveryKey ? { key: deliveryKey } : {}),
             resolvedLifecycle === 'COMPLETED' ? (completedAt || new Date().toISOString()) : null
@@ -6448,7 +6856,10 @@ async function createUnifiedOrderTx(client, {
         aggregateId: internalId,
         payload: {
             orderCode: safeOrderCode,
-            orderNumber: Number(created.order_number),
+            displayOrderCode: created.display_order_code,
+            orderNumber: Number(created.order_number) || null,
+            orderType: created.order_type,
+            fulfillmentMode: created.fulfillment_mode,
             source: safeSource,
             lifecycleStatus: resolvedLifecycle,
             notifyTelegram: Boolean(notifyTelegram)
@@ -6479,7 +6890,7 @@ async function transitionUnifiedOrderStatusTx(client, {
         `SELECT internal_id, order_number, order_code, lifecycle_status, legacy_status,
                 amount, paid_amount, payment_status
          FROM public.unified_orders
-         WHERE order_code = $1
+         WHERE order_code = $1 OR display_order_code = $1
          FOR UPDATE`,
         [safeOrderCode]
     );
@@ -6576,18 +6987,25 @@ async function transitionUnifiedOrderStatusTx(client, {
 
 function serializeUnifiedOrderForUser(row) {
     const orderNumber = Number(row.order_number) || null;
+    const displayCode = resolveDisplayOrderCode({
+        displayOrderCode: row.display_order_code,
+        fulfillmentMode: row.fulfillment_mode,
+        orderNumber,
+        generateInstant: false
+    }) || '';
     const extRef = shouldShowExternalReference(row.source, row.external_reference)
         ? String(row.external_reference)
         : null;
-    const displayCode = extRef
-        ? extRef
-        : (orderNumber ? String(orderNumber) : '');
     const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
     return {
         internalId: row.internal_id,
         orderNumber,
         displayOrderNumber: orderNumber,
-        orderCode: String(row.order_code || ''),
+        orderCode: displayCode,
+        displayOrderCode: displayCode,
+        orderType: row.order_type || resolveOrderType(row.fulfillment_mode, row.source),
+        fulfillmentMode: resolveFulfillmentMode(row.fulfillment_mode, row.source),
+        technicalOrderCode: String(row.order_code || ''),
         displayCode,
         externalReference: extRef,
         purchaseId: meta.purchaseId ? String(meta.purchaseId) : '',
@@ -6626,6 +7044,12 @@ function serializeUnifiedOrderForUser(row) {
 
 function serializeUnifiedOrderForAdmin(row) {
     const orderNumber = Number(row.order_number) || 0;
+    const displayCode = resolveDisplayOrderCode({
+        displayOrderCode: row.display_order_code,
+        fulfillmentMode: row.fulfillment_mode,
+        orderNumber,
+        generateInstant: false
+    }) || '';
     const extRef = shouldShowExternalReference(row.source, row.external_reference)
         ? String(row.external_reference)
         : '';
@@ -6634,7 +7058,12 @@ function serializeUnifiedOrderForAdmin(row) {
         orderNumber,
         displayOrderNumber: orderNumber || null,
         packageCode: row.order_code,
-        orderCode: row.order_code,
+        technicalOrderCode: row.order_code,
+        orderCode: displayCode,
+        displayOrderCode: displayCode,
+        orderType: row.order_type || resolveOrderType(row.fulfillment_mode, row.source),
+        fulfillmentMode: resolveFulfillmentMode(row.fulfillment_mode, row.source),
+        orderNumber: orderNumber || null,
         externalReference: extRef,
         source: row.source || 'order',
         category: row.category || 'Dịch vụ',
@@ -6674,7 +7103,131 @@ function serializeUnifiedOrderForAdmin(row) {
     };
 }
 
+async function synchronizeOrderIdentifiers(client) {
+    const { rows: invalidModes } = await client.query(
+        `SELECT internal_id, fulfillment_mode, order_code
+         FROM public.unified_orders
+         WHERE fulfillment_mode NOT IN ('instant', 'manual', 'queued')
+         ORDER BY created_at ASC`
+    );
+    for (const row of invalidModes) {
+        console.warn(`[OrderIdentity] Unclassified legacy order ${row.order_code || row.internal_id}; using safe manual fulfillment default.`);
+        await client.query(
+            `INSERT INTO public.order_identifier_review
+                (internal_id, technical_order_code, observed_fulfillment_mode, reason)
+             VALUES ($1, $2, $3, 'Legacy fulfillment_mode was not one of instant/manual/queued; safe manual policy applied.')
+             ON CONFLICT (internal_id) DO NOTHING`,
+            [row.internal_id, row.order_code || String(row.internal_id), row.fulfillment_mode || null]
+        );
+    }
+    await client.query(
+        `UPDATE public.unified_orders
+         SET fulfillment_mode = 'manual'
+         WHERE fulfillment_mode NOT IN ('instant', 'manual', 'queued')`
+    );
+    await client.query(
+        `UPDATE public.unified_orders
+         SET order_type = CASE WHEN fulfillment_mode = 'instant' THEN 'instant' ELSE 'manual' END
+         WHERE order_type IS DISTINCT FROM CASE WHEN fulfillment_mode = 'instant' THEN 'instant' ELSE 'manual' END`
+    );
+    await client.query(
+        `UPDATE public.unified_orders
+         SET order_number = substring(display_order_code from '^#([0-9]+)$')::bigint
+         WHERE order_type = 'manual' AND order_number IS NULL
+           AND display_order_code ~ '^#[0-9]+$'`
+    );
+    await client.query(
+        `UPDATE public.unified_orders
+         SET display_order_code = CASE
+             WHEN source = 'tyon-shop' AND show_external_reference AND external_reference IS NOT NULL
+                 THEN external_reference
+             WHEN order_number IS NOT NULL THEN '#' || order_number::text
+             WHEN order_code ~* '^TC-[A-F0-9]{8}-[A-F0-9]{6}$' THEN upper(order_code)
+             ELSE NULL
+         END
+         WHERE display_order_code IS NULL`
+    );
+    await client.query(
+        `UPDATE public.unified_orders
+         SET order_number = NULL
+         WHERE order_type = 'instant' AND order_number IS NOT NULL`
+    );
+
+    const { rows: sequenceState } = await client.query(
+        `SELECT last_value, is_called FROM public.manual_order_number_seq`
+    );
+    const { rows: manualMaximum } = await client.query(
+        `SELECT COALESCE(MAX(order_number), 0)::bigint AS max_order_number
+         FROM public.unified_orders WHERE order_type = 'manual'`
+    );
+    const lastValue = Number(sequenceState[0] && sequenceState[0].last_value) || 1;
+    const maxOrderNumber = Number(manualMaximum[0] && manualMaximum[0].max_order_number) || 0;
+    const sequenceWasCalled = Boolean(sequenceState[0] && sequenceState[0].is_called);
+    if (maxOrderNumber > lastValue || (maxOrderNumber === lastValue && maxOrderNumber > 0 && !sequenceWasCalled)) {
+        await client.query(`SELECT setval('public.manual_order_number_seq', $1, true)`, [maxOrderNumber]);
+    }
+
+    const { rows: missing } = await client.query(
+        `SELECT internal_id, order_code, order_type, fulfillment_mode, order_number
+         FROM public.unified_orders
+         WHERE display_order_code IS NULL
+         ORDER BY created_at ASC, internal_id ASC`
+    );
+    for (const row of missing) {
+        let assigned = false;
+        for (let attempt = 1; attempt <= 5 && !assigned; attempt += 1) {
+            const isManual = row.order_type !== 'instant';
+            const orderNumber = isManual
+                ? (Number(row.order_number) || await generateManualOrderNumberTx(client))
+                : null;
+            const displayCode = resolveDisplayOrderCode({
+                fulfillmentMode: row.fulfillment_mode,
+                orderNumber
+            });
+            await client.query('SAVEPOINT order_identity_backfill');
+            try {
+                const { rowCount } = await client.query(
+                    `UPDATE public.unified_orders
+                     SET order_number = $1, display_order_code = $2
+                     WHERE internal_id = $3 AND display_order_code IS NULL`,
+                    [orderNumber, displayCode, row.internal_id]
+                );
+                await client.query('RELEASE SAVEPOINT order_identity_backfill');
+                assigned = rowCount === 1;
+                if (assigned) {
+                    await client.query(
+                        `INSERT INTO public.audit_logs
+                            (actor_type, actor_id, action, entity_type, entity_id, after_state, metadata)
+                         VALUES ('system', 'order-identity-sync', 'order.identifier_backfilled', 'order', $1, $2::jsonb, $3::jsonb)`,
+                        [row.internal_id, JSON.stringify({ displayOrderCode: displayCode, orderType: row.order_type }),
+                            JSON.stringify({ technicalOrderCode: row.order_code })]
+                    );
+                }
+            } catch (error) {
+                await client.query('ROLLBACK TO SAVEPOINT order_identity_backfill');
+                await client.query('RELEASE SAVEPOINT order_identity_backfill');
+                if (error.code !== '23505' || attempt === 5) throw error;
+            }
+        }
+        if (!assigned) throw new Error(`Could not assign an order identifier to ${row.internal_id}.`);
+    }
+
+    await client.query(
+        `UPDATE public.unified_orders SET order_number = NULL
+         WHERE order_type = 'instant' AND order_number IS NOT NULL`
+    );
+    await client.query(
+        `UPDATE public.order_fulfillment AS fulfillment
+         SET fulfillment_mode = orders.fulfillment_mode
+         FROM public.unified_orders AS orders
+         WHERE fulfillment.order_internal_id = orders.internal_id
+           AND fulfillment.fulfillment_mode IS DISTINCT FROM orders.fulfillment_mode`
+    );
+    return { reviewed: invalidModes.length, backfilled: missing.length };
+}
+
 async function backfillUnifiedOrdersFromLegacy(client) {
+    await synchronizeOrderIdentifiers(client);
     const legacyRecords = [];
 
     const { rows: accountRows } = await client.query(
@@ -6820,7 +7373,7 @@ async function backfillUnifiedOrdersFromLegacy(client) {
             showExternalReference: false,
             source: 'automxh',
             category: 'Auto MXH',
-            fulfillmentMode: 'auto_api',
+            fulfillmentMode: 'manual',
             customerUsername: row.username,
             customerName: row.username,
             productId: row.product_id ? String(row.product_id) : null,
@@ -6843,8 +7396,10 @@ async function backfillUnifiedOrdersFromLegacy(client) {
          FROM public.users
          WHERE purchase_history IS NOT NULL`
     );
+    const userHistoriesToSync = [];
     userRows.forEach(u => {
         const purchases = enrichUserPurchaseHistory(safeParseJSON(u.purchase_history, []));
+        userHistoriesToSync.push({ username: u.username, purchases });
         purchases.forEach((purchase, index) => {
             if (!purchase || typeof purchase !== 'object') return;
             const sourceRaw = String(purchase.source || purchase.serviceType || '').toLowerCase();
@@ -6854,15 +7409,28 @@ async function backfillUnifiedOrdersFromLegacy(client) {
             const isTyonShop = isTyonShopPurchaseEntry(purchase);
             const isBlueTick = isBlueTickPurchaseEntry(purchase);
             const resolvedSource = isTyonShop ? 'tyon-shop' : isBlueTick ? 'blue-tick' : (sourceRaw || 'purchase');
-            const orderCode = String(purchase.orderCode || purchase.order_code || purchase.purchaseId || `PUR-${u.username}-${index + 1}`);
+            const orderCode = String(purchase.technicalOrderCode || purchase.order_code || purchase.orderCode || purchase.purchaseId || `PUR-${u.username}-${index + 1}`);
+            const preservedDisplayCode = String(purchase.displayOrderCode || purchase.orderCode || '').trim();
+            const purchaseFulfillmentMode = purchase.fulfillmentMode || ((isTyonShop || isBlueTick) ? 'instant' : 'manual');
+            if (!purchase.fulfillmentMode && !isTyonShop && !isBlueTick) {
+                console.warn(`[OrderIdentity] Legacy purchase ${orderCode} has no reliable fulfillment configuration; using safe manual default.`);
+            }
             const amount = Number(purchase.price ?? purchase.amount ?? purchase.charge_vnd) || 0;
             legacyRecords.push({
                 orderCode,
-                externalReference: shouldShowExternalReference(resolvedSource, orderCode) ? orderCode : null,
-                showExternalReference: shouldShowExternalReference(resolvedSource, orderCode),
+                displayOrderCode: /^(?:TC-[A-F0-9]{8}-[A-F0-9]{6}|BT-[A-F0-9]{8}-[A-F0-9]{6})$/i.test(preservedDisplayCode)
+                    ? preservedDisplayCode.toUpperCase()
+                    : null,
+                externalReference: isTyonShop && !purchase.technicalOrderCode
+                    ? (purchase.externalReference || preservedDisplayCode || null)
+                    : (purchase.externalReference || null),
+                showExternalReference: Boolean(isTyonShop && !purchase.technicalOrderCode && (purchase.externalReference || preservedDisplayCode)),
                 source: resolvedSource,
                 category: isTyonShop ? 'TyonCao Shop' : isBlueTick ? 'Tick xanh' : (purchase.category || 'Mua hàng'),
-                fulfillmentMode: 'instant',
+                fulfillmentMode: purchaseFulfillmentMode,
+                classificationReviewReason: !purchase.fulfillmentMode && !isTyonShop && !isBlueTick
+                    ? 'Legacy purchase has no verified fulfillment configuration; safe manual policy applied.'
+                    : null,
                 customerUsername: u.username,
                 customerName: u.full_name || u.username,
                 productId: purchase.productId ? String(purchase.productId) : null,
@@ -6889,16 +7457,90 @@ async function backfillUnifiedOrdersFromLegacy(client) {
     const missingRecords = legacyRecords.filter(rec => rec.orderCode && !existingOrderCodes.has(String(rec.orderCode)));
 
     for (const rec of missingRecords) {
-        await createUnifiedOrderTx(client, rec);
+        const unifiedOrder = await createUnifiedOrderTx(client, rec);
+        if (rec.classificationReviewReason) {
+            await client.query(
+                `INSERT INTO public.order_identifier_review
+                    (internal_id, technical_order_code, observed_fulfillment_mode, reason)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (internal_id) DO NOTHING`,
+                [unifiedOrder.internal_id, rec.orderCode, rec.fulfillmentMode || null, rec.classificationReviewReason]
+            );
+        }
     }
 
-    await client.query(`
-        SELECT setval(
-            'public.global_order_number_seq',
-            GREATEST(COALESCE((SELECT MAX(order_number) FROM public.unified_orders), 0), 1),
-            COALESCE((SELECT MAX(order_number) FROM public.unified_orders), 0) > 0
+    const historyEntries = userHistoriesToSync.map(history => ({
+        ...history,
+        technicalCodes: history.purchases.map((purchase, index) =>
+            purchase && typeof purchase === 'object'
+                ? String(purchase.technicalOrderCode || purchase.order_code || purchase.orderCode || purchase.purchaseId || `PUR-${history.username}-${index + 1}`)
+                : null
         )
-    `);
+    }));
+    const allPurchaseTechnicalCodes = [...new Set(historyEntries.flatMap(entry => entry.technicalCodes.filter(Boolean)))];
+    let identitiesByCode = new Map();
+    if (allPurchaseTechnicalCodes.length) {
+        for (let offset = 0; offset < allPurchaseTechnicalCodes.length; offset += 1000) {
+            const codeBatch = allPurchaseTechnicalCodes.slice(offset, offset + 1000);
+            const { rows: identityRows } = await client.query(
+                `SELECT internal_id, order_code, display_order_code, order_type, fulfillment_mode
+                 FROM public.unified_orders WHERE order_code = ANY($1::varchar[])`,
+                [codeBatch]
+            );
+            for (const row of identityRows) identitiesByCode.set(String(row.order_code), row);
+        }
+    }
+    const reviewWrites = [];
+    for (const history of historyEntries) {
+        let historyChanged = false;
+        const synchronizedPurchases = history.purchases.map((purchase, index) => {
+            if (!purchase || typeof purchase !== 'object') return purchase;
+            const technicalOrderCode = history.technicalCodes[index];
+            const identity = identitiesByCode.get(technicalOrderCode);
+            if (!identity || !identity.display_order_code) return purchase;
+            const previouslyIssuedCode = String(purchase.displayOrderCode || purchase.orderCode || purchase.order_code || '').trim();
+            const knownInstantHistorySource = isTyonShopPurchaseEntry(purchase) || isBlueTickPurchaseEntry(purchase);
+            const purchaseModeIsKnown = ['instant', 'manual', 'queued'].includes(String(purchase.fulfillmentMode || '').trim().toLowerCase());
+            const reviewReasons = [];
+            if ((!purchaseModeIsKnown && !knownInstantHistorySource) || (purchase.fulfillmentMode && !purchaseModeIsKnown)) {
+                reviewReasons.push('Legacy purchase has no verified fulfillment configuration; safe manual policy applied.');
+            }
+            const hasIdentifierMismatch = Boolean(previouslyIssuedCode && previouslyIssuedCode !== identity.display_order_code);
+            if (hasIdentifierMismatch) {
+                reviewReasons.push(`Existing purchase_history identifier (${previouslyIssuedCode}) differs from the unified identifier (${identity.display_order_code}); both were preserved.`);
+            }
+            if (reviewReasons.length) {
+                reviewWrites.push(client.query(
+                    `INSERT INTO public.order_identifier_review
+                        (internal_id, technical_order_code, observed_fulfillment_mode, reason)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (internal_id) DO NOTHING`,
+                    [identity.internal_id, identity.order_code, identity.fulfillment_mode, reviewReasons.join(' ')]
+                ));
+            }
+            if (hasIdentifierMismatch) {
+                return purchase;
+            }
+            const updatedPurchase = {
+                ...purchase,
+                technicalOrderCode: identity.order_code,
+                orderCode: identity.display_order_code,
+                displayOrderCode: identity.display_order_code,
+                orderType: identity.order_type,
+                fulfillmentMode: identity.fulfillment_mode
+            };
+            if (JSON.stringify(updatedPurchase) !== JSON.stringify(purchase)) historyChanged = true;
+            return updatedPurchase;
+        });
+        if (historyChanged) {
+            await client.query(
+                `UPDATE public.users SET purchase_history = $1 WHERE LOWER(username) = LOWER($2)`,
+                [JSON.stringify(synchronizedPurchases), history.username]
+            );
+        }
+    }
+    await Promise.all(reviewWrites);
+
     return { totalScanned: legacyRecords.length, backfilled: missingRecords.length };
 }
 
@@ -6908,11 +7550,14 @@ async function initUnifiedCommerceTables() {
     try {
         await client.query('BEGIN');
         await client.query(`CREATE SEQUENCE IF NOT EXISTS public.global_order_number_seq START WITH 1 INCREMENT BY 1`);
+        await client.query(`CREATE SEQUENCE IF NOT EXISTS public.manual_order_number_seq START WITH 1 INCREMENT BY 1`);
         await client.query(`
             CREATE TABLE IF NOT EXISTS public.unified_orders (
                 internal_id UUID PRIMARY KEY,
-                order_number BIGINT NOT NULL UNIQUE DEFAULT nextval('public.global_order_number_seq'),
+                order_number BIGINT UNIQUE,
                 order_code VARCHAR(120) NOT NULL UNIQUE,
+                order_type VARCHAR(16),
+                display_order_code VARCHAR(120),
                 external_reference VARCHAR(160),
                 show_external_reference BOOLEAN NOT NULL DEFAULT FALSE,
                 source VARCHAR(40) NOT NULL,
@@ -6948,6 +7593,17 @@ async function initUnifiedCommerceTables() {
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
+        `);
+        await client.query(`
+            ALTER TABLE public.unified_orders
+                ADD COLUMN IF NOT EXISTS order_type VARCHAR(16),
+                ADD COLUMN IF NOT EXISTS display_order_code VARCHAR(120),
+                ADD COLUMN IF NOT EXISTS fulfillment_mode VARCHAR(24) NOT NULL DEFAULT 'manual'
+        `);
+        await client.query(`
+            ALTER TABLE public.unified_orders
+                ALTER COLUMN order_number DROP NOT NULL,
+                ALTER COLUMN order_number DROP DEFAULT
         `);
         await client.query(`
             ALTER TABLE public.telegram_order_messages
@@ -7032,6 +7688,23 @@ async function initUnifiedCommerceTables() {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         `);
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS public.order_identifier_review (
+                internal_id UUID PRIMARY KEY REFERENCES public.unified_orders(internal_id) ON DELETE CASCADE,
+                technical_order_code VARCHAR(120) NOT NULL,
+                observed_fulfillment_mode VARCHAR(24),
+                reason TEXT NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reviewed')),
+                reviewed_by VARCHAR(120),
+                reviewed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS order_identifier_review_pending_idx
+                ON public.order_identifier_review (created_at ASC) WHERE status = 'pending'
+        `);
+        await client.query('ALTER TABLE public.order_identifier_review ENABLE ROW LEVEL SECURITY');
         await client.query(`
             CREATE TABLE IF NOT EXISTS public.order_external_references (
                 id BIGSERIAL PRIMARY KEY,
@@ -7128,6 +7801,80 @@ async function initUnifiedCommerceTables() {
                 ON public.outbox_events (status, next_retry_at ASC)
                 WHERE status = 'pending'
         `);
+
+        await synchronizeOrderIdentifiers(client);
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS unified_orders_display_order_code_uidx
+                ON public.unified_orders (display_order_code)
+        `);
+        const backfillSummary = await backfillUnifiedOrdersFromLegacy(client);
+        await synchronizeOrderIdentifiers(client);
+        await backfillTelegramOrderInternalReferences(client);
+        await client.query(`
+            ALTER TABLE public.unified_orders
+                ALTER COLUMN order_type SET NOT NULL,
+                ALTER COLUMN display_order_code SET NOT NULL
+        `);
+        await client.query(`
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'unified_orders_order_type_check' AND conrelid = 'public.unified_orders'::regclass) THEN
+                    ALTER TABLE public.unified_orders ADD CONSTRAINT unified_orders_order_type_check CHECK (order_type IN ('instant', 'manual'));
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'unified_orders_fulfillment_mode_check' AND conrelid = 'public.unified_orders'::regclass) THEN
+                    ALTER TABLE public.unified_orders ADD CONSTRAINT unified_orders_fulfillment_mode_check CHECK (fulfillment_mode IN ('instant', 'manual', 'queued'));
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'unified_orders_order_type_mode_check' AND conrelid = 'public.unified_orders'::regclass) THEN
+                    ALTER TABLE public.unified_orders ADD CONSTRAINT unified_orders_order_type_mode_check CHECK ((fulfillment_mode = 'instant' AND order_type = 'instant') OR (fulfillment_mode IN ('manual', 'queued') AND order_type = 'manual'));
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'unified_orders_manual_number_only_check' AND conrelid = 'public.unified_orders'::regclass) THEN
+                    ALTER TABLE public.unified_orders ADD CONSTRAINT unified_orders_manual_number_only_check CHECK (order_type = 'manual' OR order_number IS NULL);
+                END IF;
+            END $$
+        `);
+        await client.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS unified_orders_display_order_code_uidx
+                ON public.unified_orders (display_order_code)
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS unified_orders_type_created_idx
+                ON public.unified_orders (order_type, created_at DESC)
+        `);
+        await client.query(`
+            CREATE INDEX IF NOT EXISTS unified_orders_fulfillment_created_idx
+                ON public.unified_orders (fulfillment_mode, created_at DESC)
+        `);
+        await client.query(`
+            CREATE OR REPLACE FUNCTION public.guard_unified_order_identifiers()
+            RETURNS TRIGGER
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF OLD.display_order_code IS NOT NULL AND NEW.display_order_code IS DISTINCT FROM OLD.display_order_code THEN
+                    RAISE EXCEPTION 'display_order_code is immutable once issued.' USING ERRCODE = '23514';
+                END IF;
+                IF OLD.order_type IS NOT NULL AND NEW.order_type IS DISTINCT FROM OLD.order_type THEN
+                    RAISE EXCEPTION 'order_type is immutable once issued.' USING ERRCODE = '23514';
+                END IF;
+                IF OLD.fulfillment_mode IS NOT NULL AND NEW.fulfillment_mode IS DISTINCT FROM OLD.fulfillment_mode THEN
+                    RAISE EXCEPTION 'fulfillment_mode is immutable once issued.' USING ERRCODE = '23514';
+                END IF;
+                IF OLD.order_number IS NOT NULL AND NEW.order_number IS DISTINCT FROM OLD.order_number THEN
+                    RAISE EXCEPTION 'order_number is immutable once issued.' USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+        `);
+        await client.query(`
+            DROP TRIGGER IF EXISTS unified_orders_identifier_immutable_trg ON public.unified_orders;
+            CREATE TRIGGER unified_orders_identifier_immutable_trg
+            BEFORE UPDATE OF display_order_code, order_type, fulfillment_mode, order_number
+            ON public.unified_orders
+            FOR EACH ROW EXECUTE FUNCTION public.guard_unified_order_identifiers()
+        `);
+        if (backfillSummary.backfilled > 0) {
+            console.log(`[OrderIdentity] Backfilled ${backfillSummary.backfilled} legacy orders; prior identifiers were preserved where present.`);
+        }
 
         await client.query('COMMIT');
         console.log('✅ Unified Commerce Engine tables ready.');
@@ -9057,9 +9804,15 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
             spenderMap.set(u.username, { username: u.username, fullName: u.full_name, totalSpent: spent });
         });
         const { rows: orderRows } = await pool.query(`
-            SELECT order_code, customer_name, customer_username, plan_name, amount, paid_amount,
-                   status, created_at, paid_at
-            FROM orders
+            SELECT legacy_order.order_code, unified_order.display_order_code,
+                   unified_order.order_type, unified_order.fulfillment_mode,
+                   unified_order.order_number, unified_order.internal_id,
+                   legacy_order.customer_name, legacy_order.customer_username,
+                   legacy_order.plan_name, legacy_order.amount, legacy_order.paid_amount,
+                   legacy_order.status, legacy_order.created_at, legacy_order.paid_at
+            FROM public.orders AS legacy_order
+            LEFT JOIN public.unified_orders AS unified_order
+              ON unified_order.order_code = legacy_order.order_code
         `);
         const { rows: walletServiceOrders } = await pool.query(`
             SELECT price_vnd, created_at, refunded_at, status
@@ -9174,7 +9927,13 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
             .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
             .slice(0, 5)
             .map(o => ({
-                orderCode: o.order_code, customerName: o.customer_name,
+                orderCode: o.display_order_code || o.order_code,
+                displayOrderCode: o.display_order_code || o.order_code,
+                orderType: o.order_type || 'manual',
+                fulfillmentMode: o.fulfillment_mode || 'manual',
+                orderNumber: Number(o.order_number) || null,
+                internalId: o.internal_id || null,
+                customerName: o.customer_name,
                 planName: o.plan_name, amount: Number(o.amount), status: o.status
             }));
         const topSpenders = [...spenderMap.values()].sort((a, b) => b.totalSpent - a.totalSpent).slice(0, 5);
@@ -9869,6 +10628,9 @@ async function createPcmbOrder(req, res) {
             notifyTelegram: true
         });
         newOrder.orderNumber = Number(unifiedOrder.order_number) || null;
+        newOrder.displayOrderCode = unifiedOrder.display_order_code;
+        newOrder.orderType = unifiedOrder.order_type;
+        newOrder.fulfillmentMode = unifiedOrder.fulfillment_mode;
         newOrder.internalId = unifiedOrder.internal_id;
 
         await recordAffiliateCommission(client, {
@@ -9886,7 +10648,10 @@ async function createPcmbOrder(req, res) {
         });
         return res.json({
             success: true,
-            orderCode,
+            orderCode: unifiedOrder.display_order_code,
+            displayOrderCode: unifiedOrder.display_order_code,
+            orderType: unifiedOrder.order_type,
+            fulfillmentMode: unifiedOrder.fulfillment_mode,
             orderNumber: Number(unifiedOrder.order_number) || null,
             displayOrderNumber: Number(unifiedOrder.order_number) || null,
             internalId: unifiedOrder.internal_id,
@@ -9941,15 +10706,9 @@ function isBlueTickPurchaseEntry(purchase) {
 
 function formatPurchaseDisplayCode(prefix, seed, existingOrderCode = '') {
     const existing = String(existingOrderCode || '').trim();
-    if (/^[A-Z0-9]{2,4}-[A-Z0-9]{8}-[A-Z0-9]{6}$/i.test(existing)) {
-        return existing.toUpperCase();
-    }
-    const tag = prefix === 'blue-tick' ? 'BT' : 'TC';
-    const hash = crypto.createHash('sha256')
-        .update(`${prefix}:${String(seed || '')}`)
-        .digest('hex')
-        .toUpperCase();
-    return `${tag}-${hash.slice(0, 8)}-${hash.slice(8, 14)}`;
+    // This is a read-compatibility helper only. Never mint or rewrite a
+    // customer-visible identifier while serializing legacy purchase_history.
+    return existing;
 }
 
 function enrichUserPurchaseHistory(purchaseHistory) {
@@ -10010,12 +10769,12 @@ async function resolveAuthorizedUnifiedOrder(identifier, username) {
     } else if (isOrderNum) {
         const numericOrderNo = raw.replace(/^#/, '');
         ({ rows } = await pool.query(
-            'SELECT * FROM public.unified_orders WHERE order_number = $1 OR order_code = $2 LIMIT 1',
+            'SELECT * FROM public.unified_orders WHERE order_number = $1 OR display_order_code = $2 OR order_code = $2 LIMIT 1',
             [numericOrderNo, raw]
         ));
     } else {
         ({ rows } = await pool.query(
-            'SELECT * FROM public.unified_orders WHERE UPPER(order_code) = UPPER($1) OR UPPER(COALESCE(external_reference, \'\')) = UPPER($1) LIMIT 1',
+            'SELECT * FROM public.unified_orders WHERE UPPER(display_order_code) = UPPER($1) OR UPPER(order_code) = UPPER($1) OR UPPER(COALESCE(external_reference, \'\')) = UPPER($1) LIMIT 1',
             [raw]
         ));
     }
@@ -10062,6 +10821,7 @@ app.get('/api/orders', requireUserSession, async (req, res) => {
             const p = values.length;
             const searchClauses = [
                 `order_code ILIKE $${p}`,
+                `display_order_code ILIKE $${p}`,
                 `COALESCE(external_reference, '') ILIKE $${p}`,
                 `plan_name ILIKE $${p}`
             ];
@@ -10078,7 +10838,7 @@ app.get('/api/orders', requireUserSession, async (req, res) => {
         const { rows } = await pool.query(
             `SELECT * FROM public.unified_orders
              WHERE ${whereSql}
-             ORDER BY created_at DESC, order_number DESC
+             ORDER BY created_at DESC, COALESCE(order_number, 0) DESC
              LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
             [...values, limit, offset]
         );
@@ -10155,7 +10915,10 @@ app.get('/api/orders/:id/status', requireUserSession, async (req, res) => {
             data: {
                 internalId: o.internal_id,
                 orderNumber: Number(o.order_number) || null,
-                orderCode: o.order_code,
+                orderCode: o.display_order_code,
+                displayOrderCode: o.display_order_code,
+                orderType: o.order_type,
+                fulfillmentMode: o.fulfillment_mode,
                 externalReference: shouldShowExternalReference(o.source, o.external_reference) ? o.external_reference : null,
                 lifecycleStatus: o.lifecycle_status,
                 status: o.legacy_status,
@@ -10191,7 +10954,7 @@ app.get('/api/user/orders', requireUserSession, async (req, res) => {
             `SELECT *
              FROM public.unified_orders
              WHERE ${filters.join(' AND ')}
-             ORDER BY created_at DESC, order_number DESC
+             ORDER BY created_at DESC, COALESCE(order_number, 0) DESC
              LIMIT $2`,
             [...values, limit]
         );
@@ -10573,13 +11336,35 @@ app.post('/api/assistant/chat', requireUserSession, requireActiveUser, assistant
     }
 });
 
+function serializeOrderIdentifierFields(order) {
+    const orderNumber = Number(order.order_number) || null;
+    const fulfillmentMode = resolveFulfillmentMode(order.fulfillment_mode, order.source || order.order_code);
+    const displayOrderCode = resolveDisplayOrderCode({
+        displayOrderCode: order.display_order_code,
+        fulfillmentMode,
+        orderNumber,
+        generateInstant: false
+    }) || '';
+    return {
+        internalId: order.internal_id || order.order_internal_id || null,
+        orderNumber: fulfillmentMode === 'instant' ? null : orderNumber,
+        displayOrderNumber: fulfillmentMode === 'instant' ? null : orderNumber,
+        orderCode: displayOrderCode,
+        displayOrderCode,
+        orderType: order.order_type || resolveOrderType(fulfillmentMode, order.source),
+        fulfillmentMode
+    };
+}
+
 function serializePressOrder(order) {
     const displayOrderNumber = Number(order.order_number) || null;
+    const identifiers = serializeOrderIdentifierFields(order);
     return {
+        ...identifiers,
         id: Number(order.id),
         order_code: order.order_code,
         display_order_number: displayOrderNumber,
-        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
+        display_code: identifiers.displayOrderCode,
         customer_username: order.customer_username || null,
         publication_id: Number(order.publication_id),
         publication_key: order.publication_key,
@@ -10601,11 +11386,13 @@ function serializePressOrder(order) {
 
 function serializeTikTokChannelOrder(order) {
     const displayOrderNumber = Number(order.order_number) || null;
+    const identifiers = serializeOrderIdentifierFields(order);
     return {
+        ...identifiers,
         id: String(order.id),
         order_code: String(order.order_code || ''),
         display_order_number: displayOrderNumber,
-        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
+        display_code: identifiers.displayOrderCode,
         channel_id: Number(order.channel_id),
         channel_title: String(order.channel_title || ''),
         channel_username: String(order.channel_username || ''),
@@ -10637,11 +11424,13 @@ function serializeSmmService(service) {
 
 function serializeSmmOrder(order) {
     const displayOrderNumber = Number(order.order_number) || null;
+    const identifiers = serializeOrderIdentifierFields(order);
     return {
+        ...identifiers,
         id: String(order.id),
         order_code: String(order.order_code || ''),
         display_order_number: displayOrderNumber,
-        display_code: displayOrderNumber ? String(displayOrderNumber) : String(order.order_code || ''),
+        display_code: identifiers.displayOrderCode,
         customer_username: String(order.customer_username || ''),
         service_id: Number(order.service_id),
         platform: String(order.platform || ''),
@@ -10923,7 +11712,9 @@ app.get('/api/smm/orders', requireUserSession, async (req, res) => {
         const requestedLimit = Number.parseInt(req.query.limit, 10);
         const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 50) : 30;
         const { rows } = await pool.query(
-            `SELECT smm_order.*, unified_order.order_number
+            `SELECT smm_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
              FROM public.smm_orders AS smm_order
              LEFT JOIN public.unified_orders AS unified_order
                ON unified_order.order_code = smm_order.order_code
@@ -10978,7 +11769,9 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             [String(req.username).toLowerCase(), requestKey]
         );
         const { rows: previousOrders } = await client.query(
-            `SELECT smm_order.*, unified_order.order_number
+            `SELECT smm_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
              FROM public.smm_orders AS smm_order
              LEFT JOIN public.unified_orders AS unified_order
                ON unified_order.order_code = smm_order.order_code
@@ -11096,7 +11889,7 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             actorType: 'user',
             actorId: user.username
         });
-        const notice = `Đơn SMM ${formatOfficialOrderLabel(unifiedOrder.order_number, orderCode)} đã thanh toán và đang chờ admin xử lý thủ công.`;
+        const notice = `Đơn SMM ${formatOfficialOrderLabel(unifiedOrder.display_order_code, orderCode)} đã thanh toán và đang chờ admin xử lý thủ công.`;
         await insertUserNotification(client, {
             username: user.username,
             title: 'Đã tạo đơn SMM — đang chờ xử lý',
@@ -11114,9 +11907,7 @@ app.post('/api/smm/orders', requireUserSession, requireActiveUser, async (req, r
             data: {
                 balance_after: debitResult.balanceAfter,
                 order: {
-                    ...serializeSmmOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
-                    orderNumber: Number(unifiedOrder.order_number) || null,
-                    internalId: unifiedOrder.internal_id
+                    ...serializeSmmOrder({ ...inserted[0], ...unifiedOrder }),
                 }
             }
         });
@@ -11242,12 +12033,14 @@ app.get('/api/admin/smm/orders', requireAdminToken, async (req, res) => {
     const allowedStatuses = ['pending', 'processing', 'completed', 'rejected'];
     try {
         const { rows } = await pool.query(
-            `SELECT id, order_code, customer_username, service_id, platform, service_name,
-                    target_url, quantity, price_per_1000_vnd, charge_vnd, status,
-                    admin_note, refunded_at, created_at, updated_at
-             FROM public.smm_orders
+            `SELECT smm_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
+             FROM public.smm_orders AS smm_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = smm_order.order_code
              WHERE ($1 = '' OR status = $1)
-             ORDER BY created_at DESC
+             ORDER BY smm_order.created_at DESC
              LIMIT 200`,
             [allowedStatuses.includes(status) ? status : '']
         );
@@ -11287,6 +12080,7 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
             error.statusCode = 404;
             throw error;
         }
+        const unifiedIdentity = await getUnifiedOrderByDisplayCode(order.order_code, client);
         if (['completed', 'rejected'].includes(order.status) && nextStatus !== order.status) {
             const error = new Error('Đơn đã kết thúc và không thể đổi trạng thái.');
             error.statusCode = 409;
@@ -11305,9 +12099,10 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
                 amount: Number(order.charge_vnd),
                 txType: 'refund',
                 method: 'refund_smm',
-                content: `Hoàn tiền đơn SMM ${order.order_code}`,
+                content: `Hoàn tiền đơn SMM ${unifiedIdentity && unifiedIdentity.display_order_code || order.order_code}`,
                 transactionId: `SMM_REFUND_${order.order_code}`,
                 idempotencyKey: `refund:smm:${order.order_code}`,
+                orderCode: unifiedIdentity && unifiedIdentity.display_order_code || order.order_code,
                 referenceType: 'smm',
                 referenceId: order.order_code,
                 actorType: 'admin',
@@ -11339,11 +12134,12 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
             reason: adminNote || `Admin cập nhật đơn SMM sang ${nextStatus}`
         });
         if (nextStatus !== order.status) {
+            const orderLabel = unifiedIdentity && unifiedIdentity.display_order_code || order.order_code;
             const message = nextStatus === 'processing'
-                ? `Đơn SMM ${order.order_code} đang được xử lý thủ công.`
+                ? `Đơn SMM ${orderLabel} đang được xử lý thủ công.`
                 : nextStatus === 'completed'
-                    ? `Đơn SMM ${order.order_code} đã hoàn thành.`
-                    : `Đơn SMM ${order.order_code} bị từ chối; ${fmtMoney(Number(order.charge_vnd))} đã được hoàn vào ví.`;
+                    ? `Đơn SMM ${orderLabel} đã hoàn thành.`
+                    : `Đơn SMM ${orderLabel} bị từ chối; ${fmtMoney(Number(order.charge_vnd))} đã được hoàn vào ví.`;
             await insertUserNotification(client, {
                 username: order.customer_username,
                 title: nextStatus === 'rejected' ? 'Đơn SMM bị từ chối — đã hoàn tiền' : 'Cập nhật đơn SMM',
@@ -11355,7 +12151,7 @@ app.patch('/api/admin/smm/orders/:orderId', requireAdminToken, async (req, res) 
         }
         await client.query('COMMIT');
         transactionOpen = false;
-        return res.json({ success: true, data: serializeSmmOrder(updated[0]) });
+        return res.json({ success: true, data: serializeSmmOrder({ ...updated[0], ...(unifiedIdentity || {}) }) });
     } catch (error) {
         if (client && transactionOpen) {
             try { await client.query('ROLLBACK'); }
@@ -11425,7 +12221,9 @@ app.get('/api/tiktok/orders', requireUserSession, async (req, res) => {
             ? Math.min(Math.max(requestedLimit, 1), 50)
             : 30;
         const { rows } = await pool.query(
-            `SELECT source_order.*, unified_order.order_number
+            `SELECT source_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
              FROM public.tiktok_channel_orders AS source_order
              LEFT JOIN public.unified_orders AS unified_order
                ON unified_order.order_code = source_order.order_code
@@ -11562,11 +12360,9 @@ app.post('/api/tiktok/orders', requireUserSession, requireActiveUser, async (req
         transactionOpen = false;
 
         const order = {
-            ...serializeTikTokChannelOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
-            orderNumber: Number(unifiedOrder.order_number) || null,
-            internalId: unifiedOrder.internal_id
+            ...serializeTikTokChannelOrder({ ...inserted[0], ...unifiedOrder }),
         };
-        const orderNotice = `Đơn mua kênh TikTok ${formatOfficialOrderLabel(order.orderNumber, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
+        const orderNotice = `Đơn mua kênh TikTok ${formatOfficialOrderLabel(order.displayOrderCode, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
             title: 'Đã tạo đơn mua kênh — đang chờ xử lý',
@@ -11948,10 +12744,13 @@ app.post('/api/admin/resources/press', requireAdminToken, async (req, res) => {
 app.get('/api/admin/tiktok/orders', requireAdminToken, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT id, order_code, customer_username, channel_id, channel_title,
-                    channel_username, category, market, followers, likes, price_vnd,
-                    status, admin_note, created_at, updated_at
-             FROM public.tiktok_channel_orders ORDER BY created_at DESC LIMIT 200`
+            `SELECT source_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
+             FROM public.tiktok_channel_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = source_order.order_code
+             ORDER BY source_order.created_at DESC LIMIT 200`
         );
         return res.json({ success: true, data: rows.map(row => ({
             ...serializeTikTokChannelOrder(row),
@@ -11979,7 +12778,7 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
         await client.query('BEGIN');
         transactionOpen = true;
         const { rows } = await client.query(
-            `SELECT id, customer_username, price_vnd, status
+            `SELECT id, order_code, customer_username, price_vnd, status
              FROM public.tiktok_channel_orders WHERE id = $1 FOR UPDATE`,
             [orderId]
         );
@@ -11989,6 +12788,7 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
             transactionOpen = false;
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn Kênh TikTok.' });
         }
+        const unifiedIdentity = await getUnifiedOrderByDisplayCode(order.order_code, client);
         if (order.status === 'rejected' || order.status === 'completed') {
             await client.query('ROLLBACK');
             transactionOpen = false;
@@ -12005,9 +12805,10 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
                 amount: Number(order.price_vnd),
                 txType: 'refund',
                 method: 'refund_tiktok',
-                content: `Hoàn tiền đơn TikTok #${orderId}`,
+                content: `Hoàn tiền đơn TikTok ${unifiedIdentity && unifiedIdentity.display_order_code || order.order_code}`,
                 transactionId: `TIKTOK_REFUND_${orderId}`,
                 idempotencyKey: `refund:tiktok:${orderId}`,
+                orderCode: unifiedIdentity && unifiedIdentity.display_order_code || order.order_code,
                 referenceType: 'tiktok',
                 referenceId: String(orderId),
                 actorType: 'admin',
@@ -12053,7 +12854,7 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
             type: 'order',
             targetUrl: '/user/orders.html'
         }).catch(error => console.error('Không thể tạo thông báo trạng thái đơn TikTok:', error.message));
-        return res.json({ success: true, data: serializeTikTokChannelOrder(updated[0]) });
+        return res.json({ success: true, data: serializeTikTokChannelOrder({ ...updated[0], ...(unifiedIdentity || {}) }) });
     } catch (error) {
         if (client && transactionOpen) {
             try { await client.query('ROLLBACK'); }
@@ -12095,7 +12896,9 @@ app.get('/api/press/orders', requireUserSession, async (req, res) => {
             ? Math.min(Math.max(requestedLimit, 1), 50)
             : 20;
         const { rows } = await pool.query(
-            `SELECT source_order.*, unified_order.order_number
+            `SELECT source_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
              FROM public.press_orders AS source_order
              LEFT JOIN public.unified_orders AS unified_order
                ON unified_order.order_code = source_order.order_code
@@ -12268,11 +13071,9 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         docxUploaded = false;
 
         const order = {
-            ...serializePressOrder({ ...inserted[0], order_number: unifiedOrder.order_number }),
-            orderNumber: Number(unifiedOrder.order_number) || null,
-            internalId: unifiedOrder.internal_id
+            ...serializePressOrder({ ...inserted[0], ...unifiedOrder }),
         };
-        const orderNotice = `Đơn lên báo ${formatOfficialOrderLabel(order.orderNumber, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
+        const orderNotice = `Đơn lên báo ${formatOfficialOrderLabel(order.displayOrderCode, order.order_code)} đã được thanh toán và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
             title: 'Đã tạo đơn lên báo — đang chờ xử lý',
@@ -12324,12 +13125,13 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
 app.get('/api/admin/press/orders', requireAdminToken, async (req, res) => {
     try {
         const { rows } = await pool.query(
-            `SELECT id, order_code, customer_username, publication_id, publication_key,
-                    publication_name, publication_url, title, contact, customer_note,
-                    docx_object_key, docx_filename, price_vnd, status, admin_note,
-                    refunded_at, created_at, updated_at
-             FROM public.press_orders
-             ORDER BY created_at DESC
+            `SELECT source_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
+             FROM public.press_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = source_order.order_code
+             ORDER BY source_order.created_at DESC
              LIMIT 200`
         );
         return res.json({ success: true, data: rows.map(serializePressOrder) });
@@ -12367,6 +13169,7 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
             error.statusCode = 404;
             throw error;
         }
+        const unifiedIdentity = await getUnifiedOrderByDisplayCode(order.order_code, client);
         if (order.status === 'rejected' && nextStatus !== 'rejected') {
             const error = new Error('Đơn đã bị từ chối và hoàn tiền, không thể mở lại.');
             error.statusCode = 409;
@@ -12385,9 +13188,10 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
                 amount: Number(order.price_vnd),
                 txType: 'refund',
                 method: 'refund_press',
-                content: `Hoàn tiền đơn lên báo ${order.order_code}`,
+                content: `Hoàn tiền đơn lên báo ${unifiedIdentity && unifiedIdentity.display_order_code || order.order_code}`,
                 transactionId: `PRESS_REFUND_${order.order_code}`,
                 idempotencyKey: `refund:press:${order.order_code}`,
+                orderCode: unifiedIdentity && unifiedIdentity.display_order_code || order.order_code,
                 referenceType: 'press',
                 referenceId: order.order_code,
                 actorType: 'admin',
@@ -12436,7 +13240,7 @@ app.patch('/api/admin/press/orders/:orderId', requireAdminToken, async (req, res
             type: 'order',
             targetUrl: '/user/orders.html'
         }).catch(error => console.error('Không thể tạo thông báo trạng thái đơn lên báo:', error.message));
-        return res.json({ success: true, data: serializePressOrder(updated[0]) });
+        return res.json({ success: true, data: serializePressOrder({ ...updated[0], ...(unifiedIdentity || {}) }) });
     } catch (error) {
         if (client && transactionOpen) {
             try { await client.query('ROLLBACK'); } catch (rollbackError) {
@@ -12538,6 +13342,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
             const searchPlaceholder = values.length;
             const searchConditions = [
                 `u_order.order_code ILIKE $${searchPlaceholder}`,
+                `u_order.display_order_code ILIKE $${searchPlaceholder}`,
                 `COALESCE(u_order.external_reference, '') ILIKE $${searchPlaceholder}`,
                 `COALESCE(u_order.customer_name, '') ILIKE $${searchPlaceholder}`,
                 `COALESCE(u_order.customer_username, '') ILIKE $${searchPlaceholder}`,
@@ -12604,7 +13409,7 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
                           ELSE 1
                       END ASC,
                       u_order.created_at DESC,
-                      u_order.order_number DESC
+                       COALESCE(u_order.order_number, 0) DESC
              LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
             listValues
         );
@@ -12622,8 +13427,86 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
     }
 });
 
+app.get('/api/admin/order-identifiers/review', requireAdminToken, async (req, res) => {
+    const requestedStatus = String(req.query.status || 'pending').trim().toLowerCase();
+    const status = ['pending', 'reviewed'].includes(requestedStatus) ? requestedStatus : 'pending';
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 100, 1), 500);
+    try {
+        const { rows } = await pool.query(
+            `SELECT review.internal_id, review.technical_order_code,
+                    review.observed_fulfillment_mode, review.reason, review.status,
+                    review.reviewed_by, review.reviewed_at, review.created_at,
+                    orders.display_order_code, orders.order_type, orders.fulfillment_mode,
+                    orders.source, orders.plan_name
+             FROM public.order_identifier_review AS review
+             JOIN public.unified_orders AS orders ON orders.internal_id = review.internal_id
+             WHERE review.status = $1
+             ORDER BY review.created_at ASC
+             LIMIT $2`,
+            [status, limit]
+        );
+        return res.json({
+            success: true,
+            data: rows.map(row => ({
+                internalId: row.internal_id,
+                technicalOrderCode: row.technical_order_code,
+                displayOrderCode: row.display_order_code,
+                orderType: row.order_type,
+                fulfillmentMode: row.fulfillment_mode,
+                observedFulfillmentMode: row.observed_fulfillment_mode,
+                source: row.source,
+                planName: row.plan_name,
+                reason: row.reason,
+                status: row.status,
+                reviewedBy: row.reviewed_by,
+                reviewedAt: row.reviewed_at,
+                createdAt: row.created_at
+            }))
+        });
+    } catch (error) {
+        console.error('[OrderIdentity] Could not load review queue:', error.message);
+        return res.status(500).json({ success: false, error: 'Could not load the order identifier review queue.' });
+    }
+});
+
+app.post('/api/admin/order-identifiers/review/:internalId/resolve', requireAdminToken, async (req, res) => {
+    const internalId = String(req.params.internalId || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(internalId)) {
+        return res.status(400).json({ success: false, error: 'Invalid internal order identifier.' });
+    }
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.order_identifier_review
+             SET status = 'reviewed', reviewed_by = $1, reviewed_at = NOW()
+             WHERE internal_id = $2 AND status = 'pending'
+             RETURNING internal_id, technical_order_code, reason`,
+            [req.admin.username, internalId]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'No pending identifier review was found.' });
+        }
+        await client.query(
+            `INSERT INTO public.audit_logs
+                (actor_type, actor_id, action, entity_type, entity_id, metadata)
+             VALUES ('admin', $1, 'order.identifier_reviewed', 'order', $2, $3::jsonb)`,
+            [req.admin.username, internalId, JSON.stringify({ technicalOrderCode: rows[0].technical_order_code, reason: rows[0].reason })]
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, data: { internalId, status: 'reviewed' } });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        console.error('[OrderIdentity] Could not resolve review item:', error.message);
+        return res.status(500).json({ success: false, error: 'Could not resolve the order identifier review item.' });
+    } finally {
+        client.release();
+    }
+});
+
 app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, async (req, res) => {
-    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    let orderCode = String(req.params.orderCode || '').trim().slice(0, 120);
     if (!orderCode) {
         return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
     }
@@ -12632,8 +13515,11 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
     }
 
     try {
+        const orderIdentifier = await resolveOrderIdentifier(orderCode);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
         const { rows: orderRows } = await pool.query(
-            `SELECT account_order.order_code, unified_order.order_number,
+            `SELECT account_order.order_code, unified_order.order_number, unified_order.display_order_code,
                     account_order.customer_name, account_order.customer_username,
                     account_order.customer_phone, account_order.plan_name,
                     account_order.amount, account_order.paid_amount, account_order.status,
@@ -12648,7 +13534,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
         }
         const order = orderRows[0];
-        const displayOrderLabel = formatOfficialOrderLabel(order.order_number, order.order_code);
+        const displayOrderLabel = formatOfficialOrderLabel(order.display_order_code || displayOrderCode, order.order_code);
         if (['pending', 'underpaid'].includes(order.status) || Number(order.paid_amount) < Number(order.amount)) {
             return res.status(409).json({ success: false, error: 'Đơn chưa được thanh toán đủ nên không thể gửi thông báo Telegram.' });
         }
@@ -12753,7 +13639,10 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
     const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 30) : 15;
     try {
         const orderResult = await pool.query(
-            `SELECT source, order_code, title, customer, amount, status, created_at
+            `SELECT new_orders.source,
+                    COALESCE(unified_order.display_order_code, new_orders.order_code) AS order_code,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, title, customer, amount, status, created_at
              FROM (
                  SELECT 'order'::text AS source, order_code, COALESCE(plan_name, 'Đơn hàng') AS title,
                         COALESCE(customer_name, customer_username, 'Khách hàng') AS customer,
@@ -12775,7 +13664,9 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
                         username AS customer, amount::numeric AS amount, status, created_at
                  FROM public.automxh_api_orders
              ) AS new_orders
-             ORDER BY created_at DESC
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = new_orders.order_code
+             ORDER BY new_orders.created_at DESC
              LIMIT $1`,
             [limit]
         );
@@ -12790,6 +13681,9 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
                         row.source === 'automxh' ? 'API AutoMXH' :
                             'Đơn hàng',
                 orderCode: String(row.order_code || ''),
+                displayOrderCode: String(row.display_order_code || row.order_code || ''),
+                orderType: row.order_type || null,
+                fulfillmentMode: row.fulfillment_mode || null,
                 title: String(row.title || 'Đơn hàng'),
                 customer: String(row.customer || 'Khách hàng'),
                 amount: Number(row.amount) || 0,
@@ -12896,7 +13790,10 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
             success: true,
             message: 'Đã tạo đơn ở trạng thái chờ xác nhận; chưa trừ tiền.',
             order: {
-                orderCode: order.order_code,
+                orderCode: unifiedOrder.display_order_code,
+                displayOrderCode: unifiedOrder.display_order_code,
+                orderType: unifiedOrder.order_type,
+                fulfillmentMode: unifiedOrder.fulfillment_mode,
                 orderNumber: Number(unifiedOrder.order_number) || null,
                 displayOrderNumber: Number(unifiedOrder.order_number) || null,
                 internalId: unifiedOrder.internal_id,
@@ -12925,7 +13822,7 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
 });
 
 app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, async (req, res) => {
-    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    let orderCode = String(req.params.orderCode || '').trim().slice(0, 120);
     const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
     if (!verifyPin(req.body.pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
     if (!orderCode) return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
@@ -12933,6 +13830,9 @@ app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, as
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
+        const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
         const { rows: orderRows } = await client.query(
             'SELECT order_code, status FROM orders WHERE order_code = $1 FOR UPDATE',
             [orderCode]
@@ -12969,7 +13869,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, as
             { reason, status: orderRows[0].status }
         );
         await client.query('COMMIT');
-        return res.json({ success: true, message: `Đã lưu trữ đơn ${orderCode}; dữ liệu gốc vẫn được giữ.` });
+        return res.json({ success: true, message: `Đã lưu trữ đơn ${displayOrderCode}; dữ liệu gốc vẫn được giữ.` });
     } catch (error) {
         try { await client.query('ROLLBACK'); } catch (rollbackError) {
             console.error('Không thể rollback lưu trữ đơn:', rollbackError.message);
@@ -12982,20 +13882,23 @@ app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, as
 });
 
 app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, async (req, res) => {
-    const orderCode = String(req.params.orderCode || '').trim().slice(0, 100);
+    let orderCode = String(req.params.orderCode || '').trim().slice(0, 120);
     if (!verifyPin(req.body.pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
     if (!orderCode) return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng.' });
 
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const oldThread = await client.query(
-            'SELECT author_username, status, is_pinned FROM public.forum_threads WHERE id = $1 FOR UPDATE',
-            [threadId]
+        const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
+        const archivedOrder = await client.query(
+            'SELECT order_code FROM public.admin_order_archives WHERE order_code = $1 FOR UPDATE',
+            [orderCode]
         );
-        if (!oldThread.rows.length) {
+        if (!archivedOrder.rows.length) {
             await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: 'Không tìm thấy chủ đề cần duyệt.' });
+            return res.status(404).json({ success: false, error: 'Không tìm thấy đơn đã lưu trữ.' });
         }
         const { rows } = await client.query(
             `DELETE FROM public.admin_order_archives
@@ -13017,7 +13920,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, as
             {}
         );
         await client.query('COMMIT');
-        return res.json({ success: true, message: `Đã khôi phục đơn ${orderCode}.` });
+        return res.json({ success: true, message: `Đã khôi phục đơn ${displayOrderCode}.` });
     } catch (error) {
         try { await client.query('ROLLBACK'); } catch (rollbackError) {
             console.error('Không thể rollback khôi phục đơn:', rollbackError.message);
@@ -13032,7 +13935,8 @@ app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, as
 app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const { pin, orderCode } = req.body;
+        const { pin } = req.body;
+        let { orderCode } = req.body;
         if (!orderCode || typeof orderCode !== 'string') {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
@@ -13042,6 +13946,9 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         }
         client = await pool.connect();
         await client.query('BEGIN');
+        const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
         const { rows } = await client.query(
             'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
             [orderCode]
@@ -13127,7 +14034,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
 
         await client.query('COMMIT');
 
-        console.log(`✅ [ADMIN CONFIRM] ${req.admin.username} xác nhận đơn ${orderCode} (${currentPaid}đ → ${finalPaidAmount}đ)`);
+        console.log(`✅ [ADMIN CONFIRM] ${req.admin.username} xác nhận đơn ${displayOrderCode} (${currentPaid}đ → ${finalPaidAmount}đ)`);
         const wasAlreadyNotified = (order.note || '').includes('[TG_NOTIFIED]');
         let telegramWarning = null;
 
@@ -13164,10 +14071,13 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         }
         return res.json({
             success: true,
-            message: `Đã xác nhận đơn ${orderCode}.`,
+            message: `Đã xác nhận đơn ${displayOrderCode}.`,
             telegramWarning,
             order: {
-                orderCode:    order.order_code,
+                orderCode:    displayOrderCode,
+                displayOrderCode,
+                orderType: 'manual',
+                fulfillmentMode: 'manual',
                 status:       'paid',
                 amount:       requiredAmount,
                 paidAmount:   finalPaidAmount,
@@ -14266,6 +15176,14 @@ app.post('/api/telegram/orders/:orderCode/complete', requireAdminToken, requireT
     }
 });
 
+const bankDetailsRevealLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Quá nhiều lần truy cập thông tin ngân hàng. Vui lòng thử lại sau.' }
+});
+
 app.post('/api/telegram/employee/withdrawals', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, async (req, res) => {
     const telegramId = String(req.body && req.body.telegramId || '').trim();
     const amount = Number(req.body && req.body.amount);
@@ -14411,7 +15329,7 @@ app.post('/api/telegram/employee/withdrawals', requireSecureBankTransport, requi
     });
 });
 
-app.get('/api/admin/telegram/employee-withdrawals', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, async (req, res) => {
+app.get('/api/admin/telegram/employee-withdrawals', requireSecureBankTransport, requireAdminToken, requireTelegramInternalBot, bankDetailsRevealLimiter, async (req, res) => {
     const adminTelegramId = String(req.query.telegramId || '').trim();
     if (!TELEGRAM_ADMIN_IDS.has(adminTelegramId)) {
         bankEncryptionRuntime.unauthorizedAccesses += 1;
@@ -14723,7 +15641,7 @@ app.post('/api/admin/telegram/employee-withdrawals/:id/reject', requireAdminToke
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const orderCode = typeof (req.body && req.body.orderCode) === 'string'
+        let orderCode = typeof (req.body && req.body.orderCode) === 'string'
             ? req.body.orderCode.trim()
             : '';
         if (!orderCode || orderCode.length > 120) {
@@ -14732,13 +15650,16 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 
         client = await pool.connect();
         await client.query('BEGIN');
+        const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
         const { rows } = await client.query(
             'SELECT * FROM public.orders WHERE order_code = $1 FOR UPDATE',
             [orderCode]
         );
         if (!rows.length) {
             const { rows: unifiedRows } = await client.query(
-                'SELECT source FROM public.unified_orders WHERE order_code = $1 LIMIT 1',
+                'SELECT source FROM public.unified_orders WHERE order_code = $1 OR display_order_code = $1 LIMIT 1',
                 [orderCode]
             );
             await client.query('ROLLBACK');
@@ -14810,7 +15731,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         );
         const orderUsername = order.customer_username || order.username;
         if (orderUsername) {
-            const processingNotice = `Đơn ${orderCode} đang được admin xử lý.`;
+            const processingNotice = `Đơn ${displayOrderCode} đang được admin xử lý.`;
             createUserNotification({
                 username: orderUsername,
                 title: 'Đơn hàng đang được xử lý',
@@ -14823,7 +15744,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 
         return res.json({
             success: true,
-            message: `Đã chuyển đơn ${orderCode} sang đang xử lý.`,
+            message: `Đã chuyển đơn ${displayOrderCode} sang đang xử lý.`,
             auditWarning
         });
     } catch (error) {
@@ -14858,13 +15779,16 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
     let client;
     try {
-        const { orderCode } = req.body || {};
+        let { orderCode } = req.body || {};
         if (typeof orderCode !== 'string' || !orderCode.trim()) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
 
         client = await pool.connect();
         await client.query('BEGIN');
+        const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+        const displayOrderCode = orderIdentifier.displayOrderCode;
+        orderCode = orderIdentifier.technicalOrderCode;
         const { rows } = await client.query('SELECT * FROM orders WHERE order_code = $1 FOR UPDATE', [orderCode]);
         if (rows.length === 0) {
             await client.query('ROLLBACK');
@@ -14919,7 +15843,7 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
 
         const orderUsername = rows[0].customer_username || rows[0].username;
         if (orderUsername) {
-            const completionNotice = `Đơn ${orderCode} đã được admin đánh dấu hoàn thành.`;
+            const completionNotice = `Đơn ${displayOrderCode} đã được admin đánh dấu hoàn thành.`;
             createUserNotification({
                 username: orderUsername,
                 title: 'Đơn hàng đã hoàn thành',
@@ -14931,7 +15855,7 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
         }
 
         console.log(`✅ [ADMIN] ${req.admin.username} hoàn tất đơn ${orderCode}`);
-        return res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${orderCode}.`, auditWarning });
+        return res.json({ success: true, message: `Đã đánh dấu hoàn tất đơn ${displayOrderCode}.`, auditWarning });
     } catch (err) {
         if (client) {
             try { await client.query('ROLLBACK'); } catch (rollbackError) {
@@ -14953,6 +15877,10 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
+
+            const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+            const displayOrderCode = orderIdentifier.displayOrderCode;
+            orderCode = orderIdentifier.technicalOrderCode;
 
             const { rows: lockRows } = await client.query(
                 'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
@@ -15003,9 +15931,10 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                     amount: paidAmount,
                     txType: 'refund',
                     method: 'refund_rejected_order',
-                    content: `Hoàn tiền đơn bị từ chối: ${orderCode}`,
+                    content: `Hoàn tiền đơn bị từ chối: ${displayOrderCode}`,
                     transactionId: `REFUND_REJECT_${orderCode}`,
                     idempotencyKey: `refund:order_reject:${orderCode}`,
+                    orderCode: displayOrderCode,
                     referenceType: 'order',
                     referenceId: orderCode,
                     actorType: 'admin',
@@ -15038,7 +15967,7 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             );
             const orderUsername = order.customer_username || order.username;
             if (orderUsername) {
-                const rejectionNotice = `Đơn ${orderCode} đã bị từ chối.${paidAmount > 0 ? ' Tiền đã được hoàn vào ví.' : ''}`;
+                const rejectionNotice = `Đơn ${displayOrderCode} đã bị từ chối.${paidAmount > 0 ? ' Tiền đã được hoàn vào ví.' : ''}`;
                 await insertUserNotification(client, {
                     username: orderUsername,
                     title: 'Cập nhật trạng thái đơn hàng',
@@ -15051,7 +15980,7 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             await client.query('COMMIT');
             return res.json({
                 success: true,
-                message: `Đã từ chối đơn ${orderCode}.${paidAmount > 0 ? ' Tiền đã hoàn vào ví khách.' : ''}`
+                message: `Đã từ chối đơn ${displayOrderCode}.${paidAmount > 0 ? ' Tiền đã hoàn vào ví khách.' : ''}`
             });
         } catch (txErr) {
             await client.query('ROLLBACK');
@@ -15067,7 +15996,8 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
     try {
-        const { pin, orderCode } = req.body || {};
+        const { pin } = req.body || {};
+        let { orderCode } = req.body || {};
         const systemNote = String(req.body && (req.body.systemNote || req.body.note) || '').trim();
         if (typeof orderCode !== 'string' || !orderCode.trim() || systemNote.length < 5 || systemNote.length > 1000) {
             return res.status(400).json({ success: false, error: 'Cần mã đơn và ghi chú hoàn tiền từ 5 đến 1.000 ký tự.' });
@@ -15077,6 +16007,10 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
         const client = await pool.connect();
         try {
             await client.query('BEGIN');
+
+            const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
+            const displayOrderCode = orderIdentifier.displayOrderCode;
+            orderCode = orderIdentifier.technicalOrderCode;
 
             const { rows: lockRows } = await client.query(
                 'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
@@ -15142,9 +16076,10 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 amount: paidAmount,
                 txType: 'refund',
                 method: 'admin_refund',
-                content: `Hoàn tiền đơn hàng: ${orderCode}`,
+                content: `Hoàn tiền đơn hàng: ${displayOrderCode}`,
                 transactionId: `REFUND_${orderCode}`,
                 idempotencyKey: `refund:order:${orderCode}`,
+                orderCode: displayOrderCode,
                 referenceType: 'order',
                 referenceId: orderCode,
                 actorType: 'admin',
@@ -15191,7 +16126,7 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             await client.query('COMMIT');
             return res.json({
                 success: true,
-                message: `Đã hoàn tiền ${paidAmount.toLocaleString('vi-VN')}đ cho đơn ${orderCode}.${employeeCommissionReversal ? ' Hoa hồng nhân viên đã được thu hồi/đối soát.' : ''}`
+                message: `Đã hoàn tiền ${paidAmount.toLocaleString('vi-VN')}đ cho đơn ${displayOrderCode}.${employeeCommissionReversal ? ' Hoa hồng nhân viên đã được thu hồi/đối soát.' : ''}`
             });
 
         } catch (txErr) {
@@ -18539,6 +19474,11 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
                 error.statusCode = 409;
                 throw error;
             }
+            const { rows: existingUnifiedOrders } = await client.query(
+                `SELECT order_number, order_type, fulfillment_mode, display_order_code
+                 FROM public.unified_orders WHERE order_code = $1 LIMIT 1`,
+                [`AX-${existingOrders[0].id}`]
+            );
             await client.query('COMMIT');
             transactionOpen = false;
             return res.json({
@@ -18553,6 +19493,11 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
                     charge_vnd: Number(existingOrders[0].amount),
                     status: existingOrders[0].status,
                     created_at: existingOrders[0].created_at,
+                    order_number: Number(existingUnifiedOrders[0] && existingUnifiedOrders[0].order_number) || null,
+                    orderCode: existingUnifiedOrders[0] && existingUnifiedOrders[0].display_order_code || null,
+                    displayOrderCode: existingUnifiedOrders[0] && existingUnifiedOrders[0].display_order_code || null,
+                    orderType: existingUnifiedOrders[0] && existingUnifiedOrders[0].order_type || 'manual',
+                    fulfillmentMode: existingUnifiedOrders[0] && existingUnifiedOrders[0].fulfillment_mode || 'manual',
                     balance_vnd: Number(user.balance)
                 }
             });
@@ -18625,7 +19570,7 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
             showExternalReference: false,
             source: 'automxh',
             category: 'Auto MXH',
-            fulfillmentMode: 'auto_api',
+            fulfillmentMode: 'manual',
             customerUsername: user.username,
             customerName: user.username,
             productId: String(productId),
@@ -18653,7 +19598,7 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
         await client.query('COMMIT');
         transactionOpen = false;
 
-        const orderNotice = `Đơn API AutoMXH AX-${inserted[0].id} đã được tạo và đang chờ admin xử lý.`;
+        const orderNotice = `Đơn API AutoMXH ${unifiedOrder.display_order_code} đã được tạo và đang chờ admin xử lý.`;
         createUserNotification({
             username: user.username,
             title: 'Đã tạo đơn API — đang chờ xử lý',
@@ -18678,6 +19623,10 @@ app.post('/api/external/automxh/order', requirePartnerApiKey, async (req, res) =
                 order_id: String(inserted[0].id),
                 order_number: Number(unifiedOrder.order_number) || null,
                 internal_id: unifiedOrder.internal_id,
+                orderCode: unifiedOrder.display_order_code,
+                displayOrderCode: unifiedOrder.display_order_code,
+                orderType: unifiedOrder.order_type,
+                fulfillmentMode: unifiedOrder.fulfillment_mode,
                 product_id: productId,
                 variant_id: variantId,
                 product_name: variant.product_name,
@@ -18709,10 +19658,16 @@ app.get('/api/external/automxh/status', requirePartnerApiKey, async (req, res) =
     }
     try {
         const { rows } = await pool.query(
-            `SELECT id, product_id, variant_id, product_name, variant_name,
-                    amount, status, admin_note, refunded_at, created_at, updated_at, completed_at
-             FROM public.automxh_api_orders
-             WHERE id = $1 AND LOWER(username) = LOWER($2)`,
+            `SELECT source_order.id, source_order.product_id, source_order.variant_id,
+                    source_order.product_name, source_order.variant_name, source_order.amount,
+                    source_order.status, source_order.admin_note, source_order.refunded_at,
+                    source_order.created_at, source_order.updated_at, source_order.completed_at,
+                    unified_order.order_number, unified_order.internal_id, unified_order.order_type,
+                    unified_order.fulfillment_mode, unified_order.display_order_code
+             FROM public.automxh_api_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = 'AX-' || source_order.id::text
+             WHERE source_order.id = $1 AND LOWER(source_order.username) = LOWER($2)`,
             [orderId, req.partnerUsername]
         );
         if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng.' });
@@ -18721,6 +19676,12 @@ app.get('/api/external/automxh/status', requirePartnerApiKey, async (req, res) =
             success: true,
             data: {
                 order_id: String(order.id),
+                orderCode: order.display_order_code || '',
+                displayOrderCode: order.display_order_code || '',
+                orderType: order.order_type || 'manual',
+                fulfillmentMode: order.fulfillment_mode || 'manual',
+                orderNumber: Number(order.order_number) || null,
+                internalId: order.internal_id || null,
                 product_id: Number(order.product_id),
                 variant_id: Number(order.variant_id),
                 product_name: order.product_name,
@@ -18746,11 +19707,17 @@ app.get('/api/external/automxh/orders', requirePartnerApiKey, async (req, res) =
     const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
     try {
         const { rows } = await pool.query(
-            `SELECT id, product_id, variant_id, product_name, variant_name,
-                    amount, status, refunded_at, created_at, updated_at, completed_at
-             FROM public.automxh_api_orders
-             WHERE LOWER(username) = LOWER($1)
-             ORDER BY created_at DESC
+            `SELECT source_order.id, source_order.product_id, source_order.variant_id,
+                    source_order.product_name, source_order.variant_name, source_order.amount,
+                    source_order.status, source_order.refunded_at, source_order.created_at,
+                    source_order.updated_at, source_order.completed_at, unified_order.order_number,
+                    unified_order.internal_id, unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code
+             FROM public.automxh_api_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = 'AX-' || source_order.id::text
+             WHERE LOWER(source_order.username) = LOWER($1)
+             ORDER BY source_order.created_at DESC
              LIMIT $2 OFFSET $3`,
             [req.partnerUsername, limit, offset]
         );
@@ -18758,6 +19725,12 @@ app.get('/api/external/automxh/orders', requirePartnerApiKey, async (req, res) =
             success: true,
             data: rows.map(order => ({
                 order_id: String(order.id),
+                orderCode: order.display_order_code || '',
+                displayOrderCode: order.display_order_code || '',
+                orderType: order.order_type || 'manual',
+                fulfillmentMode: order.fulfillment_mode || 'manual',
+                orderNumber: Number(order.order_number) || null,
+                internalId: order.internal_id || null,
                 product_id: Number(order.product_id),
                 variant_id: Number(order.variant_id),
                 product_name: order.product_name,
@@ -18931,12 +19904,18 @@ app.get('/api/admin/automxh/orders', requireAdminToken, async (req, res) => {
     try {
         const values = status === 'all' ? [] : [status];
         const { rows } = await pool.query(
-            `SELECT id, username, product_id, variant_id, product_name, variant_name,
-                    link, amount, status, admin_note, refunded_at, reviewed_by,
-                    created_at, updated_at, completed_at
-             FROM public.automxh_api_orders
-             ${status === 'all' ? '' : 'WHERE status = $1'}
-             ORDER BY created_at ASC
+            `SELECT source_order.id, source_order.username, source_order.product_id,
+                    source_order.variant_id, source_order.product_name, source_order.variant_name,
+                    source_order.link, source_order.amount, source_order.status, source_order.admin_note,
+                    source_order.refunded_at, source_order.reviewed_by, source_order.created_at,
+                    source_order.updated_at, source_order.completed_at, unified_order.order_number,
+                    unified_order.internal_id, unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code
+             FROM public.automxh_api_orders AS source_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = 'AX-' || source_order.id::text
+             ${status === 'all' ? '' : 'WHERE source_order.status = $1'}
+             ORDER BY source_order.created_at ASC
              LIMIT 200`,
             values
         );
@@ -18944,6 +19923,12 @@ app.get('/api/admin/automxh/orders', requireAdminToken, async (req, res) => {
             success: true,
             data: rows.map(order => ({
                 id: String(order.id),
+                orderCode: order.display_order_code || '',
+                displayOrderCode: order.display_order_code || '',
+                orderType: order.order_type || 'manual',
+                fulfillmentMode: order.fulfillment_mode || 'manual',
+                orderNumber: Number(order.order_number) || null,
+                internalId: order.internal_id || null,
                 username: order.username,
                 productId: Number(order.product_id),
                 variantId: Number(order.variant_id),
@@ -18992,6 +19977,8 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
             error.statusCode = 404;
             throw error;
         }
+        const unifiedIdentity = await getUnifiedOrderByDisplayCode(`AX-${order.id}`, client);
+        const displayOrderCode = unifiedIdentity && unifiedIdentity.display_order_code || `AX-${order.id}`;
         const currentStatus = order.status;
         if (!['pending', 'processing'].includes(currentStatus) ||
             (nextStatus === 'processing' && currentStatus !== 'pending')) {
@@ -19010,9 +19997,10 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
                 amount: Number(order.amount),
                 txType: 'refund',
                 method: 'refund_automxh_api',
-                content: `Hoàn đơn AutoMXH #${order.id}`,
+                content: `Hoàn đơn AutoMXH ${displayOrderCode}`,
                 transactionId: `AUTOMXH_REFUND_${order.id}`,
                 idempotencyKey: `refund:automxh:${order.id}`,
+                orderCode: displayOrderCode,
                 referenceType: 'automxh',
                 referenceId: `AX-${order.id}`,
                 actorType: 'admin',
@@ -19810,14 +20798,6 @@ app.get('/api/admin/affiliate/withdrawals', requireSecureBankTransport, requireA
     }
 });
 
-const bankDetailsRevealLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 8,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { success: false, error: 'Quá nhiều lần xem thông tin ngân hàng. Vui lòng thử lại sau.' }
-});
-
 app.post('/api/admin/affiliate/withdrawals/:id/bank-details', requireSecureBankTransport, requireAdminToken, bankDetailsRevealLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const payoutId = Number(req.params.id);
@@ -19879,7 +20859,7 @@ app.get('/api/admin/security/bank-encryption', requireSecureBankTransport, requi
              FROM public.employee_withdrawals`,
             [keyVersion, keyReference, keyProvider, BANK_ENCRYPTION_ALGORITHM]
         );
-        const employeeKeyHealth = health.ready
+        const employeeKeyHealth = health.encryptionConfigured
             ? await checkStoredBankKeyReferences(pool, 'employee_withdrawals')
             : { checked: 0, unavailable: 0 };
         const { rows: tableRows } = await pool.query(
@@ -19902,7 +20882,7 @@ app.get('/api/admin/security/bank-encryption', requireSecureBankTransport, requi
             );
             affiliateRotationCount = Number(rows[0] && rows[0].rotation_count) || 0;
             affiliateLegacyCount = Number(rows[0] && rows[0].legacy_count) || 0;
-            if (health.ready) affiliateKeyHealth = await checkStoredBankKeyReferences(pool, 'affiliate_payouts');
+            if (health.encryptionConfigured) affiliateKeyHealth = await checkStoredBankKeyReferences(pool, 'affiliate_payouts');
         }
         const rotationCount = (Number(employeeRows[0] && employeeRows[0].rotation_count) || 0) + affiliateRotationCount;
         const legacyCount = (Number(employeeRows[0] && employeeRows[0].legacy_count) || 0) + affiliateLegacyCount;
@@ -19918,14 +20898,23 @@ app.get('/api/admin/security/bank-encryption', requireSecureBankTransport, requi
                     : (rotationCount > 0 || legacyQrUrlCount > 0)
                         ? 'KEY_ROTATION_REQUIRED'
                         : health.status;
+        const unavailableKeyCount = employeeKeyHealth.unavailable + affiliateKeyHealth.unavailable;
+        const state = status === 'ENCRYPTION_READY' && health.databaseAvailable && health.databaseSchemaValid &&
+            unavailableKeyCount === 0 && rotationCount === 0 && legacyQrUrlCount === 0
+            ? 'READY'
+            : ['DECRYPTION_FAILED', 'ENCRYPTION_FAILED'].includes(status)
+                ? 'ERROR'
+                : 'DEGRADED';
         return res.json({
             success: true,
             data: {
                 ...health,
+                state,
                 status,
-                ready: health.ready && !legacyKeyUnavailable && unavailableKeyReferences === 0,
+                ready: state === 'READY' && !legacyKeyUnavailable,
                 rotationCount,
                 legacyCiphertextCount: legacyCount,
+                legacyKeyUnavailable,
                 legacyQrUrlCount,
                 keyReferencesChecked: employeeKeyHealth.checked + affiliateKeyHealth.checked,
                 unavailableKeyReferences,
@@ -20318,10 +21307,11 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             : now;
         const purchasedAt = now.toISOString();
         const purchaseId = crypto.randomBytes(16).toString('hex');
-        const orderCode = formatPurchaseDisplayCode('blue-tick', purchaseId);
+        const orderCode = `BLUE-TICK-${purchaseId.toUpperCase()}`;
         const newPurchase = {
             purchaseId,
-            orderCode,
+            orderCode: '',
+            technicalOrderCode: orderCode,
             source: 'blue-tick',
             productId: 'blue-tick',
             productName: 'Tick xanh tài khoản (30 ngày)',
@@ -20329,8 +21319,6 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             purchasedAt,
             expiresAt: expiresAt.toISOString()
         };
-        const updatedHistory = [...purchaseHistory, newPurchase];
-
         const debitResult = await debitUserWalletTx(client, {
             username: dbUser.username,
             amount: price,
@@ -20341,16 +21329,6 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             actorType: 'user',
             actorId: dbUser.username
         });
-
-        await client.query(
-            `UPDATE users
-             SET purchase_history = $1,
-                 blue_tick_active = TRUE,
-                 blue_tick_activated_at = $2,
-                 blue_tick_expires_at = $3
-             WHERE LOWER(username) = LOWER($4)`,
-            [JSON.stringify(updatedHistory), activatedAt, expiresAt, dbUser.username]
-        );
 
         const unifiedOrder = await createUnifiedOrderTx(client, {
             orderCode,
@@ -20380,6 +21358,19 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             providerName: 'blue-tick'
         });
 
+        newPurchase.orderCode = unifiedOrder.display_order_code;
+        newPurchase.displayOrderCode = unifiedOrder.display_order_code;
+        const updatedHistory = [...purchaseHistory, newPurchase];
+        await client.query(
+            `UPDATE users
+             SET purchase_history = $1,
+                 blue_tick_active = TRUE,
+                 blue_tick_activated_at = $2,
+                 blue_tick_expires_at = $3
+             WHERE LOWER(username) = LOWER($4)`,
+            [JSON.stringify(updatedHistory), activatedAt, expiresAt, dbUser.username]
+        );
+
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
             sourceOrderId: `blue-tick:${purchaseId}`,
@@ -20399,8 +21390,11 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
                 firstPurchase,
                 nextPrice: BLUE_TICK_RENEWAL_PRICE,
                 purchaseId,
-                orderCode,
+                orderCode: unifiedOrder.display_order_code,
+                displayOrderCode: unifiedOrder.display_order_code,
                 orderNumber: Number(unifiedOrder.order_number) || null,
+                orderType: unifiedOrder.order_type,
+                fulfillmentMode: unifiedOrder.fulfillment_mode,
                 internalId: unifiedOrder.internal_id
             }
         });
@@ -21828,7 +22822,7 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
 
         const now = new Date().toISOString();
         const purchaseId = crypto.randomBytes(16).toString('hex');
-        const orderCode = formatPurchaseDisplayCode('tyon-shop', purchaseId);
+        const orderCode = `TYON-SHOP-${purchaseId.toUpperCase()}`;
 
         const debitResult = await debitUserWalletTx(client, {
             username: dbUser.username,
@@ -21844,26 +22838,18 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
 
         const newPurchase = {
             purchaseId,
-            orderCode,
+            orderCode: '',
+            technicalOrderCode: orderCode,
             source: 'tyon-shop',
             productId,
             productName,
             price: numericPrice,
             purchasedAt: now
         };
-        const updatedHistory = [...purchaseHistory, newPurchase];
-
-        await client.query(
-            `UPDATE users
-             SET purchase_history = $1
-             WHERE LOWER(username) = LOWER($2)`,
-            [JSON.stringify(updatedHistory), dbUser.username]
-        );
-
         const unifiedOrder = await createUnifiedOrderTx(client, {
             orderCode,
-            externalReference: orderCode,
-            showExternalReference: true,
+            externalReference: null,
+            showExternalReference: false,
             source: 'tyon-shop',
             category: 'TyonCao Shop',
             fulfillmentMode: 'instant',
@@ -21889,6 +22875,16 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
             providerName: 'tyon-shop'
         });
 
+        newPurchase.orderCode = unifiedOrder.display_order_code;
+        newPurchase.displayOrderCode = unifiedOrder.display_order_code;
+        const updatedHistory = [...purchaseHistory, newPurchase];
+        await client.query(
+            `UPDATE users
+             SET purchase_history = $1
+             WHERE LOWER(username) = LOWER($2)`,
+            [JSON.stringify(updatedHistory), dbUser.username]
+        );
+
         await recordAffiliateCommission(client, {
             buyerUsername: dbUser.username,
             sourceOrderId: `tyon-shop:${purchaseId}`,
@@ -21904,10 +22900,13 @@ app.post('/api/buy-product', requireUserSession, requireActiveUser, async (req, 
             message: 'Thanh toán thành công',
             newBalance,
             purchaseId,
-            orderCode,
+            orderCode: unifiedOrder.display_order_code,
             orderNumber: Number(unifiedOrder.order_number) || null,
             internalId: unifiedOrder.internal_id,
-            externalReference: orderCode,
+            displayOrderCode: unifiedOrder.display_order_code,
+            orderType: unifiedOrder.order_type,
+            fulfillmentMode: unifiedOrder.fulfillment_mode,
+            externalReference: null,
             productId: Number(productId),
             purchasedAt: now
         });
@@ -25922,7 +26921,7 @@ async function startServer() {
     await initFindJobTables();
     await initNotificationTables();
     await initUnifiedCommerceTables();
-    initializeBankEncryption();
+    await initializeBankEncryption(pool);
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
