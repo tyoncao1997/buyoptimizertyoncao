@@ -16665,6 +16665,7 @@ app.post('/api/admin/telegram/employee-withdrawals/:id/reject', requireAdminToke
 
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
+    let processingStage = 'request-validation';
     try {
         let orderCode = typeof (req.body && req.body.orderCode) === 'string'
             ? req.body.orderCode.trim()
@@ -16673,11 +16674,15 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
 
+        processingStage = 'database-connect';
         client = await pool.connect();
+        processingStage = 'transaction-begin';
         await client.query('BEGIN');
+        processingStage = 'order-resolution';
         const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
         const displayOrderCode = orderIdentifier.displayOrderCode;
         orderCode = orderIdentifier.technicalOrderCode;
+        processingStage = 'legacy-order-lock';
         const { rows } = await client.query(
             'SELECT * FROM public.orders WHERE order_code = $1 FOR UPDATE',
             [orderCode]
@@ -16738,6 +16743,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             error.code = 'ORDER_SYNC_REQUIRED';
             throw error;
         }
+        processingStage = 'unified-order-lock';
         const { rows: unifiedRows } = await client.query(
             `SELECT internal_id, lifecycle_status
              FROM public.unified_orders
@@ -16764,6 +16770,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         // says PENDING_PAYMENT. Once the paid amount is verified above, repair
         // that safe intermediate state before applying PROCESSING.
         if (unifiedState.lifecycle_status === 'PENDING_PAYMENT') {
+            processingStage = 'payment-state-reconciliation';
             await transitionUnifiedOrderStatusTx(client, {
                 orderCode,
                 orderInternalId: internalId,
@@ -16779,6 +16786,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 
         let unifiedOrder = null;
         if (unifiedState.lifecycle_status !== 'PROCESSING') {
+            processingStage = 'unified-processing-transition';
             unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
                 orderCode,
                 orderInternalId: internalId,
@@ -16797,21 +16805,33 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             throw error;
         }
         if (!isAlreadyProcessing) {
+            processingStage = 'legacy-processing-transition';
             await client.query(
                 `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
                 [note, orderCode]
             );
         }
+        processingStage = 'transaction-commit';
         await client.query('COMMIT');
 
-        const auditWarning = isAlreadyProcessing ? null : await recordAdminActivityAfterChange(
-            req.admin.username,
-            getClientIp(req),
-            'order_processing',
-            'order',
-            orderCode,
-            { previousStatus: order.status }
-        );
+        let auditWarning = null;
+        if (!isAlreadyProcessing) {
+            try {
+                auditWarning = await recordAdminActivityAfterChange(
+                    req.admin.username,
+                    getClientIp(req),
+                    'order_processing',
+                    'order',
+                    orderCode,
+                    { previousStatus: order.status }
+                );
+            } catch (auditError) {
+                // The order is already committed. Audit/IP metadata must not
+                // turn a successful state change into an apparent API failure.
+                console.error('Không thể ghi audit sau khi tiếp nhận đơn:', auditError.message);
+                auditWarning = 'Đơn đã được tiếp nhận nhưng chưa ghi được nhật ký kiểm toán.';
+            }
+        }
         const orderUsername = order.customer_username || order.username;
         if (orderUsername && !isAlreadyProcessing) {
             const processingNotice = `Đơn ${displayOrderCode} đang được admin xử lý.`;
@@ -16851,11 +16871,26 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                     : 'Trạng thái đơn đã thay đổi. Hãy tải lại danh sách đơn trước khi thử lại.'
             });
         }
+        const requestId = String(req.requestId || crypto.randomBytes(6).toString('hex'));
         console.error('Lỗi tiếp nhận đơn hàng:', {
-            requestId: req.requestId || null,
-            code: error && (error.code || error.name) || 'Error'
+            requestId,
+            stage: processingStage,
+            orderCode: orderCode || null,
+            adminUsername: req.admin && req.admin.username || null,
+            code: error && error.code || null,
+            name: error && error.name || 'Error',
+            message: String(error && error.message || '').slice(0, 500),
+            schema: error && error.schema || null,
+            table: error && error.table || null,
+            column: error && error.column || null,
+            constraint: error && error.constraint || null
         });
-        return res.status(500).json({ success: false, error: 'Không thể cập nhật trạng thái đơn hàng.' });
+        return res.status(500).json({
+            success: false,
+            code: 'ORDER_PROCESSING_FAILED',
+            requestId,
+            error: `Không thể cập nhật trạng thái đơn hàng. Mã yêu cầu: ${requestId}`
+        });
     } finally {
         if (client) client.release();
     }
