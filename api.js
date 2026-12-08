@@ -1222,8 +1222,7 @@ function generateSecureRandomToken(length, alphabet = DEFAULT_RANDOM_TOKEN_ALPHA
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
 const TELEGRAM_BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '');
-const TELEGRAM_SUPPORT_USERNAME = (process.env.TELEGRAM_SUPPORT_USERNAME || 'tyoncao_support')
-    .trim().replace(/^@/, '').replace(/[^A-Za-z0-9_]/g, '');
+const TELEGRAM_SUPPORT_USERNAME = 'tyoncao';
 const TELEGRAM_ADMIN_IDS = new Set(
     `${process.env.TELEGRAM_ADMIN_IDS || ''},${process.env.TELEGRAM_ADMIN_ID || ''}`
         .split(',').map(value => value.trim()).filter(Boolean)
@@ -8968,7 +8967,7 @@ const emailTemplates = {
               <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 32px;">
                 <tr>
                   <td align="center" style="border-radius:50px; background:linear-gradient(135deg, #0e7490 0%, #0891b2 100%);">
-                    <a href="https://t.me/tyoncao_support" style="display:inline-block; padding:14px 40px; color:#ffffff; font-size:14px; font-weight:600; text-decoration:none; border-radius:50px;">Liên hệ qua Telegram</a>
+                    <a href="https://t.me/tyoncao" style="display:inline-block; padding:14px 40px; color:#ffffff; font-size:14px; font-weight:600; text-decoration:none; border-radius:50px;">Liên hệ qua Telegram</a>
                   </td>
                 </tr>
               </table>
@@ -14848,6 +14847,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         }
         const requiredAmount = Number(order.amount) || 0;
         const currentPaid    = Number(order.paid_amount || 0);
+        const wasUnderpaid = order.status === 'underpaid';
         const finalPaidAmount = Math.max(currentPaid, requiredAmount);
         const now = new Date().toISOString();
         const auditNote = [
