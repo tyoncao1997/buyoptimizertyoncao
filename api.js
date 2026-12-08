@@ -3729,7 +3729,7 @@ const SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 const SESSION_ABSOLUTE_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const SHOP_GOOGLE_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
-const OTP_TTL_MS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_TTL_SECONDS', 300, 60, 900) * 1000;
+const OTP_TTL_MS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_TTL_SECONDS', 900, 60, 900) * 1000;
 const OTP_RESEND_COOLDOWN_MS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_RESEND_COOLDOWN_SECONDS', 60, 30, 3600) * 1000;
 const OTP_MAX_ATTEMPTS = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_MAX_ATTEMPTS', 5, 1, 5);
 const REGISTRATION_OTP_EMAIL_HOURLY_LIMIT = readBoundedIntegerEnvironmentVariable('REGISTRATION_OTP_EMAIL_HOURLY_LIMIT', 5, 1, 100);
@@ -9193,29 +9193,41 @@ const emailTemplates = {
 </html>
 `,
 
-    otpSecurityCode: ({ otp, location = null, action = null, ttlMinutes = 5, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
+    otpSecurityCode: ({ otp, location = null, action = null, recipientName = '', ttlMinutes = 15, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
         const isEnglish = lang === 'en';
         const safeOtp = String(otp || '').trim();
         const safeLocation = sanitizeGeoLocationPart(location);
-        const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 5));
+        const expiresInMinutes = Math.max(1, Math.round(Number(ttlMinutes) || 15));
         const safeBrandName = sanitizeEmailHeaderValue(brandName || process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
+        const safeRecipientName = String(recipientName || '').trim().slice(0, 100);
         const defaultAction = isEnglish ? 'create account' : 'tạo tài khoản';
         const safeAction = String(action || defaultAction).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        let safeSiteUrl = FRONTEND_URL;
+        try {
+            const parsedSiteUrl = new URL(FRONTEND_URL);
+            if (!['http:', 'https:'].includes(parsedSiteUrl.protocol)) throw new Error('Unsupported site URL protocol.');
+            parsedSiteUrl.pathname = '/';
+            parsedSiteUrl.search = '';
+            parsedSiteUrl.hash = '';
+            safeSiteUrl = parsedSiteUrl.href;
+        } catch (_) {
+            safeSiteUrl = 'https://tyoncaommo.vn/';
+        }
         const locationPhrase = safeLocation
             ? isEnglish ? ` from ${safeLocation}` : ` từ ${safeLocation}`
             : '';
         const requestText = isEnglish
             ? `We received a request${locationPhrase} to confirm the following action on your ${safeBrandName} account: ${safeAction}. Use this code:`
             : `Chúng tôi nhận được yêu cầu${locationPhrase} xác nhận thao tác trên tài khoản ${safeBrandName}: ${safeAction}. Hãy sử dụng mã này:`;
-        const requestHtml = isEnglish
-            ? `We received a request${safeLocation ? ` from <strong>${escapeHtml(safeLocation)}</strong>` : ''} to confirm the following action on your ${escapeHtml(safeBrandName)} account: <strong>${escapeHtml(safeAction)}</strong>. Use this code:`
-            : escapeHtml(requestText);
         const expirationText = isEnglish
             ? `This code expires in ${expiresInMinutes} minutes.`
             : `Mã này sẽ hết hạn sau ${expiresInMinutes} phút.`;
         const securityText = isEnglish
             ? 'If you did not request it, you can safely ignore this email.'
             : 'Nếu bạn không yêu cầu thao tác này, bạn có thể an tâm bỏ qua email.';
+        const greetingName = safeRecipientName || 'bạn';
+        const registrationIntro = `Bạn vừa đăng ký tài khoản tại <a href="${escapeHtml(safeSiteUrl)}" style="color:#155eef;font-weight:700;text-decoration:underline;">${escapeHtml(safeBrandName)}</a>. Nhập mã xác thực bên dưới để kích hoạt tài khoản:`;
+        const registrationExpiry = `Mã có hiệu lực trong ${expiresInMinutes} phút. Sau khi xác thực xong, tài khoản mới được kích hoạt để đăng nhập.`;
         const subject = includeCodeInSubject
             ? `Your ${safeBrandName} security code: ${safeOtp}`
             : `Your ${safeBrandName} security code`;
@@ -9228,23 +9240,32 @@ const emailTemplates = {
             logSubject,
             text: `${requestText}\n\n${safeOtp}\n\n${expirationText} ${securityText}`,
             html: `<!DOCTYPE html>
-<html lang="${isEnglish ? 'en' : 'vi'}">
+<html lang="vi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>${escapeHtml(`${safeBrandName} security code`)}</title>
+  <title>${escapeHtml(`${safeBrandName} - Mã xác thực đăng ký tài khoản`)}</title>
 </head>
-<body style="margin:0;padding:0;background:#ffffff;color:#202124;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#ffffff;">
+<body style="margin:0;padding:0;background:#f4f7fb;color:#172033;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f7fb" style="width:100%;background:#f4f7fb;">
     <tr>
-      <td align="left" style="padding:32px 16px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">
+      <td align="center" style="padding:24px 12px;">
+        <table role="presentation" width="620" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:620px;background:#ffffff;border:1px solid #dce4ef;border-radius:18px;overflow:hidden;">
           <tr>
-            <td style="color:#202124;font-size:14px;line-height:1.65;">
-              <p style="margin:0 0 18px;">${requestHtml}</p>
-              <p style="margin:0 0 18px;color:#202124;font-family:Arial,Helvetica,sans-serif;font-size:22px;font-weight:700;letter-spacing:2px;line-height:1.5;">${escapeHtml(safeOtp)}</p>
-              <p style="margin:0 0 10px;">${escapeHtml(expirationText)}</p>
-              <p style="margin:0;color:#202124;">${escapeHtml(securityText)}</p>
+            <td bgcolor="#1d3f9b" style="padding:24px 28px;background-color:#1d3f9b;background-image:linear-gradient(110deg,#111b37 0%,#2450d8 100%);color:#ffffff;border-radius:17px 17px 0 0;">
+              <p style="margin:0 0 10px;color:#dbe5ff;font-size:12px;font-weight:700;letter-spacing:2px;line-height:1.4;">EMAIL VERIFICATION</p>
+              <h1 style="margin:0;color:#ffffff;font-size:28px;font-weight:700;line-height:1.25;">Xác thực tài khoản</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:26px 28px 28px;color:#172033;font-size:15px;line-height:1.75;">
+              <p style="margin:0 0 16px;">Xin chào <strong>${escapeHtml(greetingName)}</strong>,</p>
+              <p style="margin:0 0 18px;">${registrationIntro}</p>
+              <p style="margin:0 0 18px;">
+                <span style="display:inline-block;padding:10px 22px;border:1px solid #bfdbfe;border-radius:16px;background:#eff6ff;color:#1d4ed8;font-family:'Courier New',Courier,monospace;font-size:30px;font-weight:700;letter-spacing:8px;line-height:1.5;">${escapeHtml(safeOtp)}</span>
+              </p>
+              <p style="margin:0;color:#64748b;">${escapeHtml(registrationExpiry)}</p>
+              <p style="margin:14px 0 0;color:#64748b;font-size:13px;line-height:1.6;">Nếu bạn không yêu cầu đăng ký này, bạn có thể bỏ qua email.</p>
             </td>
           </tr>
         </table>
@@ -17636,6 +17657,8 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
         const otpEmail = emailTemplates.otpSecurityCode({
             otp,
             location: requestLocation,
+            recipientName: pendingUsername,
+            action: 'create account',
             ttlMinutes: Math.max(1, Math.round(OTP_TTL_MS / 60000)),
             lang: emailLang,
             brandName: otpBrand,
