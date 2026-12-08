@@ -6166,6 +6166,44 @@ async function initRegistrationIpLimits() {
                 CHECK (registration_id_hash ~ '^[a-f0-9]{64}$')
             )
         `);
+        // CREATE TABLE IF NOT EXISTS does not add UNIQUE constraints to an older
+        // table. The registration transaction relies on this key for its
+        // ON CONFLICT clause, so repair legacy installations before serving traffic.
+        await pool.query(`
+            DELETE FROM public.registration_ip_success_events AS duplicate
+            USING (
+                SELECT registration_id_hash, MIN(id) AS keep_id
+                FROM public.registration_ip_success_events
+                GROUP BY registration_id_hash
+                HAVING COUNT(*) > 1
+            ) AS repeated
+            WHERE duplicate.registration_id_hash = repeated.registration_id_hash
+              AND duplicate.id <> repeated.keep_id
+        `);
+        await pool.query(`
+            DO $registration_ip_unique$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_index AS index_metadata
+                    JOIN pg_attribute AS indexed_column
+                      ON indexed_column.attrelid = index_metadata.indrelid
+                     AND indexed_column.attname = 'registration_id_hash'
+                     AND indexed_column.attnum > 0
+                    WHERE index_metadata.indrelid = 'public.registration_ip_success_events'::regclass
+                      AND index_metadata.indisunique
+                      AND index_metadata.indisvalid
+                      AND index_metadata.indpred IS NULL
+                      AND index_metadata.indexprs IS NULL
+                      AND index_metadata.indnkeyatts = 1
+                      AND index_metadata.indkey[0] = indexed_column.attnum
+                ) THEN
+                    CREATE UNIQUE INDEX IF NOT EXISTS registration_ip_success_events_registration_id_hash_uidx
+                    ON public.registration_ip_success_events (registration_id_hash);
+                END IF;
+            END;
+            $registration_ip_unique$;
+        `);
         await pool.query(`
             CREATE INDEX IF NOT EXISTS registration_ip_success_events_window_idx
             ON public.registration_ip_success_events (ip_hash, created_at DESC)
@@ -19541,9 +19579,25 @@ app.post('/api/register', trackRegistrationFailureRequests, checkRegistrationIpL
                 error: 'Dịch vụ đăng ký tạm thời không khả dụng.'
             });
         }
-        console.error('[AUTH] registration_failed code=' + (err?.code === '23505' ? 'REGISTRATION_VALIDATION_FAILED' : 'AUTH_INITIALIZATION_FAILED'));
+        const postgresErrorCode = typeof err?.code === 'string' && /^[A-Z0-9]{5}$/.test(err.code)
+            ? err.code
+            : null;
+        const requestId = String(req.requestId || '').slice(0, 64) || null;
+        console.error('[AUTH] registration_failed ' + JSON.stringify({
+            requestId,
+            code: err?.code === '23505' ? 'REGISTRATION_VALIDATION_FAILED' : 'AUTH_INITIALIZATION_FAILED',
+            postgresErrorCode,
+            table: typeof err?.table === 'string' ? err.table.slice(0, 63) : null,
+            column: typeof err?.column === 'string' ? err.column.slice(0, 63) : null,
+            constraint: typeof err?.constraint === 'string' ? err.constraint.slice(0, 100) : null
+        }));
         if (err.code === '23505') return res.status(400).json({ success: false, error: 'Username hoặc Email đã tồn tại' });
-        return res.status(500).json({ success: false, code: 'AUTH_INITIALIZATION_FAILED', error: 'Lỗi server' });
+        return res.status(500).json({
+            success: false,
+            code: 'AUTH_INITIALIZATION_FAILED',
+            requestId,
+            error: requestId ? `Lỗi server (mã yêu cầu: ${requestId})` : 'Lỗi server'
+        });
     } finally {
         if (client) client.release();
     }
