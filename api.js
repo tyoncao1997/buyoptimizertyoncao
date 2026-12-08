@@ -7652,6 +7652,56 @@ async function createUnifiedOrderTx(client, {
     return created;
 }
 
+async function ensureLegacyOrderInUnifiedTx(client, legacyOrder) {
+    const orderCode = String(legacyOrder && legacyOrder.order_code || '').trim();
+    if (!orderCode) throw new Error('A legacy order must have an order code before synchronization.');
+
+    const { rows } = await client.query(
+        `SELECT * FROM public.unified_orders WHERE order_code = $1 FOR UPDATE`,
+        [orderCode]
+    );
+    if (rows.length) return rows[0];
+
+    const planCode = String(legacyOrder.plan || '').trim();
+    const normalizedPlanCode = planCode.toLowerCase();
+    const source = ['basic', 'advanced', 'pro'].includes(normalizedPlanCode)
+        ? 'optimizer'
+        : normalizedPlanCode === 'manual_admin'
+            ? 'manual_admin'
+            : 'order';
+    const amount = Number(legacyOrder.amount) || 0;
+    const paidAmount = Number(legacyOrder.paid_amount) || 0;
+    const legacyStatus = String(legacyOrder.status || 'pending').trim().toLowerCase();
+
+    return createUnifiedOrderTx(client, {
+        orderCode,
+        showExternalReference: false,
+        source,
+        category: source === 'optimizer' ? 'Computer optimization' : 'Service',
+        fulfillmentMode: 'manual',
+        customerUsername: legacyOrder.customer_username || null,
+        customerName: legacyOrder.customer_name || legacyOrder.customer_username || '',
+        customerPhone: legacyOrder.customer_phone || '',
+        planCode: planCode || null,
+        planName: legacyOrder.plan_name || 'Service',
+        amount,
+        paidAmount,
+        lifecycleStatus: mapLegacyToLifecycleStatus(legacyStatus, paidAmount, amount),
+        legacyStatus,
+        paymentMethod: legacyOrder.sepay_transaction_id ? 'sepay' : (legacyOrder.transaction_id ? 'wallet' : null),
+        paymentReference: legacyOrder.sepay_transaction_id || legacyOrder.transaction_id || null,
+        remoteTool: legacyOrder.remote_tool || null,
+        remoteId: legacyOrder.remote_id || null,
+        remotePass: legacyOrder.remote_pass || null,
+        deliveryKey: legacyOrder.key || null,
+        systemNote: legacyOrder.system_note || legacyOrder.note || '',
+        paidAt: legacyOrder.paid_at || null,
+        createdAt: legacyOrder.created_at || new Date().toISOString(),
+        actorType: 'system',
+        actorId: 'legacy-order-reconciliation'
+    });
+}
+
 async function transitionUnifiedOrderStatusTx(client, {
     orderCode,
     orderInternalId = null,
@@ -14852,6 +14902,38 @@ app.post('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
     }
 });
 
+// Keep the REST dispatcher before its protected legacy handlers so next('route')
+// can safely hand off to the established transaction implementation below.
+const ADMIN_ORDER_ACTION_TARGETS = Object.freeze({
+    confirm: () => '/api/admin/confirm-order',
+    accept: () => '/api/admin/processing-order',
+    receive: () => '/api/admin/processing-order',
+    process: () => '/api/admin/processing-order',
+    processing: () => '/api/admin/processing-order',
+    complete: () => '/api/admin/complete-order',
+    reject: () => '/api/admin/reject-order',
+    refund: () => '/api/admin/refund-order',
+    archive: orderCode => `/api/admin/dashboard/orders/${encodeURIComponent(orderCode)}/archive`,
+    restore: orderCode => `/api/admin/dashboard/orders/${encodeURIComponent(orderCode)}/restore`
+});
+
+app.post('/api/admin/orders/:orderCode/actions/:action', (req, res, next) => {
+    const orderCode = typeof req.params.orderCode === 'string' ? req.params.orderCode.trim() : '';
+    const action = String(req.params.action || '').trim().toLowerCase();
+    const getTargetPath = ADMIN_ORDER_ACTION_TARGETS[action];
+    if (!orderCode || orderCode.length > 120) {
+        return res.status(400).json({ success: false, code: 'INVALID_ORDER_CODE', error: 'Mã đơn hàng không hợp lệ.' });
+    }
+    if (!getTargetPath) {
+        return res.status(404).json({ success: false, code: 'UNSUPPORTED_ORDER_ACTION', error: 'Thao tác đơn hàng không được hỗ trợ.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    req.body = { ...body, orderCode };
+    req.url = getTargetPath(orderCode);
+    return next('route');
+});
+
 app.post('/api/admin/dashboard/orders/:orderCode/archive', requireAdminToken, async (req, res) => {
     let orderCode = String(req.params.orderCode || '').trim().slice(0, 120);
     const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
@@ -14981,7 +15063,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         client = await pool.connect();
         await client.query('BEGIN');
         const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
-        const displayOrderCode = orderIdentifier.displayOrderCode;
+        let displayOrderCode = orderIdentifier.displayOrderCode;
         orderCode = orderIdentifier.technicalOrderCode;
         const { rows } = await client.query(
             'SELECT * FROM orders WHERE order_code = $1 FOR UPDATE',
@@ -15017,6 +15099,13 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
                 error: `Không thể xác nhận đơn ở trạng thái "${order.status}"`
             });
         }
+        const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
+            ? orderIdentifier.order
+            : await ensureLegacyOrderInUnifiedTx(client, order);
+        if (!unifiedIdentity || !unifiedIdentity.internal_id) {
+            throw new Error('Could not synchronize the legacy order before payment confirmation.');
+        }
+        displayOrderCode = String(unifiedIdentity.display_order_code || displayOrderCode);
         const requiredAmount = Number(order.amount) || 0;
         const currentPaid    = Number(order.paid_amount || 0);
         const wasUnderpaid = order.status === 'underpaid';
@@ -15039,6 +15128,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         );
         await transitionUnifiedOrderStatusTx(client, {
             orderCode,
+            orderInternalId: unifiedIdentity.internal_id,
             nextLifecycleStatus: 'PAID',
             nextLegacyStatus: 'paid',
             paidAmount: finalPaidAmount,
@@ -16717,7 +16807,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         await client.query('BEGIN');
         processingStage = 'order-resolution';
         const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
-        const displayOrderCode = orderIdentifier.displayOrderCode;
+        let displayOrderCode = orderIdentifier.displayOrderCode;
         orderCode = orderIdentifier.technicalOrderCode;
         processingStage = 'legacy-order-lock';
         const { rows } = await client.query(
@@ -16773,7 +16863,11 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             });
         }
 
-        const internalId = orderIdentifier.order && orderIdentifier.order.internal_id;
+        const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
+            ? orderIdentifier.order
+            : await ensureLegacyOrderInUnifiedTx(client, order);
+        displayOrderCode = String(unifiedIdentity && unifiedIdentity.display_order_code || displayOrderCode);
+        const internalId = unifiedIdentity.internal_id;
         if (!internalId) {
             const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
             error.statusCode = 409;
@@ -16952,7 +17046,7 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
         await client.query('BEGIN');
         completionStage = 'order-resolution';
         const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
-        const displayOrderCode = orderIdentifier.displayOrderCode;
+        let displayOrderCode = orderIdentifier.displayOrderCode;
         orderCode = orderIdentifier.technicalOrderCode;
         completionStage = 'legacy-order-lock';
         const { rows } = await client.query('SELECT * FROM public.orders WHERE order_code = $1 FOR UPDATE', [orderCode]);
@@ -16994,7 +17088,11 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             return res.status(409).json({ success: false, code: 'ORDER_NOT_FULLY_PAID', error: 'Đơn chưa được thanh toán đủ.' });
         }
 
-        const internalId = orderIdentifier.order && orderIdentifier.order.internal_id;
+        const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
+            ? orderIdentifier.order
+            : await ensureLegacyOrderInUnifiedTx(client, order);
+        displayOrderCode = String(unifiedIdentity && unifiedIdentity.display_order_code || displayOrderCode);
+        const internalId = unifiedIdentity.internal_id;
         if (!internalId) {
             const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
             error.statusCode = 409;
@@ -17162,7 +17260,7 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             await client.query('BEGIN');
 
             const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
-            const displayOrderCode = orderIdentifier.displayOrderCode;
+            let displayOrderCode = orderIdentifier.displayOrderCode;
             orderCode = orderIdentifier.technicalOrderCode;
 
             const { rows: lockRows } = await client.query(
@@ -17179,6 +17277,14 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ success: false, error: 'Chỉ có thể từ chối đơn đang chờ hoặc thiếu tiền' });
             }
+
+            const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
+                ? orderIdentifier.order
+                : await ensureLegacyOrderInUnifiedTx(client, order);
+            if (!unifiedIdentity || !unifiedIdentity.internal_id) {
+                throw new Error('Could not synchronize the legacy order before rejection.');
+            }
+            displayOrderCode = String(unifiedIdentity.display_order_code || displayOrderCode);
 
             const note = (order.note || '') + ` | Admin ${req.admin.username} từ chối.`;
             const paidAmount = Number(order.paid_amount || 0);
@@ -17229,8 +17335,9 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 });
                 console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${refundUser.username}`);
             }
-            await transitionUnifiedOrderStatusTx(client, {
+            const rejectedUnifiedOrder = await transitionUnifiedOrderStatusTx(client, {
                 orderCode,
+                orderInternalId: unifiedIdentity.internal_id,
                 nextLifecycleStatus: refundUser ? 'REFUNDED' : 'CANCELLED',
                 nextLegacyStatus: refundUser ? 'refunded' : 'cancelled',
                 systemNote: note,
@@ -17238,6 +17345,9 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
                 actorId: req.admin.username,
                 reason: `Admin ${req.admin.username} từ chối đơn`
             });
+            if (!rejectedUnifiedOrder) {
+                throw new Error('Could not update the unified order during rejection.');
+            }
 
             await recordAdminActivity(
                 client,
@@ -17317,7 +17427,7 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             await client.query('BEGIN');
 
             const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
-            const displayOrderCode = orderIdentifier.displayOrderCode;
+            let displayOrderCode = orderIdentifier.displayOrderCode;
             orderCode = orderIdentifier.technicalOrderCode;
 
             const { rows: lockRows } = await client.query(
@@ -17342,6 +17452,14 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ success: false, error: 'Đơn hàng này chưa thu tiền' });
             }
+
+            const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
+                ? orderIdentifier.order
+                : await ensureLegacyOrderInUnifiedTx(client, order);
+            if (!unifiedIdentity || !unifiedIdentity.internal_id) {
+                throw new Error('Could not synchronize the legacy order before refund.');
+            }
+            displayOrderCode = String(unifiedIdentity.display_order_code || displayOrderCode);
 
             const targetUsername = order.customer_username || order.username;
             if (!targetUsername) {
@@ -17397,8 +17515,9 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 notificationEventType: 'refund_credit',
                 appendDepositHistory: true
             });
-            await transitionUnifiedOrderStatusTx(client, {
+            const refundedUnifiedOrder = await transitionUnifiedOrderStatusTx(client, {
                 orderCode,
+                orderInternalId: unifiedIdentity.internal_id,
                 nextLifecycleStatus: 'REFUNDED',
                 nextLegacyStatus: 'refunded',
                 systemNote,
@@ -17406,6 +17525,9 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
                 actorId: req.admin.username,
                 reason: systemNote || `Admin ${req.admin.username} hoàn tiền đơn`
             });
+            if (!refundedUnifiedOrder) {
+                throw new Error('Could not update the unified order during refund.');
+            }
             console.log(`💰 [REFUND] Hoàn ${paidAmount}đ cho ${user.username}`);
 
             await recordAdminActivity(
