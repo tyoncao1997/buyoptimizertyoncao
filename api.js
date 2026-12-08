@@ -1667,7 +1667,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
       order.remote_id ? `🆔 ID truy cập: <code>${escapeTelegramHtml(order.remote_id)}</code>` : '',
       order.remote_pass ? `🔐 Mật khẩu truy cập: <code>${escapeTelegramHtml(order.remote_pass)}</code>` : '',
       '📌 Trạng thái: Chờ admin tiếp nhận',
-      `⏰ ${new Date(order.paid_at || order.created_at || Date.now()).toLocaleString('vi-VN')}`
+      `⏰ ${formatApiDateTime(order.paid_at || order.created_at || Date.now(), getOrderNotificationTimeZone(order))}`
     ].filter(Boolean).join('\n');
   }
 
@@ -1693,7 +1693,7 @@ async function buildTelegramOrderMessageFromSource(orderType, orderId) {
       `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
       `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
       '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
-      `⏰ ${new Date(order.created_at || Date.now()).toLocaleString('vi-VN')}`
+      `⏰ ${formatApiDateTime(order.created_at || Date.now(), getOrderNotificationTimeZone(order))}`
     ].join('\n');
   }
 
@@ -1795,7 +1795,7 @@ async function notifyAdminNewPaidOrder(order) {
     order.remoteId ? `🆔 ID truy cập: <code>${escapeTelegramHtml(order.remoteId)}</code>` : '',
     order.remotePass ? `🔐 Mật khẩu truy cập: <code>${escapeTelegramHtml(order.remotePass)}</code>` : '',
     `📌 Trạng thái: ${statusLabels[normalizedStatus] || 'Chờ admin tiếp nhận'}`,
-    `⏰ ${new Date(order.paidAt || Date.now()).toLocaleString('vi-VN')}`
+    `⏰ ${formatApiDateTime(order.paidAt || Date.now(), getOrderNotificationTimeZone(order))}`
   ].filter(Boolean).join('\n');
 
   try {
@@ -1911,7 +1911,7 @@ async function notifyAdminNewAutoMxhOrder(order) {
     `🔗 Liên kết: <code>${escapeTelegramHtml(order.link)}</code>`,
     `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
     '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
-    `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
+    `⏰ ${formatApiDateTime(order.createdAt || Date.now(), getOrderNotificationTimeZone(order))}`
   ].join('\n');
   const telegramText = text.replace(/Trạng thái: [^\r\n]*/u, `Trạng thái: ${statusLabel}`);
   await recordOrderTelegramDelivery(orderCode, 'sending', 'system');
@@ -1954,7 +1954,7 @@ async function notifyAdminNewTikTokOrder(order) {
     `📦 Kênh: ${escapeTelegramHtml(order.channelTitle)}`,
     `💰 Giá: <b>${fmtMoney(order.amount)}</b>`,
     '📌 Trạng thái: Chờ admin tiếp nhận · đã trừ ví',
-    `⏰ ${new Date(order.createdAt || Date.now()).toLocaleString('vi-VN')}`
+    `⏰ ${formatApiDateTime(order.createdAt || Date.now(), getOrderNotificationTimeZone(order))}`
   ].join('\n');
   const telegramText = text.replace(/Trạng thái: [^\r\n]*/u, `Trạng thái: ${statusLabels[normalizedStatus] || 'Chờ admin tiếp nhận'}`);
   await recordOrderTelegramDelivery(order.orderCode, 'sending', 'system');
@@ -2571,7 +2571,7 @@ bot.command('history', async ctx => {
         Number(item.reservedDelta) ? `đang giữ ${Number(item.reservedDelta) > 0 ? '+' : ''}${fmtMoney(item.reservedDelta)}` : '',
         Number(item.paidDelta) ? `đã rút ${Number(item.paidDelta) > 0 ? '+' : ''}${fmtMoney(item.paidDelta)}` : ''
       ].filter(Boolean).join(' · ');
-      return `• ${escapeTelegramHtml(description)} — ${changes} — ${new Date(item.createdAt).toLocaleString('vi-VN')}`;
+      return `• ${escapeTelegramHtml(description)} — ${changes} — ${formatApiDateTime(item.createdAt)}`;
     });
     await ctx.reply(`📜 <b>Lịch sử ví</b>\n\n${lines.join('\n')}`, { parse_mode: 'HTML' });
   } catch (error) {
@@ -6069,6 +6069,16 @@ async function initPressTables() {
             ON public.press_orders (LOWER(customer_username), created_at DESC)
         `);
         await pool.query(`
+            ALTER TABLE public.press_orders
+                ADD COLUMN IF NOT EXISTS request_key VARCHAR(128),
+                ADD COLUMN IF NOT EXISTS request_hash VARCHAR(64)
+        `);
+        await pool.query(`
+            CREATE UNIQUE INDEX IF NOT EXISTS press_orders_request_key_idx
+            ON public.press_orders (LOWER(customer_username), request_key)
+            WHERE request_key IS NOT NULL
+        `);
+        await pool.query(`
             CREATE INDEX IF NOT EXISTS press_orders_status_created_idx
             ON public.press_orders (status, created_at DESC)
         `);
@@ -9193,7 +9203,7 @@ const emailTemplates = {
 </html>
 `,
 
-    otpSecurityCode: ({ otp, location = null, action = null, recipientName = '', ttlMinutes = 15, lang = 'en', brandName = 'TYONCAOMMO.VN', includeCodeInSubject = true }) => {
+    otpSecurityCode: ({ otp, location = null, action = null, recipientName = '', ttlMinutes = 15, lang = 'en', brandName = 'TYONCAOMMO.VN' }) => {
         const isEnglish = lang === 'en';
         const safeOtp = String(otp || '').trim();
         const safeLocation = sanitizeGeoLocationPart(location);
@@ -9228,12 +9238,8 @@ const emailTemplates = {
         const greetingName = safeRecipientName || 'bạn';
         const registrationIntro = `Bạn vừa đăng ký tài khoản tại <a href="${escapeHtml(safeSiteUrl)}" style="color:#155eef;font-weight:700;text-decoration:underline;">${escapeHtml(safeBrandName)}</a>. Nhập mã xác thực bên dưới để kích hoạt tài khoản:`;
         const registrationExpiry = `Mã có hiệu lực trong ${expiresInMinutes} phút. Sau khi xác thực xong, tài khoản mới được kích hoạt để đăng nhập.`;
-        const subject = includeCodeInSubject
-            ? `Your ${safeBrandName} security code: ${safeOtp}`
-            : `Your ${safeBrandName} security code`;
-        const logSubject = includeCodeInSubject
-            ? `Your ${safeBrandName} security code: ******`
-            : `Your ${safeBrandName} security code`;
+        const subject = `[${safeBrandName}] Mã xác thực đăng ký tài khoản`;
+        const logSubject = subject;
 
         return {
             subject,
@@ -9285,6 +9291,7 @@ const emailTemplates = {
 const TIME_ZONE_VALIDATION_CACHE_LIMIT = 256;
 const TIME_ZONE_FORMATTER_CACHE_LIMIT = 128;
 const TIME_ZONE_LOG_DEDUPE_MS = 5 * 60 * 1000;
+const DEFAULT_API_TIME_ZONE = 'Asia/Ho_Chi_Minh';
 const timeZoneValidationCache = new Map();
 const timeZoneFormatterCache = new Map();
 const invalidTimeZoneLogCache = new Map();
@@ -9314,6 +9321,27 @@ function normalizeIanaTimeZone(value) {
         normalized = null;
     }
     return cacheTimeZoneValue(timeZoneValidationCache, candidate, normalized, TIME_ZONE_VALIDATION_CACHE_LIMIT);
+}
+
+function getOrderNotificationTimeZone(order) {
+    return normalizeIanaTimeZone(
+        order && (order.timeZone || order.time_zone || order.customerTimeZone || order.customer_time_zone)
+    ) || DEFAULT_API_TIME_ZONE;
+}
+
+function formatApiDateTime(value, timeZone = DEFAULT_API_TIME_ZONE) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return new Intl.DateTimeFormat('vi-VN', {
+        timeZone: normalizeIanaTimeZone(timeZone) || DEFAULT_API_TIME_ZONE,
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+    }).format(date);
 }
 
 function logInvalidTimeZone(value, source) {
@@ -9375,7 +9403,7 @@ function formatZonedIsoWithOffset(date, timeZone) {
 
 function createApiTimeMetadata(timeZone) {
     const now = new Date();
-    const normalizedTimeZone = normalizeIanaTimeZone(timeZone) || 'UTC';
+    const normalizedTimeZone = normalizeIanaTimeZone(timeZone) || DEFAULT_API_TIME_ZONE;
     return {
         server_time_utc: now.toISOString(),
         user_timezone: normalizedTimeZone,
@@ -9917,12 +9945,12 @@ app.use((req, res, next) => {
     if (rawTimeZone && !browserTimeZone) logInvalidTimeZone(rawTimeZone, 'request');
     req.browserTimeZone = browserTimeZone;
     req.accountTimeZone = null;
-    req.timeZone = browserTimeZone || 'UTC';
+    req.timeZone = browserTimeZone || DEFAULT_API_TIME_ZONE;
     res.vary('X-Time-Zone');
 
     const originalJson = res.json.bind(res);
     res.json = body => {
-        const time = createApiTimeMetadata(req.timeZone || 'UTC');
+        const time = createApiTimeMetadata(req.timeZone || DEFAULT_API_TIME_ZONE);
         res.setHeader('X-Server-Time-UTC', time.server_time_utc);
         res.setHeader('X-User-Time-Zone', time.user_timezone);
         if (body && typeof body === 'object' && !Array.isArray(body) && !Object.prototype.hasOwnProperty.call(body, 'time')) {
@@ -9970,7 +9998,7 @@ async function requireUserSession(req, res, next) {
         const session = rows[0];
         req.accountTimeZone = normalizeIanaTimeZone(session.user_time_zone);
         if (session.user_time_zone && !req.accountTimeZone) logInvalidTimeZone(session.user_time_zone, 'stored account');
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         const now = Date.now();
         const lastActivity = new Date(session.last_activity).getTime();
         const createdAt = new Date(session.created_at).getTime();
@@ -10050,7 +10078,7 @@ async function requireAuthOnly(req, res, next) {
         const session = rows[0];
         req.accountTimeZone = normalizeIanaTimeZone(session.user_time_zone);
         if (session.user_time_zone && !req.accountTimeZone) logInvalidTimeZone(session.user_time_zone, 'stored account');
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         const now = Date.now();
         const expiresAt = session.expires_at ? new Date(session.expires_at).getTime() : null;
         const createdAt = new Date(session.created_at).getTime();
@@ -10630,18 +10658,18 @@ app.post('/api/admin/stats', requireAdminToken, async (req, res) => {
             const date = new Date(at);
             const diffDays = (Date.now() - date.getTime()) / (1000 * 60 * 60 * 24);
             if (diffDays <= 7) {
-                const key = date.toISOString().slice(0, 10);
+                const key = getZonedDateKey(date, req.timeZone || DEFAULT_API_TIME_ZONE);
                 const amount = Number(o.paid_amount) > 0 ? Number(o.paid_amount) : Number(o.amount);
                 dailyRevenue.set(key, (dailyRevenue.get(key) || 0) + (Number(amount) || 0));
             }
         });
         const revenue7d = [];
+        const todayParts = getZonedDateKey(new Date(), req.timeZone || DEFAULT_API_TIME_ZONE).split('-').map(Number);
         for (let i = 6; i >= 0; i--) {
-            const d = new Date();
-            d.setDate(d.getDate() - i);
+            const d = new Date(Date.UTC(todayParts[0], todayParts[1] - 1, todayParts[2] - i));
             const key = d.toISOString().slice(0, 10);
             revenue7d.push({
-                date: d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
+                date: d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', timeZone: 'UTC' }),
                 revenue: dailyRevenue.get(key) || 0
             });
         }
@@ -11195,6 +11223,10 @@ async function createPcmbOrder(req, res) {
     let client;
     let transactionOpen = false;
     try {
+        const idempotencyKey = String(req.get('Idempotency-Key') || '').trim();
+        if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
+            return res.status(428).json({ success: false, error: 'Thiếu khóa yêu cầu chống tạo đơn trùng. Hãy tải lại trang rồi thử lại.' });
+        }
         const { plan } = req.body || {};
         const packageOption = String((req.body && req.body.packageOption) || 'default');
         const customerPhone = String((req.body && req.body.customerPhone) || '').trim();
@@ -11220,6 +11252,12 @@ async function createPcmbOrder(req, res) {
         }
         const totalAmount = selectedPlan.amount + optionExtra;
         const planName = `${selectedPlan.name} · ${selectedOption.name}`;
+        const orderSource = ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase())
+            ? 'optimizer'
+            : 'order';
+        const requestHash = crypto.createHash('sha256')
+            .update(JSON.stringify({ plan, packageOption, customerPhone, remoteTool, remoteId, remotePass }))
+            .digest('hex');
 
         if (!customerPhone || !remoteTool || !remoteId || !remotePass) {
             return res.status(400).json({ success: false, error: 'Thiếu thông tin đơn hàng' });
@@ -11268,6 +11306,52 @@ async function createPcmbOrder(req, res) {
             return res.status(404).json({ success: false, error: 'Không tìm thấy người dùng' });
         }
 
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+            [String(dbUser.username).toLowerCase(), idempotencyKey]
+        );
+        const { rows: previousOrders } = await client.query(
+            `SELECT unified_order.*, legacy_order.transaction_id
+             FROM public.unified_orders AS unified_order
+             LEFT JOIN public.orders AS legacy_order
+               ON legacy_order.order_code = unified_order.order_code
+             WHERE LOWER(unified_order.customer_username) = LOWER($1)
+               AND unified_order.source = $2
+               AND unified_order.idempotency_key = $3
+             LIMIT 1
+             FOR UPDATE OF unified_order`,
+            [dbUser.username, orderSource, idempotencyKey]
+        );
+        if (previousOrders.length) {
+            const previousOrder = previousOrders[0];
+            const previousMetadata = previousOrder.metadata && typeof previousOrder.metadata === 'object'
+                ? previousOrder.metadata
+                : {};
+            if (previousMetadata.idempotencyRequestHash !== requestHash) {
+                const error = new Error('Khóa yêu cầu đã được dùng cho nội dung đơn khác. Hãy tải lại trang trước khi tạo đơn mới.');
+                error.statusCode = 409;
+                throw error;
+            }
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return res.json({
+                success: true,
+                idempotent: true,
+                orderCode: previousOrder.display_order_code,
+                displayOrderCode: previousOrder.display_order_code,
+                orderType: previousOrder.order_type,
+                fulfillmentMode: previousOrder.fulfillment_mode,
+                orderNumber: Number(previousOrder.order_number) || null,
+                displayOrderNumber: Number(previousOrder.order_number) || null,
+                internalId: previousOrder.internal_id,
+                amount: Number(previousOrder.amount) || totalAmount,
+                packageOption,
+                planName: previousOrder.plan_name || planName,
+                balanceAfter: Number(dbUser.balance) || 0,
+                transactionId: previousOrder.transaction_id || `WALLET_${previousOrder.order_code}`
+            });
+        }
+
         const orderCode = generateOrderCode();
         const randomPart = generateSecureRandomToken(6, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
         const key = `TYON-${plan.toUpperCase()}-${randomPart}-${orderCode.slice(-6)}`;
@@ -11302,7 +11386,8 @@ async function createPcmbOrder(req, res) {
             customerPhone,
             remoteTool,
             remoteId,
-            remotePass
+            remotePass,
+            timeZone: req.timeZone
         };
 
         await client.query(`
@@ -11324,7 +11409,7 @@ async function createPcmbOrder(req, res) {
             orderCode: newOrder.orderCode,
             externalReference: null,
             showExternalReference: false,
-            source: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'optimizer' : 'order',
+            source: orderSource,
             category: ['basic', 'advanced', 'pro'].includes(String(plan || '').toLowerCase()) ? 'Tối ưu hóa máy tính' : 'Dịch vụ',
             fulfillmentMode: 'manual',
             customerUsername: dbUser.username,
@@ -11338,6 +11423,7 @@ async function createPcmbOrder(req, res) {
             legacyStatus: 'paid',
             paymentMethod: 'wallet',
             paymentReference: transactionId,
+            idempotencyKey,
             remoteTool,
             remoteId,
             remotePass,
@@ -11347,6 +11433,7 @@ async function createPcmbOrder(req, res) {
             createdAt: paidAt,
             actorType: 'user',
             actorId: dbUser.username,
+            metadata: { idempotencyRequestHash: requestHash },
             notifyTelegram: true
         });
         newOrder.orderNumber = Number(unifiedOrder.order_number) || null;
@@ -13637,6 +13724,10 @@ app.get('/api/press/orders', requireUserSession, async (req, res) => {
 });
 
 app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req, res) => {
+    const requestKey = String(req.get('Idempotency-Key') || '').trim();
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(requestKey)) {
+        return res.status(428).json({ success: false, error: 'Thiếu khóa yêu cầu chống tạo đơn trùng. Hãy tải lại trang rồi thử lại.' });
+    }
     const publicationId = Number(req.body && req.body.publication_id);
     if (!Number.isSafeInteger(publicationId) || publicationId <= 0) {
         return res.status(400).json({ success: false, error: 'Đầu báo không hợp lệ.' });
@@ -13686,29 +13777,19 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
         return res.status(503).json({ success: false, error: 'Giá đầu báo chưa sẵn sàng.' });
     }
 
-    const orderCode = `PRESS-${generateOrderCode().slice(3)}`;
+    const docxHash = docx
+        ? crypto.createHash('sha256').update(docx.buffer).digest('hex')
+        : null;
+    const requestHash = crypto.createHash('sha256')
+        .update(JSON.stringify({ publicationId, title, contact, note, docxName: docx ? docx.name : null, docxHash }))
+        .digest('hex');
+    let orderCode = null;
     let docxObjectKey = null;
     let docxUploaded = false;
     let client;
     let transactionOpen = false;
 
     try {
-        if (docx) {
-            docxObjectKey = `press-orders/${orderCode}/${crypto.randomBytes(16).toString('hex')}.docx`;
-            try {
-                await s3Client.send(new PutObjectCommand({
-                    Bucket: process.env.R2_BUCKET_NAME,
-                    Key: docxObjectKey,
-                    Body: docx.buffer,
-                    ContentType: docx.mimeType
-                }));
-                docxUploaded = true;
-            } catch (uploadError) {
-                console.error('Không thể lưu DOCX đơn lên báo:', uploadError.message);
-                return res.status(503).json({ success: false, error: 'Không tải được tệp DOCX lên hệ thống.' });
-            }
-        }
-
         client = await pool.connect();
         await client.query('BEGIN');
         transactionOpen = true;
@@ -13726,6 +13807,62 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             throw error;
         }
 
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+            [String(user.username).toLowerCase(), requestKey]
+        );
+        const { rows: previousOrders } = await client.query(
+            `SELECT press_order.*, unified_order.order_number, unified_order.internal_id,
+                    unified_order.order_type, unified_order.fulfillment_mode,
+                    unified_order.display_order_code, unified_order.source
+             FROM public.press_orders AS press_order
+             LEFT JOIN public.unified_orders AS unified_order
+               ON unified_order.order_code = press_order.order_code
+             WHERE LOWER(press_order.customer_username) = LOWER($1)
+               AND press_order.request_key = $2
+             LIMIT 1
+             FOR UPDATE OF press_order`,
+            [user.username, requestKey]
+        );
+        if (previousOrders.length) {
+            const previousOrder = previousOrders[0];
+            if (previousOrder.request_hash !== requestHash) {
+                const error = new Error('Khóa yêu cầu đã được dùng cho nội dung đơn khác. Hãy tải lại trang trước khi tạo đơn mới.');
+                error.statusCode = 409;
+                throw error;
+            }
+            await client.query('COMMIT');
+            transactionOpen = false;
+            return res.json({
+                success: true,
+                repeated: true,
+                message: 'Đơn này đã được ghi nhận trước đó.',
+                data: {
+                    balance_after: Number(user.balance) || 0,
+                    order: serializePressOrder(previousOrder)
+                }
+            });
+        }
+
+        orderCode = `PRESS-${generateOrderCode().slice(3)}`;
+        if (docx) {
+            docxObjectKey = `press-orders/${orderCode}/${crypto.randomBytes(16).toString('hex')}.docx`;
+            try {
+                await s3Client.send(new PutObjectCommand({
+                    Bucket: process.env.R2_BUCKET_NAME,
+                    Key: docxObjectKey,
+                    Body: docx.buffer,
+                    ContentType: docx.mimeType
+                }));
+                docxUploaded = true;
+            } catch (uploadError) {
+                console.error('Không thể lưu DOCX đơn lên báo:', uploadError.message);
+                const error = new Error('Không tải được tệp DOCX lên hệ thống.');
+                error.statusCode = 503;
+                throw error;
+            }
+        }
+
         const debitResult = await debitUserWalletTx(client, {
             username: user.username,
             amount: price,
@@ -13741,8 +13878,8 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             `INSERT INTO public.press_orders (
                 order_code, customer_username, publication_id, publication_key,
                 publication_name, publication_url, title, contact, customer_note,
-                price_vnd, docx_object_key, docx_filename, status
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
+                price_vnd, docx_object_key, docx_filename, request_key, request_hash, status
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending')
              RETURNING id, order_code, customer_username, publication_id, publication_key, publication_name,
                        publication_url, title, contact, customer_note, docx_object_key, docx_filename,
                        price_vnd, status, admin_note, refunded_at, created_at, updated_at`,
@@ -13758,7 +13895,9 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
                 note,
                 price,
                 docxObjectKey,
-                docx ? docx.name : null
+                docx ? docx.name : null,
+                requestKey,
+                requestHash
             ]
         );
 
@@ -13781,7 +13920,9 @@ app.post('/api/press/orders', requireUserSession, requireActiveUser, async (req,
             legacyStatus: 'pending',
             paymentMethod: 'wallet',
             paymentReference: debitResult.walletTransactionId,
+            idempotencyKey: requestKey,
             systemNote: note || '',
+            metadata: { idempotencyRequestHash: requestHash },
             createdAt: inserted[0].created_at,
             actorType: 'user',
             actorId: user.username,
@@ -14293,7 +14434,7 @@ app.post('/api/admin/dashboard/orders/:orderCode/telegram', requireAdminToken, a
             expired: 'Hết hạn'
         };
         const createdAtLabel = order.created_at
-            ? new Date(order.created_at).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+            ? formatApiDateTime(order.created_at, req.timeZone)
             : '—';
         const text = [
             '📦 <b>CẬP NHẬT TRẠNG THÁI ĐƠN HÀNG</b>',
@@ -14711,7 +14852,7 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         const now = new Date().toISOString();
         const auditNote = [
             order.note || '',
-            `Admin ${req.admin.username} xác nhận thủ công lúc ${new Date(now).toLocaleString('vi-VN')}`,
+            `Admin ${req.admin.username} xác nhận thủ công lúc ${formatApiDateTime(now, req.timeZone)}`,
             `(trạng thái trước: ${order.status}, đã nhận: ${currentPaid}đ / cần: ${requiredAmount}đ)`
         ].filter(Boolean).join(' | ');
         await client.query(
@@ -16425,7 +16566,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         const now = new Date().toISOString();
         const note = [
             order.note || '',
-            `Admin ${req.admin.username} đã nhận xử lý lúc ${new Date(now).toLocaleString('vi-VN')}`
+            `Admin ${req.admin.username} đã nhận xử lý lúc ${formatApiDateTime(now, req.timeZone)}`
         ].filter(Boolean).join(' | ');
         await client.query(
             `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
@@ -17608,8 +17749,6 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
         const otpFromAddress = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_FROM_ADDRESS || 'security@tyoncaommo.vn');
         const otpReplyTo = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_REPLY_TO || 'support@tyoncaommo.vn');
         const otpBrand = sanitizeEmailHeaderValue(process.env.OTP_EMAIL_BRAND || 'TYONCAOMMO.VN') || 'TYONCAOMMO.VN';
-        const includeOtpInSubject = !/^(?:false|0|no|off)$/i.test(String(process.env.OTP_EMAIL_INCLUDE_CODE_IN_SUBJECT || 'true').trim());
-
         const duplicateQuery = hasPendingRegistration
             ? 'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(username) = LOWER($2) LIMIT 1'
             : 'SELECT 1 FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1';
@@ -17661,8 +17800,7 @@ app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
             action: 'create account',
             ttlMinutes: Math.max(1, Math.round(OTP_TTL_MS / 60000)),
             lang: emailLang,
-            brandName: otpBrand,
-            includeCodeInSubject: includeOtpInSubject
+            brandName: otpBrand
         });
         let otpTokenOrigin = '';
         try {
@@ -18356,7 +18494,7 @@ app.post('/api/login', distributedUserLoginIpLimiter, distributedUserLoginAccoun
 
         req.accountTimeZone = normalizeIanaTimeZone(dbUser.time_zone);
         if (dbUser.time_zone && !req.accountTimeZone) logInvalidTimeZone(dbUser.time_zone, 'stored account');
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
 
         const depositHistory = safeParseJSON(dbUser.deposit_history);
         const purchaseHistory = safeParseJSON(dbUser.purchase_history);
@@ -22113,7 +22251,7 @@ app.put('/api/user/timezone', requireUserSession, async (req, res) => {
         );
         if (!rowCount) return res.status(404).json({ success: false, error: 'User not found.' });
         req.accountTimeZone = normalizedTimeZone;
-        req.timeZone = normalizedTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = normalizedTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         if (req.session) req.session.user_time_zone = normalizedTimeZone;
         return res.json({
             success: true,
@@ -22241,6 +22379,13 @@ app.get('/api/user/:username/tick-xanh', requireUserSession, async (req, res) =>
 
 app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, async (req, res) => {
     const termMs = BLUE_TICK_TERM_DAYS * 24 * 60 * 60 * 1000;
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim();
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
+        return res.status(428).json({ success: false, error: 'Thiếu khóa yêu cầu chống thanh toán trùng. Hãy tải lại trang rồi thử lại.' });
+    }
+    const requestHash = crypto.createHash('sha256')
+        .update(JSON.stringify({ productId: 'blue-tick', termDays: BLUE_TICK_TERM_DAYS }))
+        .digest('hex');
     let client;
 
     try {
@@ -22260,6 +22405,53 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
         }
 
         const dbUser = rows[0];
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+            [String(dbUser.username).toLowerCase(), idempotencyKey]
+        );
+        const { rows: previousOrders } = await client.query(
+            `SELECT internal_id, order_number, display_order_code, order_type,
+                    fulfillment_mode, amount, metadata
+             FROM public.unified_orders
+             WHERE LOWER(customer_username) = LOWER($1)
+               AND source = 'blue-tick'
+               AND idempotency_key = $2
+             LIMIT 1
+             FOR UPDATE`,
+            [dbUser.username, idempotencyKey]
+        );
+        if (previousOrders.length) {
+            const previousOrder = previousOrders[0];
+            const previousMetadata = previousOrder.metadata && typeof previousOrder.metadata === 'object'
+                ? previousOrder.metadata
+                : {};
+            if (previousMetadata.idempotencyRequestHash !== requestHash) {
+                const error = new Error('Khóa thanh toán đã được dùng cho yêu cầu khác. Hãy tải lại trang trước khi mua.');
+                error.statusCode = 409;
+                throw error;
+            }
+            await client.query('COMMIT');
+            return res.json({
+                success: true,
+                idempotent: true,
+                data: {
+                    balance: Number(dbUser.balance) || 0,
+                    active: true,
+                    activatedAt: dbUser.blue_tick_activated_at || null,
+                    expiresAt: previousMetadata.expiresAt || dbUser.blue_tick_expires_at || null,
+                    price: Number(previousOrder.amount) || 0,
+                    firstPurchase: Boolean(previousMetadata.firstPurchase),
+                    nextPrice: BLUE_TICK_RENEWAL_PRICE,
+                    purchaseId: previousMetadata.purchaseId || '',
+                    orderCode: previousOrder.display_order_code,
+                    displayOrderCode: previousOrder.display_order_code,
+                    orderNumber: Number(previousOrder.order_number) || null,
+                    orderType: previousOrder.order_type,
+                    fulfillmentMode: previousOrder.fulfillment_mode,
+                    internalId: previousOrder.internal_id
+                }
+            });
+        }
         const purchaseHistory = dbUser.purchase_history == null
             ? []
             : safeParseJSON(dbUser.purchase_history, null);
@@ -22331,8 +22523,9 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             legacyStatus: 'completed',
             paymentMethod: 'wallet',
             paymentReference: debitResult.walletTransactionId,
+            idempotencyKey,
             systemNote: 'Kích hoạt Tick xanh 30 ngày tức thì.',
-            metadata: { purchaseId, expiresAt: expiresAt.toISOString() },
+            metadata: { purchaseId, expiresAt: expiresAt.toISOString(), firstPurchase, idempotencyRequestHash: requestHash },
             paidAt: purchasedAt,
             completedAt: purchasedAt,
             createdAt: purchasedAt,
@@ -22390,6 +22583,9 @@ app.post('/api/user/blue-tick/purchase', requireUserSession, requireActiveUser, 
             }
         }
         if (isAffiliateSchemaError(error)) return affiliateMigrationResponse(res);
+        if (error && error.statusCode) {
+            return res.status(error.statusCode).json({ success: false, error: error.message });
+        }
         console.error('Không thể mua Tick xanh:', error);
         return res.status(500).json({ success: false, error: 'Không thể xử lý giao dịch Tick xanh.' });
     } finally {
@@ -22863,7 +23059,7 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
         await client.query('COMMIT');
         transactionOpen = false;
         req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (error) {
         if (client && transactionOpen) {
@@ -23017,7 +23213,7 @@ app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req,
         await client.query('COMMIT');
         transactionOpen = false;
         req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (error) {
         if (client && transactionOpen) {
@@ -23211,7 +23407,7 @@ app.post('/api/user/google-me', async (req, res) => {
             rememberMe: rememberMe === true
         });
         req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
-        req.timeZone = req.accountTimeZone || req.browserTimeZone || 'UTC';
+        req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (err) {
         console.error('Google login failed:', err && (err.code || err.name) || 'Error');
@@ -25288,7 +25484,7 @@ app.post('/api/admin/band-user-warning', requireAdminToken, async (req, res) => 
   </blockquote>
   <p>Bạn có thể <strong>kháng cáo</strong> trong vòng 7 ngày. Nếu kháng cáo của bạn không được chấp thuận, tài khoản sẽ buộc bị khóa.</p>
   <p style="color: #64748b; font-size: 13px; margin-top: 20px;">
-    ⏰ Hạn chót: <strong>${new Date(scheduledBandAt).toLocaleString('vi-VN')}</strong>
+    ⏰ Hạn chót: <strong>${formatApiDateTime(scheduledBandAt, req.timeZone)}</strong>
   </p>
   <p style="margin-top: 20px;">Xin cảm ơn!</p>
 </div>`;
@@ -25301,7 +25497,7 @@ app.post('/api/admin/band-user-warning', requireAdminToken, async (req, res) => 
             bandId
         });
 
-        console.log(`🚫 [BAND] Admin ${req.admin.username} đã cảnh báo band ${username}, sẽ khóa lúc ${new Date(scheduledBandAt).toLocaleString('vi-VN')}`);
+        console.log(`🚫 [BAND] Admin ${req.admin.username} đã cảnh báo band ${username}, sẽ khóa lúc ${formatApiDateTime(scheduledBandAt, req.timeZone)}`);
 
         res.json({
             success: true,
@@ -25618,7 +25814,7 @@ app.post('/api/admin/appeals/review', requireAdminToken, async (req, res) => {
                     ${adminNote ? `<p><strong>Lý do:</strong> ${escapeHtml(adminNote)}</p>` : ''}
                     ${shouldBandNow
                         ? '<p>Tài khoản của bạn đã bị khóa do hết hạn kháng cáo.</p>'
-                        : `<p>Tài khoản sẽ bị khóa vào <strong>${band ? new Date(Number(band.scheduled_at)).toLocaleString('vi-VN') : 'thời gian sắp tới'}</strong>.</p>`}
+                        : `<p>Tài khoản sẽ bị khóa vào <strong>${band ? formatApiDateTime(Number(band.scheduled_at)) : 'thời gian sắp tới'}</strong>.</p>`}
                     <p>Xin cảm ơn!</p>
                 </div>`,
                 type: 'appeal_rejected'
