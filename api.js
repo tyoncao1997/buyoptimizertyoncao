@@ -1569,29 +1569,115 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
       'cấu hình webhook/nút nhận đơn chưa đầy đủ'
     );
   }
-  const startKey = crypto.randomBytes(6).toString('hex');
   const orderInternalId = await getTelegramOfferOrderInternalId(orderType, orderId);
+  const startKey = crypto.randomBytes(6).toString('hex');
+  const client = await pool.connect();
+  let transactionOpen = false;
   try {
-    const encryptedText = encryptPartnerApiKey(String(messageText || ''));
-    await pool.query(
-      `INSERT INTO public.telegram_order_messages
+    // Serialize Telegram delivery per order across API replicas. Reuse the
+    // existing group message on retries instead of posting another card.
+    await client.query('BEGIN');
+    transactionOpen = true;
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [`telegram-order-offer:${orderType}:${TELEGRAM_GROUP_ID}`, String(orderId)]
+    );
+
+    const { rows: existingRows } = await client.query(
+      `SELECT start_key, message_id
+       FROM public.telegram_order_messages
+       WHERE order_type = $1 AND order_id = $2 AND chat_id = $3 AND message_id IS NOT NULL
+       ORDER BY created_at DESC`,
+      [orderType, String(orderId), TELEGRAM_GROUP_ID]
+    );
+    const existingOffer = existingRows[0];
+    if (existingOffer) {
+      for (const duplicate of existingRows.slice(1)) {
+        let duplicateRemoved = false;
+        try {
+          await bot.telegram.deleteMessage(TELEGRAM_GROUP_ID, Number(duplicate.message_id));
+          duplicateRemoved = true;
+        } catch (error) {
+          const description = String(error && (error.description || error.message) || '');
+          if (/message to delete not found/i.test(description)) {
+            duplicateRemoved = true;
+          } else {
+            console.warn(
+              `[TG] Could not remove duplicate ${orderType} order message ${duplicate.message_id}:`,
+              description
+            );
+          }
+        }
+        if (duplicateRemoved) {
+          await client.query(
+            `DELETE FROM public.telegram_order_messages WHERE start_key = $1`,
+            [duplicate.start_key]
+          );
+        }
+      }
+      let encryptedText = { encryptedKey: '', iv: '', tag: '' };
+      try {
+        encryptedText = encryptPartnerApiKey(String(messageText || ''));
+      } catch (_) {
+        // The order can still be reconstructed from its source row.
+      }
+      const displayText = hideTelegramOrderDetails(messageText);
+      try {
+        // Omitting reply_markup preserves the original button state. In
+        // particular, retrying a notification must not restore a button that
+        // was already removed after an order was accepted.
+        await bot.telegram.editMessageText(
+          TELEGRAM_GROUP_ID,
+          Number(existingOffer.message_id),
+          undefined,
+          displayText,
+          {
+            parse_mode: 'HTML',
+            ...(terminal ? { reply_markup: { inline_keyboard: [] } } : {})
+          }
+        );
+      } catch (error) {
+        const description = String(error && (error.description || error.message) || '');
+        if (!/message is not modified/i.test(description)) throw error;
+      }
+      await client.query(
+        `UPDATE public.telegram_order_messages
+         SET message_text_encrypted = $1, message_text_iv = $2, message_text_tag = $3, created_at = NOW()
+         WHERE start_key = $4`,
+        [encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag, existingOffer.start_key]
+      );
+      await client.query('COMMIT');
+      transactionOpen = false;
+      return {
+        message_id: Number(existingOffer.message_id),
+        chat: { id: Number(TELEGRAM_GROUP_ID) },
+        startKey: existingOffer.start_key,
+        reused: true
+      };
+    }
+
+    let encryptedText;
+    try {
+      encryptedText = encryptPartnerApiKey(String(messageText || ''));
+      await client.query(
+        `INSERT INTO public.telegram_order_messages
            (start_key, order_type, order_id, order_internal_id, chat_id, message_text_encrypted,
             message_text_iv, message_text_tag)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID,
-        encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag]
-    );
-  } catch (error) {
-    if (!canSendRedactedSummary) throw error;
-    try {
-      // Keep actionable buttons available without persisting private order
-      // details. The callback resolves the order from its source table.
-      await pool.query(
-        `INSERT INTO public.telegram_order_messages
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID,
+          encryptedText.encryptedKey, encryptedText.iv, encryptedText.tag]
+      );
+    } catch (error) {
+      if (!canSendRedactedSummary) throw error;
+      try {
+        // Keep actionable buttons available without persisting private order
+        // details. The callback resolves the order from its source table.
+        await client.query(
+          `INSERT INTO public.telegram_order_messages
              (start_key, order_type, order_id, order_internal_id, chat_id, message_text_encrypted,
               message_text_iv, message_text_tag)
-         VALUES ($1,$2,$3,$4,$5,'','','')
-         ON CONFLICT (start_key) DO UPDATE SET
+           VALUES ($1,$2,$3,$4,$5,'','','')
+           ON CONFLICT (start_key) DO UPDATE SET
             order_type = EXCLUDED.order_type,
             order_id = EXCLUDED.order_id,
             order_internal_id = EXCLUDED.order_internal_id,
@@ -1601,39 +1687,98 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
             message_text_iv = '',
             message_text_tag = '',
             created_at = NOW()`,
-        [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID]
-      );
-      console.warn(`[TG] Lưu offer ${orderType} ${orderId} dưới dạng tham chiếu đơn vì mã hóa nội dung không khả dụng.`);
-    } catch (storageError) {
-      return sendRedactedOrderSummary(
-        orderType,
-        orderId,
-        messageText,
-        String(storageError && (storageError.code || storageError.name) || 'không thể lưu tham chiếu đơn')
-      );
+          [startKey, orderType, String(orderId), orderInternalId, TELEGRAM_GROUP_ID]
+        );
+        console.warn(`[TG] Lưu offer ${orderType} ${orderId} dưới dạng tham chiếu đơn vì mã hóa nội dung không khả dụng.`);
+      } catch (storageError) {
+        return await sendRedactedOrderSummary(
+          orderType,
+          orderId,
+          messageText,
+          String(storageError && (storageError.code || storageError.name) || 'không thể lưu tham chiếu đơn')
+        );
+      }
     }
-  }
-  const replyMarkup = terminal
-    ? { inline_keyboard: [] }
-    : { inline_keyboard: [[{
-        text: '✅ Tiếp nhận',
-        callback_data: `offer:${startKey}`
-      }]] };
-  try {
+
+    const replyMarkup = terminal
+      ? { inline_keyboard: [] }
+      : { inline_keyboard: [[{
+          text: '✅ Tiếp nhận',
+          callback_data: `offer:${startKey}`
+        }]] };
     const message = await sendOrderNotificationToGroup(hideTelegramOrderDetails(messageText), {
       parse_mode: 'HTML',
       reply_markup: replyMarkup
     });
     if (!message) throw new Error('Telegram chưa gửi được thông báo vào group.');
-    await pool.query(
+    await client.query(
       `UPDATE public.telegram_order_messages SET message_id = $1 WHERE start_key = $2`,
       [message.message_id, startKey]
     );
+    await client.query('COMMIT');
+    transactionOpen = false;
     return { ...message, startKey };
   } catch (error) {
-    await pool.query(`DELETE FROM public.telegram_order_messages WHERE start_key = $1`, [startKey]).catch(() => {});
+    if (transactionOpen) {
+      await client.query('ROLLBACK').catch(() => {});
+      transactionOpen = false;
+    }
     throw error;
+  } finally {
+    if (transactionOpen) await client.query('ROLLBACK').catch(() => {});
+    client.release();
   }
+}
+
+async function cleanupRecentDuplicateTelegramOrderMessages() {
+  if (!BOT_TOKEN || !TELEGRAM_GROUP_ID || !bot) return 0;
+  const { rows: duplicateOrders } = await pool.query(
+    `SELECT order_type, order_id
+     FROM public.telegram_order_messages
+     WHERE chat_id = $1 AND message_id IS NOT NULL
+       AND created_at >= NOW() - INTERVAL '48 hours'
+     GROUP BY order_type, order_id
+     HAVING COUNT(*) > 1`,
+    [TELEGRAM_GROUP_ID]
+  );
+  let removed = 0;
+  for (const order of duplicateOrders) {
+    const { rows: messages } = await pool.query(
+      `SELECT start_key, message_id
+       FROM public.telegram_order_messages
+       WHERE order_type = $1 AND order_id = $2 AND chat_id = $3 AND message_id IS NOT NULL
+       ORDER BY created_at DESC`,
+      [order.order_type, order.order_id, TELEGRAM_GROUP_ID]
+    );
+    // Keep the most recent card; it is the one most likely to still have an
+    // active callback and is also the card future retries will update.
+    for (const duplicate of messages.slice(1)) {
+      let duplicateRemoved = false;
+      try {
+        await bot.telegram.deleteMessage(TELEGRAM_GROUP_ID, Number(duplicate.message_id));
+        duplicateRemoved = true;
+      } catch (error) {
+        const description = String(error && (error.description || error.message) || '');
+        if (/message to delete not found/i.test(description)) {
+          duplicateRemoved = true;
+        } else {
+          console.warn(
+            `[TG] Could not remove duplicate ${order.order_type} order message ${duplicate.message_id}:`,
+            description
+          );
+        }
+      }
+      if (duplicateRemoved) {
+        await pool.query(
+          `DELETE FROM public.telegram_order_messages WHERE start_key = $1`,
+          [duplicate.start_key]
+        );
+        removed += 1;
+      }
+    }
+  }
+  if (removed) console.info(`[TG] Removed ${removed} duplicate order message(s) from the group.`);
+  return removed;
 }
 
 async function buildTelegramOrderMessageFromSource(orderType, orderId) {
@@ -1771,7 +1916,7 @@ async function notifyAdminNewPaidOrder(order) {
   const displayCode = order.displayOrderCode || await getUnifiedOrderNumberByCode(order.orderCode);
   const displayOrderLabel = formatOfficialOrderLabel(displayCode || order.orderNumber, order.orderCode);
   const normalizedStatus = String(order.status || 'paid').toLowerCase();
-  const terminal = ['completed', 'cancelled', 'rejected', 'expired'].includes(normalizedStatus);
+  const terminal = normalizedStatus !== 'paid';
   const statusLabels = {
     paid: 'Chờ admin tiếp nhận',
     processing: 'Đang xử lý',
@@ -7499,6 +7644,7 @@ async function createUnifiedOrderTx(client, {
 
 async function transitionUnifiedOrderStatusTx(client, {
     orderCode,
+    orderInternalId = null,
     nextLifecycleStatus,
     nextLegacyStatus = '',
     paidAmount = null,
@@ -7514,14 +7660,25 @@ async function transitionUnifiedOrderStatusTx(client, {
     const safeOrderCode = String(orderCode || '').trim();
     if (!safeOrderCode) return null;
 
-    const { rows } = await client.query(
-        `SELECT internal_id, order_number, order_code, lifecycle_status, legacy_status,
-                amount, paid_amount, payment_status
-         FROM public.unified_orders
-         WHERE order_code = $1 OR display_order_code = $1
-         FOR UPDATE`,
-        [safeOrderCode]
-    );
+    const { rows } = orderInternalId
+        ? await client.query(
+            `SELECT internal_id, order_number, order_code, lifecycle_status, legacy_status,
+                    amount, paid_amount, payment_status
+             FROM public.unified_orders
+             WHERE internal_id = $1
+             FOR UPDATE`,
+            [orderInternalId]
+        )
+        : await client.query(
+            `SELECT internal_id, order_number, order_code, lifecycle_status, legacy_status,
+                    amount, paid_amount, payment_status
+             FROM public.unified_orders
+             WHERE order_code = $1 OR display_order_code = $1
+             ORDER BY CASE WHEN order_code = $1 THEN 0 ELSE 1 END
+             LIMIT 1
+             FOR UPDATE`,
+            [safeOrderCode]
+        );
     if (!rows.length) return null;
 
     const current = rows[0];
@@ -16551,7 +16708,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         }
 
         const order = rows[0];
-        if (order.status !== 'paid') {
+        if (!['paid', 'processing'].includes(String(order.status || '').toLowerCase())) {
             await client.query('ROLLBACK');
             return res.status(409).json({
                 success: false,
@@ -16562,34 +16719,92 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                 currentStatus: order.status
             });
         }
+        if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                code: 'ORDER_NOT_FULLY_PAID',
+                requestId: req.requestId || null,
+                retryable: false,
+                error: 'Đơn chưa được thanh toán đủ nên chưa thể tiếp nhận.',
+                currentStatus: order.status
+            });
+        }
 
-        const now = new Date().toISOString();
-        const note = [
-            order.note || '',
-            `Admin ${req.admin.username} đã nhận xử lý lúc ${formatApiDateTime(now, req.timeZone)}`
-        ].filter(Boolean).join(' | ');
-        await client.query(
-            `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
-            [note, orderCode]
-        );
-        const unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
-            orderCode,
-            nextLifecycleStatus: 'PROCESSING',
-            nextLegacyStatus: 'processing',
-            systemNote: note,
-            actorType: 'admin',
-            actorId: req.admin.username,
-            reason: `Admin ${req.admin.username} tiếp nhận xử lý`
-        });
-        if (!unifiedOrder) {
+        const internalId = orderIdentifier.order && orderIdentifier.order.internal_id;
+        if (!internalId) {
             const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
             error.statusCode = 409;
             error.code = 'ORDER_SYNC_REQUIRED';
             throw error;
         }
+        const { rows: unifiedRows } = await client.query(
+            `SELECT internal_id, lifecycle_status
+             FROM public.unified_orders
+             WHERE internal_id = $1
+             FOR UPDATE`,
+            [internalId]
+        );
+        const unifiedState = unifiedRows[0];
+        if (!unifiedState) {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
+
+        const now = new Date().toISOString();
+        const isAlreadyProcessing = String(order.status || '').toLowerCase() === 'processing';
+        const note = isAlreadyProcessing ? (order.note || '') : [
+            order.note || '',
+            `Admin ${req.admin.username} đã nhận xử lý lúc ${formatApiDateTime(now, req.timeZone)}`
+        ].filter(Boolean).join(' | ');
+
+        // Older rows can have a paid legacy order while unified_orders still
+        // says PENDING_PAYMENT. Once the paid amount is verified above, repair
+        // that safe intermediate state before applying PROCESSING.
+        if (unifiedState.lifecycle_status === 'PENDING_PAYMENT') {
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                orderInternalId: internalId,
+                nextLifecycleStatus: 'PAID',
+                nextLegacyStatus: 'paid',
+                paidAmount: Number(order.paid_amount),
+                paymentStatus: 'paid',
+                actorType: 'system',
+                actorId: 'order-processing-reconciliation',
+                reason: 'Reconciled fully paid legacy order before processing'
+            });
+        }
+
+        let unifiedOrder = null;
+        if (unifiedState.lifecycle_status !== 'PROCESSING') {
+            unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                orderInternalId: internalId,
+                nextLifecycleStatus: 'PROCESSING',
+                nextLegacyStatus: 'processing',
+                systemNote: note,
+                actorType: 'admin',
+                actorId: req.admin.username,
+                reason: `Admin ${req.admin.username} tiếp nhận xử lý`
+            });
+        }
+        if (!unifiedOrder && unifiedState.lifecycle_status !== 'PROCESSING') {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
+        if (!isAlreadyProcessing) {
+            await client.query(
+                `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
+                [note, orderCode]
+            );
+        }
         await client.query('COMMIT');
 
-        const auditWarning = await recordAdminActivityAfterChange(
+        const auditWarning = isAlreadyProcessing ? null : await recordAdminActivityAfterChange(
             req.admin.username,
             getClientIp(req),
             'order_processing',
@@ -16598,7 +16813,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             { previousStatus: order.status }
         );
         const orderUsername = order.customer_username || order.username;
-        if (orderUsername) {
+        if (orderUsername && !isAlreadyProcessing) {
             const processingNotice = `Đơn ${displayOrderCode} đang được admin xử lý.`;
             createUserNotification({
                 username: orderUsername,
@@ -16612,7 +16827,9 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 
         return res.json({
             success: true,
-            message: `Đã chuyển đơn ${displayOrderCode} sang đang xử lý.`,
+            message: isAlreadyProcessing
+                ? `Đơn ${displayOrderCode} đang được xử lý.`
+                : `Đã chuyển đơn ${displayOrderCode} sang đang xử lý.`,
             auditWarning
         });
     } catch (error) {
@@ -28125,6 +28342,11 @@ async function startServer() {
     await initUnifiedCommerceTables();
     await initializeBankEncryptionDatabase(pool);
     await initializeRegistrationAuthService();
+    try {
+        await cleanupRecentDuplicateTelegramOrderMessages();
+    } catch (error) {
+        console.warn('[TG] Could not clean up duplicate order messages:', error.message);
+    }
 
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
