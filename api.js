@@ -4113,9 +4113,9 @@ async function recordOrderTelegramDelivery(orderCode, status, attemptedBy, messa
         `INSERT INTO public.admin_order_telegram_status
             (order_code, status, attempted_by, attempted_at, telegram_message_id, sent_at,
              last_error, retry_kind, attempts, next_retry_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), $4, CASE WHEN $2 = 'sent' THEN NOW() ELSE NULL END,
-                 $5, $6, CASE WHEN $2 = 'failed' THEN 1 ELSE 0 END,
-                 CASE WHEN $2 = 'failed' AND $6 = 'new_order' THEN NOW() + INTERVAL '30 seconds' ELSE NULL END, NOW())
+         VALUES ($1, $2::varchar, $3, NOW(), $4, CASE WHEN $2::varchar = 'sent' THEN NOW() ELSE NULL END,
+                 $5, $6::varchar, CASE WHEN $2::varchar = 'failed' THEN 1 ELSE 0 END,
+                 CASE WHEN $2::varchar = 'failed' AND $6::varchar = 'new_order' THEN NOW() + INTERVAL '30 seconds' ELSE NULL END, NOW())
          ON CONFLICT (order_code) DO UPDATE SET
             status = EXCLUDED.status,
             attempted_by = EXCLUDED.attempted_by,
@@ -7766,7 +7766,7 @@ async function transitionUnifiedOrderStatusTx(client, {
 
     const { rows: updated } = await client.query(
         `UPDATE public.unified_orders
-         SET lifecycle_status = $1,
+         SET lifecycle_status = $1::varchar(32),
              legacy_status = $2,
              paid_amount = $3,
              payment_status = $4,
@@ -7774,9 +7774,9 @@ async function transitionUnifiedOrderStatusTx(client, {
              system_note = COALESCE($6, system_note),
              admin_note = COALESCE($7, admin_note),
              delivery_key = COALESCE($8, delivery_key),
-             paid_at = CASE WHEN $1 = 'PAID' AND paid_at IS NULL THEN NOW() ELSE paid_at END,
-             completed_at = CASE WHEN $1 = 'COMPLETED' AND completed_at IS NULL THEN NOW() ELSE completed_at END,
-             refunded_at = CASE WHEN $1 = 'REFUNDED' AND refunded_at IS NULL THEN NOW() ELSE refunded_at END,
+             paid_at = CASE WHEN $1::varchar(32) = 'PAID' AND paid_at IS NULL THEN NOW() ELSE paid_at END,
+             completed_at = CASE WHEN $1::varchar(32) = 'COMPLETED' AND completed_at IS NULL THEN NOW() ELSE completed_at END,
+             refunded_at = CASE WHEN $1::varchar(32) = 'REFUNDED' AND refunded_at IS NULL THEN NOW() ELSE refunded_at END,
              updated_at = NOW()
          WHERE internal_id = $9
          RETURNING *`,
@@ -12580,7 +12580,7 @@ app.post('/api/admin/blog/posts', requireAdminToken, async (req, res) => {
     try {
         const { rows } = await pool.query(
             `INSERT INTO public.blog_posts (slug, title, excerpt, content_markdown, status, published_at, created_by)
-             VALUES ($1,$2,$3,$4,$5,CASE WHEN $5='published' THEN NOW() ELSE NULL END,$6)
+             VALUES ($1,$2,$3,$4,$5::varchar,CASE WHEN $5::varchar = 'published' THEN NOW() ELSE NULL END,$6)
              RETURNING id, slug, title, excerpt, content_markdown, status,
                        created_by, published_at, created_at, updated_at`,
             [
@@ -13847,8 +13847,8 @@ app.patch('/api/admin/tiktok/orders/:orderId', requireAdminToken, async (req, re
         }
         const { rows: updated } = await client.query(
             `UPDATE public.tiktok_channel_orders
-             SET status = $1, admin_note = $2,
-                 refunded_at = CASE WHEN $1 = 'rejected' THEN NOW() ELSE refunded_at END,
+             SET status = $1::varchar, admin_note = $2,
+                 refunded_at = CASE WHEN $1::varchar = 'rejected' THEN NOW() ELSE refunded_at END,
                  updated_at = NOW()
              WHERE id = $3
              RETURNING id, order_code, channel_id, channel_title, channel_username,
@@ -17863,7 +17863,7 @@ async function handleSePayWebhook(req, res) {
                 ? `Thanh toán ${received < expectedAmount ? 'thiếu' : 'dư'}: cần ${expectedAmount}đ, đã nhận ${received}đ. Đơn cần admin đối soát trước khi xử lý.`
                 : order.note || '';
             await client.query(
-                "UPDATE orders SET status = $1, paid_at = CASE WHEN $1 = 'paid' THEN NOW() ELSE paid_at END, paid_amount = $2, transaction_id = $3, sepay_transaction_id = $3, note = $4 WHERE order_code = $5",
+                "UPDATE orders SET status = $1::varchar, paid_at = CASE WHEN $1::varchar = 'paid' THEN NOW() ELSE paid_at END, paid_amount = $2, transaction_id = $3, sepay_transaction_id = $3, note = $4 WHERE order_code = $5",
                 [status, received, transactionId, note, order.order_code]
             );
             await transitionUnifiedOrderStatusTx(client, {
@@ -21723,9 +21723,9 @@ app.patch('/api/admin/automxh/orders/:orderId', requireAdminToken, async (req, r
         }
         const { rows: updated } = await client.query(
             `UPDATE public.automxh_api_orders
-             SET status = $1, admin_note = $2, reviewed_by = $3,
-                 refunded_at = CASE WHEN $1 = 'rejected' THEN NOW() ELSE refunded_at END,
-                 completed_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE completed_at END,
+             SET status = $1::varchar, admin_note = $2, reviewed_by = $3,
+                 refunded_at = CASE WHEN $1::varchar = 'rejected' THEN NOW() ELSE refunded_at END,
+                 completed_at = CASE WHEN $1::varchar = 'completed' THEN NOW() ELSE completed_at END,
                  updated_at = NOW()
              WHERE id = $4
              RETURNING id, username, amount, status, admin_note, refunded_at,
@@ -22349,9 +22349,9 @@ app.post('/api/user/affiliate/withdrawals', requireSecureBankTransport, requireU
                   bank_details_key_version, bank_details_key_reference, bank_details_key_provider,
                   bank_details_algorithm,
                   reviewed_at, reviewed_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                     CASE WHEN $5 = 'completed' THEN NOW() ELSE NULL END,
-                     CASE WHEN $5 = 'completed' THEN 'system' ELSE NULL END)
+             VALUES ($1, $2, $3, $4, $5::varchar, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                     CASE WHEN $5::varchar = 'completed' THEN NOW() ELSE NULL END,
+                     CASE WHEN $5::varchar = 'completed' THEN 'system' ELSE NULL END)
              RETURNING id, amount, method, status, created_at`,
             [
                 payoutId,
@@ -28405,9 +28405,9 @@ app.patch('/api/admin/forum/threads/:threadId/review', requireAdminToken, async 
         await client.query('BEGIN');
         const { rows } = await client.query(
             `UPDATE public.forum_threads
-             SET status = $1, moderation_note = $2, reviewed_by = $3, reviewed_at = NOW(),
+             SET status = $1::varchar, moderation_note = $2, reviewed_by = $3, reviewed_at = NOW(),
                  is_pinned = COALESCE($5, is_pinned), is_locked = COALESCE($6, is_locked),
-                 deleted_at = CASE WHEN $1 = 'deleted' THEN NOW() ELSE NULL END,
+                 deleted_at = CASE WHEN $1::varchar = 'deleted' THEN NOW() ELSE NULL END,
                  updated_at = NOW(), last_activity_at = NOW()
              WHERE id = $4
              RETURNING id, author_username`,
@@ -28502,9 +28502,9 @@ app.patch('/api/admin/forum/replies/:replyId/review', requireAdminToken, async (
     try {
         await client.query('BEGIN');
         const { rows } = await client.query(
-            `UPDATE public.forum_replies SET status = $1, moderation_note = $2,
+        `UPDATE public.forum_replies SET status = $1::varchar, moderation_note = $2,
                  reviewed_by = $3, reviewed_at = NOW(),
-                 deleted_at = CASE WHEN $1 = 'deleted' THEN NOW() ELSE NULL END,
+                 deleted_at = CASE WHEN $1::varchar = 'deleted' THEN NOW() ELSE NULL END,
                  updated_at = NOW()
              WHERE id = $4 RETURNING id, thread_id, author_username`,
             [status, note || null, req.admin.username, replyId]
