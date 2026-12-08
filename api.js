@@ -14965,12 +14965,15 @@ app.post('/api/admin/dashboard/orders/:orderCode/restore', requireAdminToken, as
 
 app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
     let client;
+    let orderCode = '';
     try {
-        const { pin } = req.body;
-        let { orderCode } = req.body;
-        if (!orderCode || typeof orderCode !== 'string') {
+        const body = req.body || {};
+        const { pin } = body;
+        const submittedOrderCode = body.orderCode;
+        if (typeof submittedOrderCode !== 'string' || !submittedOrderCode.trim() || submittedOrderCode.trim().length > 120) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
+        orderCode = submittedOrderCode.trim();
         if (!verifyPin(pin)) {
             console.warn(`🚫 [ADMIN CONFIRM] Sai PIN từ admin="${req.admin.username}" đơn=${orderCode}`);
             return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
@@ -15126,8 +15129,29 @@ app.post('/api/admin/confirm-order', requireAdminToken, async (req, res) => {
         if (client) {
             try { await client.query('ROLLBACK'); } catch (_) {}
         }
-        console.error('❌ [ADMIN CONFIRM] Error:', err);
-        return res.status(500).json({ success: false, error: 'L\u1ed7i server' });
+        const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+        console.error('[ORDER_CONFIRMATION_FAILED]', JSON.stringify({
+            timestamp: new Date().toISOString(),
+            requestId,
+            endpoint: '/api/admin/confirm-order',
+            method: String(req.method || 'POST').toUpperCase(),
+            orderCode: orderCode || null,
+            adminUsername: req.admin && req.admin.username || null,
+            code: err && err.code || null,
+            name: err && err.name || 'Error',
+            message: String(err && err.message || '').slice(0, 500),
+            stack: String(err && err.stack || '').slice(0, 12000),
+            schema: err && err.schema || null,
+            table: err && err.table || null,
+            column: err && err.column || null,
+            constraint: err && err.constraint || null
+        }));
+        return res.status(500).json({
+            success: false,
+            code: 'ORDER_CONFIRMATION_FAILED',
+            requestId,
+            error: `Không thể xác nhận đơn hàng. Mã yêu cầu: ${requestId}`
+        });
     } finally {
         if (client) client.release();
     }
@@ -16678,8 +16702,9 @@ app.post('/api/admin/telegram/employee-withdrawals/:id/reject', requireAdminToke
 app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
     let client;
     let processingStage = 'request-validation';
+    let orderCode = '';
     try {
-        let orderCode = typeof (req.body && req.body.orderCode) === 'string'
+        orderCode = typeof (req.body && req.body.orderCode) === 'string'
             ? req.body.orderCode.trim()
             : '';
         if (!orderCode || orderCode.length > 120) {
@@ -16881,20 +16906,24 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                     : 'Trạng thái đơn đã thay đổi. Hãy tải lại danh sách đơn trước khi thử lại.'
             });
         }
-        const requestId = String(req.requestId || crypto.randomBytes(6).toString('hex'));
-        console.error('Lỗi tiếp nhận đơn hàng:', {
+        const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+        console.error('[ORDER_PROCESSING_FAILED]', JSON.stringify({
+            timestamp: new Date().toISOString(),
             requestId,
+            endpoint: '/api/admin/processing-order',
+            method: String(req.method || 'POST').toUpperCase(),
             stage: processingStage,
             orderCode: orderCode || null,
             adminUsername: req.admin && req.admin.username || null,
             code: error && error.code || null,
             name: error && error.name || 'Error',
             message: String(error && error.message || '').slice(0, 500),
+            stack: String(error && error.stack || '').slice(0, 12000),
             schema: error && error.schema || null,
             table: error && error.table || null,
             column: error && error.column || null,
             constraint: error && error.constraint || null
-        });
+        }));
         return res.status(500).json({
             success: false,
             code: 'ORDER_PROCESSING_FAILED',
@@ -16909,11 +16938,13 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
     let client;
     let completionStage = 'request-validation';
+    let orderCode = '';
     try {
-        let { orderCode } = req.body || {};
-        if (typeof orderCode !== 'string' || !orderCode.trim()) {
+        const submittedOrderCode = req.body && req.body.orderCode;
+        if (typeof submittedOrderCode !== 'string' || !submittedOrderCode.trim()) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
+        orderCode = submittedOrderCode.trim();
 
         completionStage = 'database-connect';
         client = await pool.connect();
@@ -17080,25 +17111,31 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             return res.status(409).json({
                 success: false,
                 code: err.code || 'ORDER_STATE_CONFLICT',
+                requestId: req.requestId || null,
+                retryable: false,
                 error: err.code === 'ORDER_SYNC_REQUIRED'
                     ? 'Đơn chưa đồng bộ với dữ liệu quản trị.'
                     : 'Trạng thái đơn đã thay đổi; hãy tải lại danh sách trước khi thử lại.'
             });
         }
-        const requestId = String(req.requestId || crypto.randomBytes(6).toString('hex'));
-        console.error('Admin complete order error:', {
+        const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+        console.error('[ORDER_COMPLETION_FAILED]', JSON.stringify({
+            timestamp: new Date().toISOString(),
             requestId,
+            endpoint: '/api/admin/complete-order',
+            method: String(req.method || 'POST').toUpperCase(),
             stage: completionStage,
             orderCode: orderCode || null,
             adminUsername: req.admin && req.admin.username || null,
             code: err && err.code || null,
             name: err && err.name || 'Error',
             message: String(err && err.message || '').slice(0, 500),
+            stack: String(err && err.stack || '').slice(0, 12000),
             schema: err && err.schema || null,
             table: err && err.table || null,
             column: err && err.column || null,
             constraint: err && err.constraint || null
-        });
+        }));
         return res.status(500).json({
             success: false,
             code: 'ORDER_COMPLETION_FAILED',
@@ -17112,7 +17149,12 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
     try {
-        const { pin, orderCode } = req.body;
+        const { pin } = req.body || {};
+        let { orderCode } = req.body || {};
+        if (typeof orderCode !== 'string' || !orderCode.trim() || orderCode.trim().length > 120) {
+            return res.status(400).json({ success: false, error: 'Mã đơn hàng không hợp lệ.' });
+        }
+        orderCode = orderCode.trim();
         if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
 
         const client = await pool.connect();
@@ -17230,17 +17272,42 @@ app.post('/api/admin/reject-order', requireAdminToken, async (req, res) => {
             client.release();
         }
     } catch (err) {
-        console.error('Admin reject order error:', err);
-        res.status(500).json({ success: false, error: 'Có lỗi xảy ra.' });
+        const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+        console.error('[ORDER_REJECTION_FAILED]', JSON.stringify({
+            timestamp: new Date().toISOString(),
+            requestId,
+            endpoint: '/api/admin/reject-order',
+            method: String(req.method || 'POST').toUpperCase(),
+            orderCode: typeof (req.body && req.body.orderCode) === 'string'
+                ? req.body.orderCode.trim().slice(0, 120)
+                : null,
+            adminUsername: req.admin && req.admin.username || null,
+            code: err && err.code || null,
+            name: err && err.name || 'Error',
+            message: String(err && err.message || '').slice(0, 500),
+            stack: String(err && err.stack || '').slice(0, 12000),
+            schema: err && err.schema || null,
+            table: err && err.table || null,
+            column: err && err.column || null,
+            constraint: err && err.constraint || null
+        }));
+        return res.status(500).json({
+            success: false,
+            code: 'ORDER_REJECTION_FAILED',
+            requestId,
+            error: `Không thể từ chối đơn hàng. Mã yêu cầu: ${requestId}`
+        });
     }
 });
 
 app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
+    let orderCode = '';
     try {
-        const { pin } = req.body || {};
-        let { orderCode } = req.body || {};
-        const systemNote = String(req.body && (req.body.systemNote || req.body.note) || '').trim();
-        if (typeof orderCode !== 'string' || !orderCode.trim() || systemNote.length < 5 || systemNote.length > 1000) {
+        const body = req.body || {};
+        const { pin } = body;
+        orderCode = typeof body.orderCode === 'string' ? body.orderCode.trim() : '';
+        const systemNote = String(body.systemNote || body.note || '').trim();
+        if (!orderCode || orderCode.length > 120 || systemNote.length < 5 || systemNote.length > 1000) {
             return res.status(400).json({ success: false, error: 'Cần mã đơn và ghi chú hoàn tiền từ 5 đến 1.000 ký tự.' });
         }
         if (!verifyPin(pin)) return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
@@ -17377,8 +17444,29 @@ app.post('/api/admin/refund-order', requireAdminToken, async (req, res) => {
             client.release();
         }
     } catch (err) {
-        console.error('Admin refund order error:', err);
-        res.status(500).json({ success: false, error: 'Có lỗi xảy ra.' });
+        const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+        console.error('[ORDER_REFUND_FAILED]', JSON.stringify({
+            timestamp: new Date().toISOString(),
+            requestId,
+            endpoint: '/api/admin/refund-order',
+            method: String(req.method || 'POST').toUpperCase(),
+            orderCode: orderCode || null,
+            adminUsername: req.admin && req.admin.username || null,
+            code: err && err.code || null,
+            name: err && err.name || 'Error',
+            message: String(err && err.message || '').slice(0, 500),
+            stack: String(err && err.stack || '').slice(0, 12000),
+            schema: err && err.schema || null,
+            table: err && err.table || null,
+            column: err && err.column || null,
+            constraint: err && err.constraint || null
+        }));
+        return res.status(500).json({
+            success: false,
+            code: 'ORDER_REFUND_FAILED',
+            requestId,
+            error: `Không thể hoàn tiền đơn hàng. Mã yêu cầu: ${requestId}`
+        });
     }
 });
 
