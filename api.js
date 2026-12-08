@@ -6972,6 +6972,16 @@ function validateOrderLifecycleTransition(fromStatus, toStatus) {
     return Boolean(allowed && allowed.has(toStatus));
 }
 
+function resolveUnifiedLifecycleStatus(row) {
+    const storedStatus = String(row && row.lifecycle_status || '').trim().toUpperCase();
+    if (ORDER_LIFECYCLE_STATES.includes(storedStatus)) return storedStatus;
+    return mapLegacyToLifecycleStatus(
+        row && (row.legacy_status || row.status),
+        row && row.paid_amount,
+        row && row.amount
+    );
+}
+
 async function insertAuditLogTx(client, {
     actorType = 'system',
     actorId = 'system',
@@ -7682,11 +7692,12 @@ async function transitionUnifiedOrderStatusTx(client, {
     if (!rows.length) return null;
 
     const current = rows[0];
+    const currentLifecycle = resolveUnifiedLifecycleStatus(current);
     const targetLifecycle = ORDER_LIFECYCLE_STATES.includes(nextLifecycleStatus)
         ? nextLifecycleStatus
         : mapLegacyToLifecycleStatus(nextLegacyStatus);
-    if (!validateOrderLifecycleTransition(current.lifecycle_status, targetLifecycle)) {
-        const error = new Error(`Chuyển trạng thái không hợp lệ: ${current.lifecycle_status} -> ${targetLifecycle}`);
+    if (!validateOrderLifecycleTransition(currentLifecycle, targetLifecycle)) {
+        const error = new Error(`Chuyển trạng thái không hợp lệ: ${currentLifecycle} -> ${targetLifecycle}`);
         error.statusCode = 409;
         throw error;
     }
@@ -7732,14 +7743,14 @@ async function transitionUnifiedOrderStatusTx(client, {
         ]
     );
 
-    if (current.lifecycle_status !== targetLifecycle || current.legacy_status !== resolvedLegacy) {
+    if (currentLifecycle !== targetLifecycle || current.legacy_status !== resolvedLegacy) {
         await client.query(
             `INSERT INTO public.order_status_history
                 (order_internal_id, from_status, to_status, legacy_status, actor_type, actor_id, reason)
              VALUES ($1, $2, $3, $4, $5, $6, $7)`,
             [
                 current.internal_id,
-                current.lifecycle_status,
+                current.lifecycle_status || currentLifecycle,
                 targetLifecycle,
                 resolvedLegacy,
                 actorType,
@@ -7761,7 +7772,7 @@ async function transitionUnifiedOrderStatusTx(client, {
             aggregateId: current.internal_id,
             payload: {
                 orderCode: current.order_code,
-                fromStatus: current.lifecycle_status,
+                fromStatus: currentLifecycle,
                 toStatus: targetLifecycle
             }
         });
@@ -16745,7 +16756,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         }
         processingStage = 'unified-order-lock';
         const { rows: unifiedRows } = await client.query(
-            `SELECT internal_id, lifecycle_status
+            `SELECT internal_id, lifecycle_status, legacy_status, amount, paid_amount
              FROM public.unified_orders
              WHERE internal_id = $1
              FOR UPDATE`,
@@ -16758,6 +16769,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             error.code = 'ORDER_SYNC_REQUIRED';
             throw error;
         }
+        const unifiedLifecycle = resolveUnifiedLifecycleStatus(unifiedState);
 
         const now = new Date().toISOString();
         const isAlreadyProcessing = String(order.status || '').toLowerCase() === 'processing';
@@ -16769,7 +16781,7 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         // Older rows can have a paid legacy order while unified_orders still
         // says PENDING_PAYMENT. Once the paid amount is verified above, repair
         // that safe intermediate state before applying PROCESSING.
-        if (unifiedState.lifecycle_status === 'PENDING_PAYMENT') {
+        if (unifiedLifecycle === 'PENDING_PAYMENT') {
             processingStage = 'payment-state-reconciliation';
             await transitionUnifiedOrderStatusTx(client, {
                 orderCode,
@@ -16784,21 +16796,18 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             });
         }
 
-        let unifiedOrder = null;
-        if (unifiedState.lifecycle_status !== 'PROCESSING') {
-            processingStage = 'unified-processing-transition';
-            unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
-                orderCode,
-                orderInternalId: internalId,
-                nextLifecycleStatus: 'PROCESSING',
-                nextLegacyStatus: 'processing',
-                systemNote: note,
-                actorType: 'admin',
-                actorId: req.admin.username,
-                reason: `Admin ${req.admin.username} tiếp nhận xử lý`
-            });
-        }
-        if (!unifiedOrder && unifiedState.lifecycle_status !== 'PROCESSING') {
+        processingStage = 'unified-processing-transition';
+        const unifiedOrder = await transitionUnifiedOrderStatusTx(client, {
+            orderCode,
+            orderInternalId: internalId,
+            nextLifecycleStatus: 'PROCESSING',
+            nextLegacyStatus: 'processing',
+            systemNote: note,
+            actorType: 'admin',
+            actorId: req.admin.username,
+            reason: `Admin ${req.admin.username} tiếp nhận xử lý`
+        });
+        if (!unifiedOrder) {
             const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
             error.statusCode = 409;
             error.code = 'ORDER_SYNC_REQUIRED';
@@ -16807,8 +16816,8 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
         if (!isAlreadyProcessing) {
             processingStage = 'legacy-processing-transition';
             await client.query(
-                `UPDATE public.orders SET status = 'processing', note = $1 WHERE order_code = $2`,
-                [note, orderCode]
+                `UPDATE public.orders SET status = 'processing' WHERE order_code = $1`,
+                [orderCode]
             );
         }
         processingStage = 'transaction-commit';
@@ -16898,35 +16907,47 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
 
 app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
     let client;
+    let completionStage = 'request-validation';
     try {
         let { orderCode } = req.body || {};
         if (typeof orderCode !== 'string' || !orderCode.trim()) {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
 
+        completionStage = 'database-connect';
         client = await pool.connect();
+        completionStage = 'transaction-begin';
         await client.query('BEGIN');
+        completionStage = 'order-resolution';
         const orderIdentifier = await resolveOrderIdentifier(orderCode, client);
         const displayOrderCode = orderIdentifier.displayOrderCode;
         orderCode = orderIdentifier.technicalOrderCode;
-        const { rows } = await client.query('SELECT * FROM orders WHERE order_code = $1 FOR UPDATE', [orderCode]);
+        completionStage = 'legacy-order-lock';
+        const { rows } = await client.query('SELECT * FROM public.orders WHERE order_code = $1 FOR UPDATE', [orderCode]);
         if (rows.length === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ success: false, error: 'Không tìm thấy đơn hàng' });
         }
-        if (rows[0].status === 'processing' &&
-            (rows[0].assigned_employee || rows[0].assigned_employee_telegram_id != null)) {
+        const order = rows[0];
+        const legacyStatus = String(order.status || '').trim().toLowerCase();
+        if (legacyStatus === 'completed') {
             await client.query('ROLLBACK');
-            const assignedEmployee = rows[0].assigned_employee ||
-                `Telegram ID ${rows[0].assigned_employee_telegram_id}`;
+            return res.json({ success: true, message: `Đơn ${displayOrderCode} đã hoàn thành trước đó.` });
+        }
+        if (legacyStatus === 'processing' &&
+            (order.assigned_employee || order.assigned_employee_telegram_id != null)) {
+            await client.query('ROLLBACK');
+            const assignedEmployee = order.assigned_employee ||
+                `Telegram ID ${order.assigned_employee_telegram_id}`;
             return res.status(409).json({
                 success: false,
+                code: 'ORDER_ASSIGNED_TO_EMPLOYEE',
                 error: `Đơn đã giao cho nhân viên ${assignedEmployee}; chỉ nhân viên đó mới được hoàn tất.`
             });
         }
-        const isOptimizerOrder = ['basic', 'advanced', 'pro'].includes(String(rows[0].plan || '').toLowerCase());
-        const canComplete = rows[0].status === 'processing' ||
-            (!isOptimizerOrder && rows[0].status === 'paid');
+        const isOptimizerOrder = ['basic', 'advanced', 'pro'].includes(String(order.plan || '').toLowerCase());
+        const canComplete = legacyStatus === 'processing' ||
+            (!isOptimizerOrder && legacyStatus === 'paid');
         if (!canComplete) {
             await client.query('ROLLBACK');
             return res.status(400).json({
@@ -16936,32 +16957,104 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
                     : 'Chỉ có thể hoàn tất đơn đã thanh toán hoặc đang xử lý.'
             });
         }
+        if (Number(order.paid_amount || 0) < Number(order.amount || 0)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, code: 'ORDER_NOT_FULLY_PAID', error: 'Đơn chưa được thanh toán đủ.' });
+        }
 
-        const note = (rows[0].note || '') + ` | Admin ${req.admin.username} đã hoàn tất dịch vụ.`;
-        await client.query(
-            `UPDATE orders SET status='completed', note=$1 WHERE order_code=$2`,
-            [note, orderCode]
+        const internalId = orderIdentifier.order && orderIdentifier.order.internal_id;
+        if (!internalId) {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
+        completionStage = 'unified-order-lock';
+        const { rows: unifiedRows } = await client.query(
+            `SELECT internal_id, lifecycle_status, legacy_status, amount, paid_amount
+             FROM public.unified_orders
+             WHERE internal_id = $1
+             FOR UPDATE`,
+            [internalId]
         );
-        await transitionUnifiedOrderStatusTx(client, {
+        const unifiedState = unifiedRows[0];
+        if (!unifiedState) {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
+
+        const adminNote = `${order.note || ''} | Admin ${req.admin.username} đã hoàn tất dịch vụ.`.trim();
+        let unifiedLifecycle = resolveUnifiedLifecycleStatus(unifiedState);
+        if (unifiedLifecycle === 'PENDING_PAYMENT') {
+            completionStage = 'payment-state-reconciliation';
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                orderInternalId: internalId,
+                nextLifecycleStatus: 'PAID',
+                nextLegacyStatus: 'paid',
+                paidAmount: Number(order.paid_amount),
+                paymentStatus: 'paid',
+                actorType: 'system',
+                actorId: 'order-completion-reconciliation',
+                reason: 'Reconciled fully paid legacy order before completion'
+            });
+            unifiedLifecycle = 'PAID';
+        }
+        if (legacyStatus === 'processing' && unifiedLifecycle !== 'PROCESSING') {
+            completionStage = 'processing-state-reconciliation';
+            await transitionUnifiedOrderStatusTx(client, {
+                orderCode,
+                orderInternalId: internalId,
+                nextLifecycleStatus: 'PROCESSING',
+                nextLegacyStatus: 'processing',
+                actorType: 'system',
+                actorId: 'order-completion-reconciliation',
+                reason: 'Reconciled processing legacy order before completion'
+            });
+        }
+
+        completionStage = 'unified-completion-transition';
+        const completedOrder = await transitionUnifiedOrderStatusTx(client, {
             orderCode,
+            orderInternalId: internalId,
             nextLifecycleStatus: 'COMPLETED',
             nextLegacyStatus: 'completed',
-            systemNote: note,
+            systemNote: adminNote,
             actorType: 'admin',
             actorId: req.admin.username,
             reason: `Admin ${req.admin.username} hoàn tất đơn`
         });
-        await client.query('COMMIT');
-        const auditWarning = await recordAdminActivityAfterChange(
-            req.admin.username,
-            getClientIp(req),
-            'order_completed',
-            'order',
-            orderCode,
-            {}
+        if (!completedOrder) {
+            const error = new Error('Đơn hàng chưa được đồng bộ vào sổ đơn hàng chính.');
+            error.statusCode = 409;
+            error.code = 'ORDER_SYNC_REQUIRED';
+            throw error;
+        }
+        completionStage = 'legacy-completion-transition';
+        await client.query(
+            `UPDATE public.orders SET status = 'completed' WHERE order_code = $1`,
+            [orderCode]
         );
+        completionStage = 'transaction-commit';
+        await client.query('COMMIT');
+        let auditWarning = null;
+        try {
+            auditWarning = await recordAdminActivityAfterChange(
+                req.admin.username,
+                getClientIp(req),
+                'order_completed',
+                'order',
+                orderCode,
+                {}
+            );
+        } catch (auditError) {
+            console.error('Không thể ghi audit sau khi hoàn tất đơn:', auditError.message);
+            auditWarning = 'Đơn đã hoàn thành nhưng chưa ghi được nhật ký kiểm toán.';
+        }
 
-        const orderUsername = rows[0].customer_username || rows[0].username;
+        const orderUsername = order.customer_username || order.username;
         if (orderUsername) {
             const completionNotice = `Đơn ${displayOrderCode} đã được admin đánh dấu hoàn thành.`;
             createUserNotification({
@@ -16982,8 +17075,35 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
                 console.error('Không thể rollback hoàn tất đơn admin:', rollbackError.message);
             }
         }
-        console.error('Admin complete order error:', err);
-        return res.status(500).json({ success: false, error: 'Lỗi server' });
+        if (err && Number(err.statusCode) === 409) {
+            return res.status(409).json({
+                success: false,
+                code: err.code || 'ORDER_STATE_CONFLICT',
+                error: err.code === 'ORDER_SYNC_REQUIRED'
+                    ? 'Đơn chưa đồng bộ với dữ liệu quản trị.'
+                    : 'Trạng thái đơn đã thay đổi; hãy tải lại danh sách trước khi thử lại.'
+            });
+        }
+        const requestId = String(req.requestId || crypto.randomBytes(6).toString('hex'));
+        console.error('Admin complete order error:', {
+            requestId,
+            stage: completionStage,
+            orderCode: orderCode || null,
+            adminUsername: req.admin && req.admin.username || null,
+            code: err && err.code || null,
+            name: err && err.name || 'Error',
+            message: String(err && err.message || '').slice(0, 500),
+            schema: err && err.schema || null,
+            table: err && err.table || null,
+            column: err && err.column || null,
+            constraint: err && err.constraint || null
+        });
+        return res.status(500).json({
+            success: false,
+            code: 'ORDER_COMPLETION_FAILED',
+            requestId,
+            error: `Không thể hoàn tất đơn hàng. Mã yêu cầu: ${requestId}`
+        });
     } finally {
         if (client) client.release();
     }
