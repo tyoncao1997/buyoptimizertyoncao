@@ -14672,7 +14672,8 @@ app.get('/api/admin/notifications', requireAdminToken, async (req, res) => {
             `SELECT new_orders.source,
                     COALESCE(unified_order.display_order_code, new_orders.order_code) AS order_code,
                     unified_order.order_type, unified_order.fulfillment_mode,
-                    unified_order.display_order_code, title, customer, amount, status, created_at
+                     unified_order.display_order_code, new_orders.title, new_orders.customer,
+                     new_orders.amount, new_orders.status, new_orders.created_at
              FROM (
                  SELECT 'order'::text AS source, order_code, COALESCE(plan_name, 'Đơn hàng') AS title,
                         COALESCE(customer_name, customer_username, 'Khách hàng') AS customer,
@@ -28423,6 +28424,9 @@ app.use((err, req, res, next) => {
 
     const errorName = String(err && err.name || 'Error');
     const errorCode = String(err && err.code || '');
+    const requestId = String(req.requestId || crypto.randomBytes(16).toString('hex'));
+    req.requestId = requestId;
+    if (!res.headersSent) res.setHeader('X-Request-ID', requestId);
     req.apiErrorName = /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(errorName) ? errorName : 'Error';
     req.apiErrorCode = /^[A-Z0-9_-]{1,64}$/.test(errorCode) ? errorCode : undefined;
 
@@ -28434,6 +28438,22 @@ app.use((err, req, res, next) => {
         'entity.parse.failed', 'entity.too.large', 'charset.unsupported', 'encoding.unsupported'
     ].includes(err.type);
     if (statusCode >= 500 || requestParserError) {
+        console.error('[API_UNHANDLED_ERROR]', JSON.stringify({
+            requestId,
+            method: String(req.method || 'OTHER').slice(0, 10),
+            path: String(req.originalUrl || req.path || '').split('?')[0].slice(0, 240),
+            route: req.route && req.route.path || null,
+            statusCode,
+            name: req.apiErrorName,
+            code: req.apiErrorCode || null,
+            message: String(err && err.message || '').replace(/[\r\n\0]/g, ' ').slice(0, 500),
+            type: err && err.type || null,
+            schema: err && err.schema || null,
+            table: err && err.table || null,
+            column: err && err.column || null,
+            constraint: err && err.constraint || null,
+            stack: String(err && err.stack || '').split('\n').slice(0, 6).join(' | ').slice(0, 1200)
+        }));
         recordSecurityEvent(req, {
             category: requestParserError ? 'invalid_request_body' : 'request_processing_error',
             severity: statusCode >= 500 ? 2 : 1,
@@ -28449,7 +28469,12 @@ app.use((err, req, res, next) => {
         });
     }
     if (statusCode >= 500) {
-        return res.status(statusCode).json({ error: 'Hệ thống đang gặp sự cố, vui lòng thử lại sau.' });
+        return res.status(statusCode).json({
+            success: false,
+            code: req.apiErrorCode || 'INTERNAL_API_ERROR',
+            requestId,
+            error: `Hệ thống đang gặp sự cố, vui lòng thử lại sau. Mã yêu cầu: ${requestId}`
+        });
     }
 
     const safeClientMessage = err && err.type === 'entity.parse.failed'
