@@ -3889,7 +3889,12 @@ const REGISTRATION_AUTH_HEALTH = {
 let registrationOtpStorageInitializationErrorCode = null;
 let registrationOtpEmailDeliveryVerified = false;
 let registrationOtpEmailDeliveryFailureObserved = false;
-const REGISTRATION_ACCOUNT_LIMIT = 5;
+const MAX_SUCCESSFUL_REGISTRATIONS_PER_IP = 5;
+const REGISTRATION_RATE_WINDOW = 24 * 60 * 60 * 1000;
+const IP_REGISTRATION_BAN_DURATION = 7 * 24 * 60 * 60 * 1000;
+const REGISTRATION_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const REGISTRATION_FAILURE_ALERT_THRESHOLD = 20;
+const REGISTRATION_IP_BLOCKED_CODE = 'REGISTRATION_IP_TEMPORARILY_BLOCKED';
 const REGISTRATION_IP_LOCK_MESSAGE = 'IP này đã tạo nhiều tài khoản trong thời gian ngắn. Vui lòng thử lại sau hoặc liên hệ admin.';
 const PASSWORD_RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 
@@ -4545,6 +4550,41 @@ function hashRegistrationIp(ipAddress) {
     const ip = String(ipAddress || '').trim().toLowerCase();
     if (!ip) throw new Error('Không xác định được IP đăng ký.');
     return crypto.createHmac('sha256', JWT_SECRET).update(ip, 'utf8').digest('hex');
+}
+
+function registrationIpEncryptionKey() {
+    return crypto.createHash('sha256')
+        .update(`registration-ip-admin-view\0${JWT_SECRET}`, 'utf8')
+        .digest();
+}
+
+function encryptRegistrationIp(ipAddress) {
+    const ip = normalizeAdminIp(ipAddress);
+    if (!ip) throw new Error('Registration IP is invalid.');
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', registrationIpEncryptionKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(ip, 'utf8'), cipher.final()]);
+    return `v1:${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptRegistrationIp(value) {
+    try {
+        const match = /^v1:([a-f0-9]{24}):([a-f0-9]{32}):([a-f0-9]+)$/i.exec(String(value || ''));
+        if (!match || match[3].length % 2 !== 0) return null;
+        const decipher = crypto.createDecipheriv(
+            'aes-256-gcm',
+            registrationIpEncryptionKey(),
+            Buffer.from(match[1], 'hex')
+        );
+        decipher.setAuthTag(Buffer.from(match[2], 'hex'));
+        const ip = Buffer.concat([
+            decipher.update(Buffer.from(match[3], 'hex')),
+            decipher.final()
+        ]).toString('utf8');
+        return normalizeAdminIp(ip);
+    } catch (_) {
+        return null;
+    }
 }
 
 function hashLogIdentifier(value) {
@@ -6046,46 +6086,236 @@ async function initializeRegistrationAuthService() {
     return REGISTRATION_AUTH_HEALTH;
 }
 
+async function writeRegistrationIpEvent(queryable, {
+    ipHash,
+    ipCiphertext = null,
+    eventType,
+    reason,
+    actorType = 'system',
+    actorId = 'registration-policy',
+    metadata = {}
+}) {
+    await queryable.query(
+        `INSERT INTO public.registration_ip_ban_events
+            (ip_hash, ip_ciphertext, event_type, reason, actor_type, actor_id, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [ipHash, ipCiphertext, eventType, String(reason || '').slice(0, 240),
+            actorType, String(actorId || '').slice(0, 120), JSON.stringify(metadata || {})]
+    );
+}
+
+async function expireRegistrationIpLocks() {
+    if (!pool) return 0;
+    const { rowCount } = await pool.query(`
+        WITH expired AS (
+            UPDATE public.registration_ip_limits
+            SET lock_status = 'EXPIRED', updated_at = NOW()
+            WHERE lock_status = 'ACTIVE' AND blocked_until <= NOW()
+            RETURNING ip_hash, ip_ciphertext, lock_reason, locked_at, blocked_until
+        )
+        INSERT INTO public.registration_ip_ban_events
+            (ip_hash, ip_ciphertext, event_type, reason, actor_type, actor_id, metadata)
+        SELECT ip_hash, ip_ciphertext, 'AUTO_UNLOCKED',
+               'Registration lock expired after seven days.', 'system',
+               'registration-policy',
+               jsonb_build_object('lockedAt', locked_at, 'scheduledEndAt', blocked_until)
+        FROM expired
+    `);
+    return rowCount;
+}
+
+let registrationIpExpiryTimer = null;
+
 async function initRegistrationIpLimits() {
     if (!pool) return;
     try {
         await pool.query(`
-            CREATE TABLE IF NOT EXISTS registration_ip_limits (
+            CREATE TABLE IF NOT EXISTS public.registration_ip_limits (
                 ip_hash VARCHAR(64) PRIMARY KEY,
                 registration_date DATE NOT NULL DEFAULT CURRENT_DATE,
                 daily_registrations SMALLINT NOT NULL DEFAULT 0,
                 locked_at TIMESTAMPTZ,
                 successful_registrations SMALLINT NOT NULL DEFAULT 0,
                 registration_window_started_at TIMESTAMPTZ,
-                blocked_until TIMESTAMPTZ
+                blocked_until TIMESTAMPTZ,
+                ip_ciphertext TEXT,
+                lock_reason VARCHAR(240),
+                lock_status VARCHAR(16) NOT NULL DEFAULT 'UNLOCKED',
+                quota_reset_at TIMESTAMPTZ NOT NULL DEFAULT TIMESTAMPTZ 'epoch',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         `);
         await pool.query(`
-            ALTER TABLE registration_ip_limits
+            ALTER TABLE public.registration_ip_limits
                 ADD COLUMN IF NOT EXISTS successful_registrations SMALLINT NOT NULL DEFAULT 0,
                 ADD COLUMN IF NOT EXISTS registration_window_started_at TIMESTAMPTZ,
-                ADD COLUMN IF NOT EXISTS blocked_until TIMESTAMPTZ
+                ADD COLUMN IF NOT EXISTS blocked_until TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS ip_ciphertext TEXT,
+                ADD COLUMN IF NOT EXISTS lock_reason VARCHAR(240),
+                ADD COLUMN IF NOT EXISTS lock_status VARCHAR(16) NOT NULL DEFAULT 'UNLOCKED',
+                ADD COLUMN IF NOT EXISTS quota_reset_at TIMESTAMPTZ NOT NULL DEFAULT TIMESTAMPTZ 'epoch',
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         `);
         await pool.query(`
-            UPDATE registration_ip_limits
+            CREATE TABLE IF NOT EXISTS public.registration_ip_success_events (
+                id BIGSERIAL PRIMARY KEY,
+                ip_hash VARCHAR(64) NOT NULL,
+                registration_id_hash VARCHAR(64) NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK (ip_hash ~ '^[a-f0-9]{64}$'),
+                CHECK (registration_id_hash ~ '^[a-f0-9]{64}$')
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS registration_ip_success_events_window_idx
+            ON public.registration_ip_success_events (ip_hash, created_at DESC)
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.registration_ip_ban_events (
+                id BIGSERIAL PRIMARY KEY,
+                ip_hash VARCHAR(64) NOT NULL,
+                ip_ciphertext TEXT,
+                event_type VARCHAR(32) NOT NULL CHECK (event_type IN
+                    ('LOCKED', 'AUTO_UNLOCKED', 'ADMIN_UNLOCKED', 'POLICY_MIGRATION_UNLOCKED',
+                     'WHITELISTED', 'WHITELIST_REMOVED')),
+                reason VARCHAR(240) NOT NULL DEFAULT '',
+                actor_type VARCHAR(32) NOT NULL DEFAULT 'system',
+                actor_id VARCHAR(120) NOT NULL DEFAULT 'registration-policy',
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK (ip_hash ~ '^[a-f0-9]{64}$')
+            )
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS registration_ip_ban_events_history_idx
+            ON public.registration_ip_ban_events (ip_hash, created_at DESC)
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.registration_ip_whitelist (
+                ip_hash VARCHAR(64) PRIMARY KEY,
+                ip_ciphertext TEXT NOT NULL,
+                reason VARCHAR(500) NOT NULL DEFAULT '',
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                added_by VARCHAR(120) NOT NULL,
+                added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                removed_by VARCHAR(120),
+                removed_at TIMESTAMPTZ,
+                CHECK (ip_hash ~ '^[a-f0-9]{64}$')
+            )
+        `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.registration_ip_failure_windows (
+                ip_hash VARCHAR(64) PRIMARY KEY,
+                window_started_at TIMESTAMPTZ NOT NULL,
+                failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK (ip_hash ~ '^[a-f0-9]{64}$')
+            )
+        `);
+        await pool.query(`
+            UPDATE public.registration_ip_limits
             SET blocked_until = locked_at + INTERVAL '7 days'
             WHERE locked_at IS NOT NULL AND blocked_until IS NULL
         `);
         await pool.query(`
-            UPDATE registration_ip_limits
+            UPDATE public.registration_ip_limits
             SET successful_registrations = LEAST(daily_registrations, $1),
                 registration_window_started_at = NOW()
             WHERE successful_registrations = 0
               AND registration_window_started_at IS NULL
               AND registration_date = CURRENT_DATE
               AND daily_registrations > 0
-        `, [REGISTRATION_ACCOUNT_LIMIT - 1]);
+        `, [MAX_SUCCESSFUL_REGISTRATIONS_PER_IP - 1]);
         await pool.query(`
-            DELETE FROM registration_ip_limits
-            WHERE (blocked_until IS NULL OR blocked_until <= NOW())
-              AND COALESCE(registration_window_started_at, registration_date::timestamptz)
-                    < NOW() - INTERVAL '7 days'
+            WITH legacy_candidates AS MATERIALIZED (
+                SELECT ip_hash, ip_ciphertext,
+                       successful_registrations AS previous_successful_registrations,
+                       locked_at, blocked_until AS previous_blocked_until
+                FROM public.registration_ip_limits
+                WHERE lock_status = 'UNLOCKED'
+                  AND locked_at IS NOT NULL
+                  AND blocked_until > NOW()
+                  AND lock_reason IS NULL
+                  AND successful_registrations >= $1
+                  AND daily_registrations < $1
+                FOR UPDATE
+            ), reset_legacy_locks AS (
+                UPDATE public.registration_ip_limits limits
+                SET lock_status = 'UNLOCKED',
+                    quota_reset_at = NOW(),
+                    successful_registrations = 0,
+                    registration_window_started_at = NULL,
+                    lock_reason = 'Legacy lock reset during registration policy migration',
+                    updated_at = NOW()
+                FROM legacy_candidates candidates
+                WHERE limits.ip_hash = candidates.ip_hash
+                RETURNING limits.ip_hash, limits.ip_ciphertext
+            )
+            INSERT INTO public.registration_ip_ban_events
+                (ip_hash, ip_ciphertext, event_type, reason, actor_type, actor_id, metadata)
+            SELECT reset_legacy_locks.ip_hash, reset_legacy_locks.ip_ciphertext, 'POLICY_MIGRATION_UNLOCKED',
+                   'Previous policy locked after four successful accounts; lock cleared to apply the five-account threshold.',
+                   'system', 'registration-policy-migration',
+                   jsonb_build_object('lockedAt', candidates.locked_at,
+                                      'previousSuccessfulRegistrations', candidates.previous_successful_registrations,
+                                      'previousBlockedUntil', candidates.previous_blocked_until,
+                                      'migration', 'strict-ip-registration-lock-v2')
+            FROM reset_legacy_locks
+            JOIN legacy_candidates candidates USING (ip_hash)
+        `, [MAX_SUCCESSFUL_REGISTRATIONS_PER_IP]);
+        await pool.query(`
+            UPDATE public.registration_ip_limits
+            SET lock_status = CASE WHEN blocked_until > NOW() THEN 'ACTIVE'
+                                   WHEN blocked_until IS NOT NULL THEN 'EXPIRED'
+                                   ELSE 'UNLOCKED' END,
+                updated_at = NOW()
+            WHERE lock_status NOT IN ('ACTIVE', 'EXPIRED', 'UNLOCKED')
+               OR (lock_status = 'UNLOCKED' AND locked_at IS NOT NULL AND blocked_until > NOW()
+                   AND lock_reason IS NULL)
+               OR (blocked_until IS NOT NULL AND blocked_until <= NOW() AND lock_status = 'ACTIVE')
         `);
+
+        // Preserve legacy successful counts for one full policy window during the schema upgrade.
+        const { rows: legacyRows } = await pool.query(`
+            SELECT limits.ip_hash, LEAST(limits.successful_registrations, $1)::INTEGER AS count
+            FROM public.registration_ip_limits limits
+            WHERE limits.successful_registrations > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.registration_ip_success_events events
+                  WHERE events.ip_hash = limits.ip_hash
+              )
+        `, [MAX_SUCCESSFUL_REGISTRATIONS_PER_IP]);
+        for (const legacyRow of legacyRows) {
+            const count = Math.max(0, Number(legacyRow.count) || 0);
+            for (let index = 1; index <= count; index += 1) {
+                const registrationIdHash = crypto.createHmac('sha256', JWT_SECRET)
+                    .update(`legacy-registration\0${legacyRow.ip_hash}\0${index}`, 'utf8')
+                    .digest('hex');
+                await pool.query(
+                    `INSERT INTO public.registration_ip_success_events
+                        (ip_hash, registration_id_hash, created_at)
+                     VALUES ($1, $2, NOW()) ON CONFLICT (registration_id_hash) DO NOTHING`,
+                    [legacyRow.ip_hash, registrationIdHash]
+                );
+            }
+        }
+        await pool.query(`
+            DELETE FROM public.registration_ip_success_events
+            WHERE created_at < NOW() - INTERVAL '30 days'
+        `);
+        await pool.query(`
+            DELETE FROM public.registration_ip_failure_windows
+            WHERE updated_at < NOW() - INTERVAL '1 day'
+        `);
+        await expireRegistrationIpLocks();
+        if (!registrationIpExpiryTimer) {
+            registrationIpExpiryTimer = setInterval(() => {
+                expireRegistrationIpLocks().catch(error => {
+                    console.error('[AUTH] registration_ip_auto_unlock_failed code=' + (error.code || error.name || 'UNKNOWN'));
+                });
+            }, 60 * 1000);
+            registrationIpExpiryTimer.unref?.();
+        }
         if (TRUSTED_PROXY_CIDRS.length === 0) {
             console.warn('⚠️ Chưa cấu hình TRUSTED_PROXY_CIDRS/CLOUDFLARE_IP_CIDRS — bỏ qua mọi forwarded IP header.');
         }
@@ -10017,23 +10247,282 @@ const registrationOtpLimiter = rateLimit({
     legacyHeaders: false,
     message: {
         success: false,
-        code: 'REGISTRATION_IP_LIMIT',
-        error: REGISTRATION_IP_LOCK_MESSAGE
+        code: 'REGISTRATION_OTP_REQUEST_LIMIT',
+        error: 'Quá nhiều yêu cầu đăng ký hoặc gửi lại OTP. Vui lòng thử lại sau.'
     }
 });
+
+function createRegistrationIpBlockedError() {
+    const error = new Error(REGISTRATION_IP_LOCK_MESSAGE);
+    error.code = REGISTRATION_IP_BLOCKED_CODE;
+    return error;
+}
+
+function isRegistrationIpBlockedError(error) {
+    return Boolean(error && error.code === REGISTRATION_IP_BLOCKED_CODE);
+}
+
+function sendRegistrationIpBlocked(res) {
+    return res.status(403).json({
+        success: false,
+        code: REGISTRATION_IP_BLOCKED_CODE,
+        error: REGISTRATION_IP_LOCK_MESSAGE
+    });
+}
+
+async function countRecentIpRegistrations(queryable, ipHash, quotaResetAt) {
+    const { rows } = await queryable.query(
+        `SELECT COUNT(*)::INTEGER AS successful_registrations, MIN(created_at) AS window_started_at
+         FROM public.registration_ip_success_events
+         WHERE ip_hash = $1
+           AND created_at >= GREATEST(
+               NOW() - ($2::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+               COALESCE($3::TIMESTAMPTZ, '-infinity'::TIMESTAMPTZ)
+           )`,
+        [ipHash, REGISTRATION_RATE_WINDOW, quotaResetAt || null]
+    );
+    return {
+        count: Math.max(0, Number(rows[0]?.successful_registrations) || 0),
+        windowStartedAt: rows[0]?.window_started_at || null
+    };
+}
+
+async function prepareRegistrationIpForNewAccount(queryable, req) {
+    const ipAddress = normalizeAdminIp(getClientIp(req));
+    if (!ipAddress) {
+        const error = new Error('Registration IP could not be determined.');
+        error.code = 'REGISTRATION_IP_UNAVAILABLE';
+        throw error;
+    }
+    const ipHash = hashRegistrationIp(ipAddress);
+    const ipCiphertext = encryptRegistrationIp(ipAddress);
+    await queryable.query(
+        `INSERT INTO public.registration_ip_limits AS current_ip_limit
+            (ip_hash, registration_date, daily_registrations, successful_registrations,
+             registration_window_started_at, ip_ciphertext, updated_at)
+         VALUES ($1, CURRENT_DATE, 0, 0, NULL, $2, NOW())
+         ON CONFLICT (ip_hash) DO UPDATE
+             SET ip_ciphertext = COALESCE(current_ip_limit.ip_ciphertext, EXCLUDED.ip_ciphertext),
+                 updated_at = NOW()`,
+        [ipHash, ipCiphertext]
+    );
+    const { rows } = await queryable.query(
+        `SELECT ip_hash, ip_ciphertext, lock_status, locked_at, blocked_until,
+                (blocked_until > NOW()) AS ban_active,
+                (blocked_until <= NOW()) AS ban_expired,
+                lock_reason, quota_reset_at
+         FROM public.registration_ip_limits
+         WHERE ip_hash = $1
+         FOR UPDATE`,
+        [ipHash]
+    );
+    const state = rows[0];
+    if (!state) throw new Error('Registration IP quota state is unavailable.');
+
+    if (state.lock_status === 'ACTIVE' && state.ban_expired) {
+        const expired = await queryable.query(
+            `UPDATE public.registration_ip_limits
+             SET lock_status = 'EXPIRED', updated_at = NOW()
+             WHERE ip_hash = $1 AND lock_status = 'ACTIVE' AND blocked_until <= NOW()
+             RETURNING ip_hash, ip_ciphertext, locked_at, blocked_until`,
+            [ipHash]
+        );
+        if (expired.rowCount) {
+            await writeRegistrationIpEvent(queryable, {
+                ipHash,
+                ipCiphertext: expired.rows[0].ip_ciphertext,
+                eventType: 'AUTO_UNLOCKED',
+                reason: 'Registration lock expired after seven days.',
+                metadata: {
+                    lockedAt: expired.rows[0].locked_at,
+                    scheduledEndAt: expired.rows[0].blocked_until
+                }
+            });
+        }
+    }
+
+    const whitelistResult = await queryable.query(
+        `SELECT 1 FROM public.registration_ip_whitelist
+         WHERE ip_hash = $1 AND active = TRUE
+         FOR SHARE`,
+        [ipHash]
+    );
+    const whitelisted = whitelistResult.rowCount > 0;
+    const { rows: currentRows } = await queryable.query(
+        `SELECT lock_status, blocked_until, (blocked_until > NOW()) AS ban_active,
+                quota_reset_at, ip_ciphertext
+         FROM public.registration_ip_limits WHERE ip_hash = $1`,
+        [ipHash]
+    );
+    const current = currentRows[0];
+    if (!whitelisted && current.lock_status === 'ACTIVE' &&
+        current.ban_active) {
+        return { ipHash, ipAddress, ipCiphertext: current.ip_ciphertext, whitelisted, blocked: true };
+    }
+
+    const counts = await countRecentIpRegistrations(queryable, ipHash, current.quota_reset_at);
+    if (counts.count >= MAX_SUCCESSFUL_REGISTRATIONS_PER_IP && !whitelisted) {
+        const lockResult = await queryable.query(
+            `UPDATE public.registration_ip_limits
+             SET locked_at = NOW(),
+                 blocked_until = NOW() + ($2::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+                 lock_reason = 'Successful account registration quota reached',
+                 lock_status = 'ACTIVE',
+                 successful_registrations = $3,
+                 registration_window_started_at = $4,
+                 updated_at = NOW()
+             WHERE ip_hash = $1
+             RETURNING ip_ciphertext, locked_at, blocked_until`,
+            [ipHash, IP_REGISTRATION_BAN_DURATION, counts.count, counts.windowStartedAt]
+        );
+        if (lockResult.rowCount) {
+            await writeRegistrationIpEvent(queryable, {
+                ipHash,
+                ipCiphertext: lockResult.rows[0].ip_ciphertext,
+                eventType: 'LOCKED',
+                reason: 'Successful account registration quota reached.',
+                metadata: {
+                    successfulRegistrations: counts.count,
+                    windowMs: REGISTRATION_RATE_WINDOW,
+                    lockedAt: lockResult.rows[0].locked_at,
+                    blockedUntil: lockResult.rows[0].blocked_until
+                }
+            });
+        }
+        return {
+            ipHash,
+            ipAddress,
+            ipCiphertext: current.ip_ciphertext,
+            whitelisted,
+            blocked: true,
+            newlyLocked: lockResult.rowCount > 0
+        };
+    }
+
+    await queryable.query(
+        `UPDATE public.registration_ip_limits
+         SET successful_registrations = $2,
+             registration_window_started_at = $3,
+             updated_at = NOW()
+         WHERE ip_hash = $1`,
+        [ipHash, counts.count, counts.windowStartedAt]
+    );
+    return { ipHash, ipAddress, ipCiphertext: current.ip_ciphertext, whitelisted, blocked: false };
+}
+
+async function recordSuccessfulIpRegistration(queryable, registrationIp, registrationIdentity) {
+    const registrationIdHash = crypto.createHmac('sha256', JWT_SECRET)
+        .update(String(registrationIdentity || '').trim().toLowerCase(), 'utf8')
+        .digest('hex');
+    const eventInsert = await queryable.query(
+        `INSERT INTO public.registration_ip_success_events (ip_hash, registration_id_hash, created_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (registration_id_hash) DO NOTHING
+         RETURNING id`,
+        [registrationIp.ipHash, registrationIdHash]
+    );
+    if (!eventInsert.rowCount) {
+        throw new Error('Registration success was already counted for this account.');
+    }
+
+    const { rows: stateRows } = await queryable.query(
+        `SELECT quota_reset_at FROM public.registration_ip_limits
+         WHERE ip_hash = $1 FOR UPDATE`,
+        [registrationIp.ipHash]
+    );
+    if (!stateRows.length) throw new Error('Registration IP quota state disappeared.');
+    const counts = await countRecentIpRegistrations(queryable, registrationIp.ipHash, stateRows[0].quota_reset_at);
+    const willLock = counts.count >= MAX_SUCCESSFUL_REGISTRATIONS_PER_IP && !registrationIp.whitelisted;
+    const { rows: updatedRows } = await queryable.query(
+        `UPDATE public.registration_ip_limits
+         SET successful_registrations = $2,
+             registration_window_started_at = $3,
+             daily_registrations = CASE WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1 ELSE 1 END,
+             registration_date = CURRENT_DATE,
+             locked_at = CASE WHEN $4 THEN NOW() ELSE locked_at END,
+             blocked_until = CASE WHEN $4
+                 THEN NOW() + ($5::DOUBLE PRECISION * INTERVAL '1 millisecond')
+                 ELSE blocked_until END,
+             lock_reason = CASE WHEN $4 THEN 'Successful account registration quota reached' ELSE lock_reason END,
+             lock_status = CASE WHEN $4 THEN 'ACTIVE' ELSE lock_status END,
+             updated_at = NOW()
+         WHERE ip_hash = $1
+         RETURNING ip_ciphertext, locked_at, blocked_until`,
+        [registrationIp.ipHash, counts.count, counts.windowStartedAt, willLock, IP_REGISTRATION_BAN_DURATION]
+    );
+    if (!updatedRows.length) throw new Error('Registration IP quota state disappeared.');
+    if (willLock) {
+        await writeRegistrationIpEvent(queryable, {
+            ipHash: registrationIp.ipHash,
+            ipCiphertext: updatedRows[0].ip_ciphertext || registrationIp.ipCiphertext,
+            eventType: 'LOCKED',
+            reason: 'Successful account registration quota reached.',
+            metadata: {
+                successfulRegistrations: counts.count,
+                windowMs: REGISTRATION_RATE_WINDOW,
+                lockedAt: updatedRows[0].locked_at,
+                blockedUntil: updatedRows[0].blocked_until
+            }
+        });
+    }
+    return { counted: true, locked: willLock, successfulRegistrations: counts.count };
+}
+
+function trackRegistrationFailureRequests(req, res, next) {
+    res.on('finish', () => {
+        if (res.statusCode < 400 || !pool) return;
+        const ipAddress = normalizeAdminIp(getClientIp(req));
+        if (!ipAddress) return;
+        const ipHash = hashRegistrationIp(ipAddress);
+        pool.query(
+            `INSERT INTO public.registration_ip_failure_windows AS current_window
+                (ip_hash, window_started_at, failure_count, updated_at)
+             VALUES ($1, NOW(), 1, NOW())
+             ON CONFLICT (ip_hash) DO UPDATE
+                SET window_started_at = CASE
+                        WHEN current_window.window_started_at <= NOW() - ($2::DOUBLE PRECISION * INTERVAL '1 millisecond')
+                        THEN NOW() ELSE current_window.window_started_at END,
+                    failure_count = CASE
+                        WHEN current_window.window_started_at <= NOW() - ($2::DOUBLE PRECISION * INTERVAL '1 millisecond')
+                        THEN 1 ELSE current_window.failure_count + 1 END,
+                    updated_at = NOW()
+             RETURNING failure_count`,
+            [ipHash, REGISTRATION_FAILURE_WINDOW_MS]
+        ).then(({ rows }) => {
+            const failureCount = Number(rows[0]?.failure_count) || 0;
+            if (failureCount === REGISTRATION_FAILURE_ALERT_THRESHOLD) {
+                recordSecurityEvent(req, {
+                    category: 'registration_failure_burst',
+                    severity: 2,
+                    reason: 'A source IP produced many failed registration-related requests.',
+                    evidence: { failureCount, windowMs: REGISTRATION_FAILURE_WINDOW_MS },
+                    recommendedAction: 'Review the registration failure counter and decide whether manual mitigation is appropriate.',
+                    responseStatus: res.statusCode
+                });
+            }
+        }).catch(error => {
+            console.error('[AUTH] registration_failure_counter_failed code=' + (error.code || error.name || 'UNKNOWN'));
+        });
+    });
+    return next();
+}
+
 async function checkRegistrationIpLock(req, res, next) {
     try {
         const ipHash = hashRegistrationIp(getClientIp(req));
         const { rowCount } = await pool.query(
-            'SELECT 1 FROM registration_ip_limits WHERE ip_hash = $1 AND blocked_until > NOW()',
+            `SELECT 1 FROM public.registration_ip_limits limits
+             WHERE limits.ip_hash = $1
+               AND limits.lock_status = 'ACTIVE'
+               AND limits.blocked_until > NOW()
+               AND NOT EXISTS (
+                   SELECT 1 FROM public.registration_ip_whitelist whitelist
+                   WHERE whitelist.ip_hash = limits.ip_hash AND whitelist.active = TRUE
+               )`,
             [ipHash]
         );
         if (rowCount > 0) {
-            return res.status(403).json({
-                success: false,
-                code: 'REGISTRATION_IP_LOCKED',
-                error: REGISTRATION_IP_LOCK_MESSAGE
-            });
+            return sendRegistrationIpBlocked(res);
         }
         return next();
     } catch (error) {
@@ -17958,16 +18447,94 @@ app.get('/api/admin/dashboard/activity-logs', requireAdminToken, async (req, res
 
 app.get('/api/admin/security/ips', requireAdminToken, async (req, res) => {
     try {
+        await expireRegistrationIpLocks();
         const { rows } = await pool.query(`
             SELECT ip_address, reason, blocked_by, blocked_at
             FROM public.admin_ip_blocks
             WHERE active = TRUE
             ORDER BY blocked_at DESC, ip_address ASC
         `);
+        const [registrationRows, whitelistRows, historyRows, failureResult] = await Promise.all([
+            pool.query(`
+                SELECT limits.ip_hash, limits.ip_ciphertext, limits.successful_registrations,
+                       limits.registration_window_started_at, limits.locked_at, limits.blocked_until,
+                       limits.lock_reason, limits.lock_status, limits.quota_reset_at,
+                       EXISTS (SELECT 1 FROM public.registration_ip_whitelist whitelist
+                               WHERE whitelist.ip_hash = limits.ip_hash AND whitelist.active = TRUE) AS whitelisted,
+                       (SELECT COUNT(*)::INTEGER
+                        FROM public.registration_ip_success_events events
+                        WHERE events.ip_hash = limits.ip_hash
+                          AND events.created_at >= GREATEST(
+                              NOW() - ($1::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+                              limits.quota_reset_at
+                          )) AS current_success_count
+                FROM public.registration_ip_limits limits
+                WHERE limits.locked_at IS NOT NULL
+                ORDER BY limits.locked_at DESC
+                LIMIT 200
+            `, [REGISTRATION_RATE_WINDOW]),
+            pool.query(`
+                SELECT ip_hash, ip_ciphertext, reason, added_by, added_at
+                FROM public.registration_ip_whitelist
+                WHERE active = TRUE
+                ORDER BY added_at DESC
+                LIMIT 200
+            `),
+            pool.query(`
+                SELECT ip_hash, ip_ciphertext, event_type, reason, actor_type, actor_id,
+                       metadata, created_at
+                FROM public.registration_ip_ban_events
+                ORDER BY created_at DESC, id DESC
+                LIMIT 100
+            `),
+            pool.query(`
+                SELECT COALESCE(SUM(failure_count), 0)::INTEGER AS failure_count,
+                       COUNT(*) FILTER (WHERE failure_count >= $1)::INTEGER AS flagged_ip_count
+                FROM public.registration_ip_failure_windows
+                WHERE window_started_at > NOW() - ($2::DOUBLE PRECISION * INTERVAL '1 millisecond')
+            `, [REGISTRATION_FAILURE_ALERT_THRESHOLD, REGISTRATION_FAILURE_WINDOW_MS])
+        ]);
+        const registrationBlocks = registrationRows.rows.map(row => ({
+            ipAddress: decryptRegistrationIp(row.ip_ciphertext) || `HMAC:${String(row.ip_hash).slice(0, 12)}`,
+            ipAddressAvailable: Boolean(decryptRegistrationIp(row.ip_ciphertext)),
+            ipHash: row.ip_hash,
+            status: row.lock_status,
+            successfulRegistrations: Number(row.current_success_count) || 0,
+            windowStartedAt: row.registration_window_started_at,
+            lockedAt: row.locked_at,
+            blockedUntil: row.blocked_until,
+            reason: row.lock_reason || '',
+            whitelisted: row.whitelisted === true,
+            active: row.lock_status === 'ACTIVE' && row.whitelisted !== true
+        }));
+        const registrationWhitelist = whitelistRows.rows.map(row => ({
+            ipAddress: decryptRegistrationIp(row.ip_ciphertext) || `HMAC:${String(row.ip_hash).slice(0, 12)}`,
+            ipAddressAvailable: Boolean(decryptRegistrationIp(row.ip_ciphertext)),
+            reason: row.reason,
+            addedBy: row.added_by,
+            addedAt: row.added_at
+        }));
+        const registrationHistory = historyRows.rows.map(row => ({
+            ipAddress: decryptRegistrationIp(row.ip_ciphertext) || `HMAC:${String(row.ip_hash).slice(0, 12)}`,
+            eventType: row.event_type,
+            reason: row.reason,
+            actorType: row.actor_type,
+            actorId: row.actor_id,
+            metadata: row.metadata,
+            createdAt: row.created_at
+        }));
         return res.json({
             success: true,
             firewallActive: true,
             blockedCount: rows.length,
+            registrationBlockedCount: registrationBlocks.filter(row => row.active).length,
+            registrationBlocks,
+            registrationWhitelist,
+            registrationHistory,
+            registrationFailureSummary: {
+                failureCount: Number(failureResult.rows[0]?.failure_count) || 0,
+                flaggedIpCount: Number(failureResult.rows[0]?.flagged_ip_count) || 0
+            },
             blockedIps: rows.map(row => ({
                 ipAddress: row.ip_address,
                 reason: row.reason,
@@ -17978,6 +18545,189 @@ app.get('/api/admin/security/ips', requireAdminToken, async (req, res) => {
     } catch (error) {
         console.error('Lỗi tải danh sách IP chặn:', error.message);
         return res.status(500).json({ success: false, error: 'Không thể tải trạng thái bảo mật IP.' });
+    }
+});
+
+app.post('/api/admin/security/registration-ips/unlock', requireAdminToken, async (req, res) => {
+    const ipAddress = normalizeAdminIp(req.body && req.body.ipAddress);
+    const suppliedIpHash = typeof req.body?.ipHash === 'string' && /^[a-f0-9]{64}$/.test(req.body.ipHash)
+        ? req.body.ipHash
+        : null;
+    if (!verifyPin(req.body && req.body.pin)) {
+        return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    }
+    if (!ipAddress && !suppliedIpHash) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
+
+    const ipHash = ipAddress ? hashRegistrationIp(ipAddress) : suppliedIpHash;
+    const ipCiphertext = ipAddress ? encryptRegistrationIp(ipAddress) : null;
+    await expireRegistrationIpLocks();
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `SELECT lock_status, locked_at, blocked_until, (blocked_until > NOW()) AS ban_active,
+                    lock_reason, ip_ciphertext
+             FROM public.registration_ip_limits WHERE ip_hash = $1 FOR UPDATE`,
+            [ipHash]
+        );
+        const current = rows[0];
+        if (!current || current.lock_status !== 'ACTIVE' ||
+            current.ban_active !== true) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'IP này hiện không bị khóa đăng ký.' });
+        }
+        await client.query(
+            `UPDATE public.registration_ip_limits
+             SET lock_status = 'UNLOCKED', blocked_until = NOW(), quota_reset_at = NOW(),
+                 successful_registrations = 0, registration_window_started_at = NULL,
+                 ip_ciphertext = COALESCE(ip_ciphertext, $2), updated_at = NOW()
+             WHERE ip_hash = $1`,
+            [ipHash, ipCiphertext]
+        );
+        await writeRegistrationIpEvent(client, {
+            ipHash,
+            ipCiphertext: current.ip_ciphertext || ipCiphertext,
+            eventType: 'ADMIN_UNLOCKED',
+            reason: 'Registration IP lock manually lifted by an administrator.',
+            actorType: 'admin',
+            actorId: req.admin.username,
+            metadata: {
+                previousReason: current.lock_reason || '',
+                lockedAt: current.locked_at,
+                scheduledEndAt: current.blocked_until
+            }
+        });
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            getClientIp(req),
+            'registration_ip_unlocked',
+            'registration_ip',
+            ipHash,
+            { scheduledEndAt: current.blocked_until }
+        );
+        await client.query('COMMIT');
+        return res.json({
+            success: true,
+            message: ipAddress
+                ? `Đã mở khóa đăng ký cho IP ${ipAddress}.`
+                : 'Đã mở khóa trạng thái IP đăng ký đã được lưu dưới dạng HMAC.'
+        });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback mở khóa IP đăng ký:', rollbackError.message);
+        }
+        console.error('Lỗi mở khóa IP đăng ký:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể mở khóa IP đăng ký.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/admin/security/registration-ips/whitelist', requireAdminToken, async (req, res) => {
+    const ipAddress = normalizeAdminIp(req.body && req.body.ipAddress);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+    if (!verifyPin(req.body && req.body.pin)) {
+        return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    }
+    if (!ipAddress) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
+    if (!reason) return res.status(400).json({ success: false, error: 'Vui lòng ghi lý do đưa IP vào whitelist.' });
+
+    const ipHash = hashRegistrationIp(ipAddress);
+    const ipCiphertext = encryptRegistrationIp(ipAddress);
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `INSERT INTO public.registration_ip_whitelist
+                (ip_hash, ip_ciphertext, reason, active, added_by, added_at, removed_by, removed_at)
+             VALUES ($1, $2, $3, TRUE, $4, NOW(), NULL, NULL)
+             ON CONFLICT (ip_hash) DO UPDATE
+                SET ip_ciphertext = EXCLUDED.ip_ciphertext, reason = EXCLUDED.reason,
+                    active = TRUE, added_by = EXCLUDED.added_by, added_at = NOW(),
+                    removed_by = NULL, removed_at = NULL
+             RETURNING ip_hash`,
+            [ipHash, ipCiphertext, reason, req.admin.username]
+        );
+        await writeRegistrationIpEvent(client, {
+            ipHash,
+            ipCiphertext,
+            eventType: 'WHITELISTED',
+            reason,
+            actorType: 'admin',
+            actorId: req.admin.username
+        });
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            getClientIp(req),
+            'registration_ip_whitelisted',
+            'registration_ip',
+            rows[0].ip_hash,
+            { reason }
+        );
+        await client.query('COMMIT');
+        return res.status(201).json({ success: true, message: `Đã đưa IP ${ipAddress} vào whitelist đăng ký.` });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback whitelist IP đăng ký:', rollbackError.message);
+        }
+        console.error('Lỗi whitelist IP đăng ký:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể cập nhật whitelist IP.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.post('/api/admin/security/registration-ips/whitelist/remove', requireAdminToken, async (req, res) => {
+    const ipAddress = normalizeAdminIp(req.body && req.body.ipAddress);
+    if (!verifyPin(req.body && req.body.pin)) {
+        return res.status(403).json({ success: false, error: 'Mã PIN không chính xác' });
+    }
+    if (!ipAddress) return res.status(400).json({ success: false, error: 'Địa chỉ IP không hợp lệ.' });
+
+    const ipHash = hashRegistrationIp(ipAddress);
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE public.registration_ip_whitelist
+             SET active = FALSE, removed_by = $2, removed_at = NOW()
+             WHERE ip_hash = $1 AND active = TRUE
+             RETURNING ip_hash, ip_ciphertext, reason`,
+            [ipHash, req.admin.username]
+        );
+        if (!rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, error: 'IP này không có trong whitelist.' });
+        }
+        await writeRegistrationIpEvent(client, {
+            ipHash,
+            ipCiphertext: rows[0].ip_ciphertext,
+            eventType: 'WHITELIST_REMOVED',
+            reason: rows[0].reason,
+            actorType: 'admin',
+            actorId: req.admin.username
+        });
+        await recordAdminActivity(
+            client,
+            req.admin.username,
+            getClientIp(req),
+            'registration_ip_whitelist_removed',
+            'registration_ip',
+            rows[0].ip_hash,
+            {}
+        );
+        await client.query('COMMIT');
+        return res.json({ success: true, message: `Đã gỡ IP ${ipAddress} khỏi whitelist đăng ký.` });
+    } catch (error) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+            console.error('Không thể rollback gỡ whitelist IP đăng ký:', rollbackError.message);
+        }
+        console.error('Lỗi gỡ whitelist IP đăng ký:', error.message);
+        return res.status(500).json({ success: false, error: 'Không thể gỡ IP khỏi whitelist.' });
+    } finally {
+        client.release();
     }
 });
 
@@ -18281,7 +19031,7 @@ app.post('/api/admin/add-balance', requireAdminToken, async (req, res) => {
    SECTION 28: USER AUTH (Register / Login / Reset)
    ═══════════════════════════════════════════════════════════════════════════ */
 
-app.post('/api/send-otp', checkRegistrationIpLock, registrationOtpLimiter,
+app.post('/api/send-otp', trackRegistrationFailureRequests, registrationOtpLimiter,
     distributedRegistrationEmailLimiter,
     distributedRegistrationOtpEmailHourlyLimiter,
     distributedRegistrationOtpEmailDailyLimiter,
@@ -18497,7 +19247,7 @@ app.post('/api/send-register-otp', (req, res, next) => {
     app._router.handle(req, res, next);
 });
 
-app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailLimiter, async (req, res) => {
+app.post('/api/register', trackRegistrationFailureRequests, checkRegistrationIpLock, distributedRegistrationEmailLimiter, async (req, res) => {
     let client;
     let transactionOpen = false;
     res.set('Cache-Control', 'no-store');
@@ -18652,52 +19402,6 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
             [`registration-account-email\0${emailKey}`, `registration-account-username\0${usernameTrim.toLowerCase()}`]
         );
 
-        const registrationIpHash = hashRegistrationIp(getClientIp(req));
-        await client.query(
-            `INSERT INTO registration_ip_limits
-                 (ip_hash, registration_date, daily_registrations, successful_registrations, registration_window_started_at)
-             VALUES ($1, CURRENT_DATE, 0, 0, NOW())
-             ON CONFLICT (ip_hash) DO NOTHING`,
-            [registrationIpHash]
-        );
-        await client.query(
-            `UPDATE registration_ip_limits
-             SET successful_registrations = 0,
-                 registration_window_started_at = NOW(),
-                 locked_at = NULL,
-                 blocked_until = NULL
-             WHERE ip_hash = $1 AND blocked_until IS NOT NULL AND blocked_until <= NOW()`,
-            [registrationIpHash]
-        );
-        await client.query(
-            `UPDATE registration_ip_limits
-                 SET successful_registrations = 0,
-                 registration_window_started_at = NOW()
-             WHERE ip_hash = $1
-               AND blocked_until IS NULL
-               AND (registration_window_started_at IS NULL
-                        OR registration_window_started_at <= NOW() - INTERVAL '1 hour')`,
-            [registrationIpHash]
-        );
-        const { rows: ipLimitRows } = await client.query(
-            `SELECT successful_registrations, blocked_until
-             FROM registration_ip_limits
-             WHERE ip_hash = $1
-             FOR UPDATE`,
-            [registrationIpHash]
-        );
-        const ipLimit = ipLimitRows[0];
-        if (!ipLimit) throw new Error('Không thể khóa bản ghi giới hạn đăng ký theo IP.');
-        if (ipLimit.blocked_until && new Date(ipLimit.blocked_until).getTime() > Date.now()) {
-            await client.query('ROLLBACK');
-            transactionOpen = false;
-            return res.status(403).json({
-                success: false,
-                code: 'REGISTRATION_IP_LOCKED',
-                error: REGISTRATION_IP_LOCK_MESSAGE
-            });
-        }
-
         const { rows: dup } = await client.query(
             'SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)',
             [usernameTrim, emailTrim]
@@ -18708,22 +19412,11 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
             return res.status(400).json({ success: false, error: 'Username hoặc Email đã tồn tại' });
         }
 
-        if (ipLimit.successful_registrations >= REGISTRATION_ACCOUNT_LIMIT - 1) {
-            await client.query(
-                `UPDATE registration_ip_limits
-                 SET locked_at = NOW(),
-                     blocked_until = NOW() + INTERVAL '7 days',
-                     successful_registrations = $2
-                 WHERE ip_hash = $1`,
-                [registrationIpHash, REGISTRATION_ACCOUNT_LIMIT]
-            );
+        const registrationIp = await prepareRegistrationIpForNewAccount(client, req);
+        if (registrationIp.blocked) {
             await client.query('COMMIT');
             transactionOpen = false;
-            return res.status(403).json({
-                success: false,
-                code: 'REGISTRATION_IP_LOCKED',
-                error: REGISTRATION_IP_LOCK_MESSAGE
-            });
+            return sendRegistrationIpBlocked(res);
         }
 
         await client.query(
@@ -18781,21 +19474,7 @@ app.post('/api/register', checkRegistrationIpLock, distributedRegistrationEmailL
              VALUES ($1, $2, NOW(), NOW(), $3)`,
             [usernameTrim, hashSessionToken(sessionToken), expiresAt]
         );
-        const { rowCount: updatedIpLimitCount } = await client.query(
-            `UPDATE registration_ip_limits
-             SET successful_registrations = successful_registrations + 1,
-                 registration_window_started_at = COALESCE(registration_window_started_at, NOW()),
-                 daily_registrations = CASE
-                     WHEN registration_date = CURRENT_DATE THEN daily_registrations + 1
-                     ELSE 1
-                 END,
-                 registration_date = CURRENT_DATE
-             WHERE ip_hash = $1 AND blocked_until IS NULL`,
-            [registrationIpHash]
-        );
-        if (updatedIpLimitCount !== 1) {
-            throw new Error('Không cập nhật được số lượt đăng ký theo IP.');
-        }
+        await recordSuccessfulIpRegistration(client, registrationIp, emailKey);
         await client.query('DELETE FROM public.registration_otps WHERE email_hash = $1', [emailHash]);
         await client.query('COMMIT');
         transactionOpen = false;
@@ -23331,7 +24010,13 @@ app.post('/api/heartbeat', requireUserSession, (req, res) => {
    SECTION 30: GOOGLE OAUTH CALLBACK
    ═══════════════════════════════════════════════════════════════════════════ */
 
-async function createGoogleUserSession(queryable, { email, fullName, picture, rememberMe = false }) {
+async function createGoogleUserSession(queryable, {
+    email,
+    fullName,
+    picture,
+    rememberMe = false,
+    request = null
+}) {
     const normalizedEmail = email.trim().toLowerCase();
     const normalizedName = typeof fullName === 'string' && fullName.trim()
         ? fullName.trim()
@@ -23344,6 +24029,25 @@ async function createGoogleUserSession(queryable, { email, fullName, picture, re
     let dbUser = rows[0] || null;
 
     if (!dbUser) {
+        await queryable.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1))',
+            [`google-registration-email\0${normalizedEmail}`]
+        );
+        const { rows: lockedEmailRows } = await queryable.query(
+            'SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1 FOR UPDATE',
+            [normalizedEmail]
+        );
+        dbUser = lockedEmailRows[0] || null;
+    }
+
+    if (!dbUser) {
+        if (!request) throw new Error('Google account creation requires a trusted request context.');
+        const registrationIp = await prepareRegistrationIpForNewAccount(queryable, request);
+        if (registrationIp.blocked) {
+            const error = createRegistrationIpBlockedError();
+            error.commitRegistrationIpBlock = registrationIp.newlyLocked === true;
+            throw error;
+        }
         const emailPrefix = normalizedEmail.split('@')[0]
             .replace(/[^a-zA-Z0-9_]/g, '')
             .slice(0, 20);
@@ -23363,7 +24067,9 @@ async function createGoogleUserSession(queryable, { email, fullName, picture, re
             );
             dbUser = inserted.rows[0] || null;
 
-            if (!dbUser) {
+            if (dbUser) {
+                await recordSuccessfulIpRegistration(queryable, registrationIp, normalizedEmail);
+            } else {
                 const existing = await queryable.query(
                     'SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1 FOR UPDATE',
                     [normalizedEmail]
@@ -23554,7 +24260,7 @@ app.post('/api/shop-auth/google/challenge', shopGoogleChallengeLimiter, async (r
     }
 });
 
-app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res) => {
+app.post('/api/shop-auth/google/login', trackRegistrationFailureRequests, shopGoogleLoginLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!shopGoogleClient || !SHOP_GOOGLE_CLIENT_ID) {
         return res.status(503).json({ success: false, error: 'Đăng nhập Google chưa được cấu hình.' });
@@ -23638,7 +24344,8 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
             email,
             fullName: payload.name,
             picture: typeof payload.picture === 'string' ? payload.picture : null,
-            rememberMe: rememberMe === true
+            rememberMe: rememberMe === true,
+            request: req
         });
         await client.query('COMMIT');
         transactionOpen = false;
@@ -23646,6 +24353,17 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
         req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (error) {
+        if (isRegistrationIpBlockedError(error)) {
+            if (client && transactionOpen) {
+                try {
+                    await client.query(error.commitRegistrationIpBlock ? 'COMMIT' : 'ROLLBACK');
+                    transactionOpen = false;
+                } catch (transactionError) {
+                    console.error('Shop Google registration lock transaction error:', transactionError.message);
+                }
+            }
+            return sendRegistrationIpBlocked(res);
+        }
         if (client && transactionOpen) {
             try {
                 await client.query('ROLLBACK');
@@ -23660,7 +24378,7 @@ app.post('/api/shop-auth/google/login', shopGoogleLoginLimiter, async (req, res)
     }
 });
 
-app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req, res) => {
+app.post('/api/shop-auth/google/code-login', trackRegistrationFailureRequests, shopGoogleLoginLimiter, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const origin = req.get('Origin');
     if (!origin || !CORS_ALLOWED_ORIGIN_SET.has(origin) ||
@@ -23792,7 +24510,8 @@ app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req,
             email,
             fullName: payload.name,
             picture: typeof payload.picture === 'string' ? payload.picture : null,
-            rememberMe
+            rememberMe,
+            request: req
         });
         await client.query('COMMIT');
         transactionOpen = false;
@@ -23800,6 +24519,17 @@ app.post('/api/shop-auth/google/code-login', shopGoogleLoginLimiter, async (req,
         req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (error) {
+        if (isRegistrationIpBlockedError(error)) {
+            if (client && transactionOpen) {
+                try {
+                    await client.query(error.commitRegistrationIpBlock ? 'COMMIT' : 'ROLLBACK');
+                    transactionOpen = false;
+                } catch (transactionError) {
+                    console.error('Shop Google code registration lock transaction error:', transactionError.message);
+                }
+            }
+            return sendRegistrationIpBlocked(res);
+        }
         if (client && transactionOpen) {
             try {
                 await client.query('ROLLBACK');
@@ -23960,42 +24690,67 @@ app.get('/api/auth/google/callback', async (req, res) => {
     return res.status(400).type('text').send('Yêu cầu đăng nhập Google cần state hợp lệ và gắn với phiên trình duyệt.');
 });
 
-app.post('/api/user/google-me', async (req, res) => {
+app.post('/api/user/google-me', trackRegistrationFailureRequests, async (req, res) => {
+    let client;
+    let transactionOpen = false;
     try {
         const { token, rememberMe } = req.body || {};
         if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
             return res.status(400).json({ success: false, error: 'Token Google không hợp lệ.' });
         }
         
-        const { rows: tempRows } = await pool.query(
-            'SELECT * FROM google_temp_tokens WHERE token = $1 AND expires_at > NOW()',
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        const { rows: tempRows } = await client.query(
+            'SELECT * FROM google_temp_tokens WHERE token = $1 AND expires_at > NOW() FOR UPDATE',
             [token]
         );
 
         if (tempRows.length === 0) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(401).json({ success: false, error: 'Token Google không hợp lệ hoặc đã hết hạn' });
         }
         const { email, full_name: fullName, picture } = tempRows[0];
-        const { rowCount } = await pool.query(
+        const { rowCount } = await client.query(
             'DELETE FROM google_temp_tokens WHERE token = $1 AND expires_at > NOW()',
             [token]
         );
         if (rowCount !== 1) {
+            await client.query('ROLLBACK');
+            transactionOpen = false;
             return res.status(401).json({ success: false, error: 'Token Google đã được sử dụng hoặc hết hạn' });
         }
 
-        const result = await createGoogleUserSession(pool, {
+        const result = await createGoogleUserSession(client, {
             email,
             fullName,
             picture,
-            rememberMe: rememberMe === true
+            rememberMe: rememberMe === true,
+            request: req
         });
+        await client.query('COMMIT');
+        transactionOpen = false;
         req.accountTimeZone = normalizeIanaTimeZone(result && result.user && result.user.timeZonePreference);
         req.timeZone = req.accountTimeZone || req.browserTimeZone || DEFAULT_API_TIME_ZONE;
         return res.json(result);
     } catch (err) {
+        if (client && transactionOpen) {
+            try {
+                await client.query(isRegistrationIpBlockedError(err) && err.commitRegistrationIpBlock
+                    ? 'COMMIT'
+                    : 'ROLLBACK');
+                transactionOpen = false;
+            } catch (transactionError) {
+                console.error('Google login transaction error:', transactionError.message);
+            }
+        }
+        if (isRegistrationIpBlockedError(err)) return sendRegistrationIpBlocked(res);
         console.error('Google login failed:', err && (err.code || err.name) || 'Error');
         return res.status(500).json({ success: false, error: 'Lỗi server' });
+    } finally {
+        if (client) client.release();
     }
 });
 
