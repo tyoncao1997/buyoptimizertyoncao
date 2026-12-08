@@ -17022,7 +17022,8 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
             success: false,
             code: 'ORDER_PROCESSING_FAILED',
             requestId,
-            error: `Không thể cập nhật trạng thái đơn hàng. Mã yêu cầu: ${requestId}`
+            stage: processingStage,
+            error: `Không thể cập nhật trạng thái đơn hàng ở bước ${processingStage}. Mã yêu cầu: ${requestId}`
         });
     } finally {
         if (client) client.release();
