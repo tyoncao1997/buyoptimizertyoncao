@@ -21641,14 +21641,41 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
             data: { key, createdAt: saved.rows[0].created_at }
         });
     } catch (error) {
+        const encryptionConfigurationError = String(error && error.message || '')
+            .startsWith(`${CURRENT_SECRET_ENV} `);
+        if (encryptionConfigurationError) {
+            console.error('[PARTNER_API_KEY] API key encryption secret is missing or invalid.');
+            return res.status(503).json({
+                success: false,
+                code: 'API_KEY_ENCRYPTION_NOT_CONFIGURED',
+                error: 'Dịch vụ API key chưa được cấu hình. Hãy đặt API_KEY_ENCRYPTION_SECRET (ít nhất 32 byte và khác JWT_SECRET) trong biến môi trường của server.'
+            });
+        }
         if (error.code === '42P01') {
             return res.status(503).json({
                 success: false,
                 error: 'API key chưa được khởi tạo. Vui lòng chạy migration Supabase mới nhất.'
             });
         }
-        console.error('Partner API key error:', error.message);
-        return res.status(500).json({ success: false, error: 'Không thể tải hoặc tạo API key.' });
+        const requestId = String(req.requestId || '').slice(0, 64) || null;
+        console.error('[PARTNER_API_KEY] request_failed ' + JSON.stringify({
+            requestId,
+            errorName: String(error && error.name || 'Error').slice(0, 64),
+            postgresCode: typeof (error && error.code) === 'string' && /^[A-Z0-9]{5}$/.test(error.code)
+                ? error.code
+                : null,
+            table: typeof (error && error.table) === 'string' ? error.table.slice(0, 63) : null,
+            column: typeof (error && error.column) === 'string' ? error.column.slice(0, 63) : null,
+            message: String(error && error.message || '').replace(/[\r\n\0]/g, ' ').slice(0, 300)
+        }));
+        return res.status(500).json({
+            success: false,
+            code: 'PARTNER_API_KEY_FAILED',
+            requestId,
+            error: requestId
+                ? `Không thể tải hoặc tạo API key. Mã yêu cầu: ${requestId}`
+                : 'Không thể tải hoặc tạo API key.'
+        });
     }
 });
 
