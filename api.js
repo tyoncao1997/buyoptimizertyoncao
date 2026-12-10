@@ -10631,6 +10631,7 @@ const CORS_ALLOWED_ORIGIN_VALUES = [
     'https://buyoptimizertyoncao.onrender.com',
     'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
+    'https://tyoncaommotesting-two.vercel.app',
     ...(!IS_PRODUCTION ? [
         'http://localhost:3000', 'http://127.0.0.1:3000',
         'http://localhost:5500', 'http://127.0.0.1:5500',
