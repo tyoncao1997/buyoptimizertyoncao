@@ -10626,7 +10626,10 @@ function normalizeCorsOrigin(value) {
 const CORS_ALLOWED_ORIGIN_VALUES = [
     FRONTEND_URL,
     ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()),
-    'https://tyoncaommotesting-two.vercel.app',
+    'https://buyoptimizertc.infinityfreeapp.com',
+    'https://tcgmmo.infinityfreeapp.com',
+    'https://buyoptimizertyoncao.onrender.com',
+    'https://dashboardtc.infinityfreeapp.com',
     'https://tyoncaommo.vn',
     ...(!IS_PRODUCTION ? [
         'http://localhost:3000', 'http://127.0.0.1:3000',
@@ -19441,7 +19444,7 @@ app.post('/api/register', trackRegistrationFailureRequests, checkRegistrationIpL
 
         await client.query(
             'SELECT pg_advisory_xact_lock(hashtext($1)), pg_advisory_xact_lock(hashtext($2))',
-            [`registration-account-email\0${emailKey}`, `registration-account-username\0${usernameTrim.toLowerCase()}`]
+            [`registration-account-email:${emailKey}`, `registration-account-username:${usernameTrim.toLowerCase()}`]
         );
 
         const { rows: dup } = await client.query(
@@ -24106,7 +24109,7 @@ async function createGoogleUserSession(queryable, {
     if (!dbUser) {
         await queryable.query(
             'SELECT pg_advisory_xact_lock(hashtext($1))',
-            [`google-registration-email\0${normalizedEmail}`]
+            [`google-registration-email:${normalizedEmail}`]
         );
         const { rows: lockedEmailRows } = await queryable.query(
             'SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1 FOR UPDATE',
