@@ -10626,10 +10626,7 @@ function normalizeCorsOrigin(value) {
 const CORS_ALLOWED_ORIGIN_VALUES = [
     FRONTEND_URL,
     ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()),
-    'https://buyoptimizertc.infinityfreeapp.com',
-    'https://tcgmmo.infinityfreeapp.com',
-    'https://buyoptimizertyoncao.onrender.com',
-    'https://dashboardtc.infinityfreeapp.com',
+    'https://tyoncaommotesting-two.vercel.app',
     'https://tyoncaommo.vn',
     ...(!IS_PRODUCTION ? [
         'http://localhost:3000', 'http://127.0.0.1:3000',
