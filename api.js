@@ -10278,6 +10278,13 @@ const passwordResetApplyLimiter = rateLimit({
     legacyHeaders: false,
     message: { success: false, error: 'Quá nhiều lần thử đặt mật khẩu. Vui lòng thử lại sau.' }
 });
+const passwordResetValidationLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Quá nhiều lần kiểm tra liên kết. Vui lòng thử lại sau.' }
+});
 const registrationOtpLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 5,
@@ -19673,6 +19680,23 @@ app.post('/api/forgot-password', passwordResetRequestLimiter, async (req, res) =
             error: 'Không thể gửi hướng dẫn đặt lại mật khẩu. Vui lòng thử lại.'
         });
     }
+});
+
+app.post('/api/validate-reset-password', passwordResetValidationLimiter, (req, res) => {
+    const body = req.body || {};
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const token = typeof body.token === 'string' ? body.token : '';
+
+    res.set('Cache-Control', 'no-store');
+    if (!isValidEmail(email) || !/^[a-f0-9]{64}$/.test(token)) {
+        return res.json({ success: true, valid: false });
+    }
+
+    const tokenHash = hashPasswordResetToken(token);
+    const record = passwordResetTokens.get(tokenHash);
+    const valid = Boolean(record && !record.busy && record.email === email && Date.now() < record.expiresAt);
+    if (!valid && record && Date.now() >= record.expiresAt) passwordResetTokens.delete(tokenHash);
+    return res.json({ success: true, valid });
 });
 
 app.post('/api/reset-password', passwordResetApplyLimiter, async (req, res) => {
