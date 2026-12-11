@@ -22897,6 +22897,9 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
              FROM public.user_api_keys WHERE username = $1 FOR UPDATE`,
             [req.username]
         );
+        // Explicit rotation is also the recovery path for ciphertext encrypted
+        // with a key that is no longer available: never require decrypting the
+        // old value before replacing it with a newly encrypted key.
         if (existing.rows.length && !rotate) {
             const encryptedRecord = existing.rows[0];
             const encryptionContext = {
@@ -23001,7 +23004,8 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
                 success: false,
                 code: 'API_KEY_ENCRYPTION_KEY_MISMATCH',
                 requestId,
-                error: 'API key đã lưu không giải mã được bằng keyring hiện tại. Hãy cấu hình khóa cũ trong API_KEY_ENCRYPTION_PREVIOUS_SECRETS hoặc tạo key mới nếu không còn khóa cũ.'
+                recovery: { action: 'rotate', confirmationRequired: true },
+                error: 'Không thể hiển thị lại API key hiện tại vì thiếu khóa mã hóa cũ. Khóa hiện tại vẫn dùng được cho các tích hợp đang hoạt động. Hãy khôi phục khóa cũ trong API_KEY_ENCRYPTION_PREVIOUS_SECRETS; nếu không còn khóa cũ, tạo API key mới sẽ thu hồi khóa hiện tại ngay lập tức.'
             });
         }
         console.error('[PARTNER_API_KEY] request_failed ' + JSON.stringify({
