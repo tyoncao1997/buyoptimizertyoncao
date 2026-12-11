@@ -9407,6 +9407,10 @@ function serializeUnifiedOrderForUser(row) {
         ? String(row.external_reference)
         : null;
     const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+    const savedAdminNote = String(row.admin_note || '').trim();
+    const storedSystemNote = String(row.system_note || '').trim();
+    const legacyGeneratedCompletionNote = !savedAdminNote && /\|\s*Admin\s+.+\s+đã hoàn tất dịch vụ\.$/i.test(storedSystemNote);
+    const systemNote = legacyGeneratedCompletionNote ? '' : storedSystemNote || savedAdminNote;
     return {
         internalId: row.internal_id,
         orderNumber,
@@ -9436,7 +9440,7 @@ function serializeUnifiedOrderForUser(row) {
         completedAt: row.completed_at || null,
         refundedAt: row.refunded_at || null,
         expiresAt: meta.expiresAt || null,
-        systemNote: row.system_note || row.admin_note || '',
+        systemNote,
         customerPhone: row.customer_phone || '',
         remoteTool: row.remote_tool || '',
         remoteId: row.remote_id || '',
@@ -18959,6 +18963,14 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             return res.status(400).json({ success: false, error: 'Thiếu mã đơn hàng' });
         }
         orderCode = submittedOrderCode.trim();
+        const submittedCompletionNote = req.body && req.body.note;
+        if (submittedCompletionNote !== undefined && typeof submittedCompletionNote !== 'string') {
+            return res.status(400).json({ success: false, error: 'Ghi chú hoàn thành không hợp lệ.' });
+        }
+        const completionNote = typeof submittedCompletionNote === 'string' ? submittedCompletionNote.trim() : '';
+        if (completionNote.length > 1000) {
+            return res.status(400).json({ success: false, error: 'Ghi chú hoàn thành không được vượt quá 1.000 ký tự.' });
+        }
 
         completionStage = 'database-connect';
         client = await pool.connect();
@@ -19035,7 +19047,6 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             throw error;
         }
 
-        const adminNote = `${order.note || ''} | Admin ${req.admin.username} đã hoàn tất dịch vụ.`.trim();
         let unifiedLifecycle = resolveUnifiedLifecycleStatus(unifiedState);
         if (unifiedLifecycle === 'PENDING_PAYMENT') {
             completionStage = 'payment-state-reconciliation';
@@ -19071,7 +19082,8 @@ app.post('/api/admin/complete-order', requireAdminToken, async (req, res) => {
             orderInternalId: internalId,
             nextLifecycleStatus: 'COMPLETED',
             nextLegacyStatus: 'completed',
-            systemNote: adminNote,
+            systemNote: completionNote,
+            adminNote: completionNote,
             actorType: 'admin',
             actorId: req.admin.username,
             reason: `Admin ${req.admin.username} hoàn tất đơn`
