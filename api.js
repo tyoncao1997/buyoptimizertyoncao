@@ -7,6 +7,826 @@ const dotenvPath = process.env.DOTENV_CONFIG_PATH
     ? path.resolve(process.env.DOTENV_CONFIG_PATH)
     : path.resolve(__dirname, '.env');
 const dotenvResult = dotenv.config({ path: dotenvPath });
+/* BEGIN TEMPORARY EMAIL MODULE */
+const { createTemporaryEmailModule, detectOtpCode, htmlToPlainText, loadConfig, normalizeDomain, normalizeLocalPart, parseRawEmail, randomLocalPart, sha256 } = (function createTemporaryEmailCore() {
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { domainToASCII } = require('url');
+const { TextDecoder } = require('util');
+
+const LOCAL_PART_PATTERN = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$/;
+const RESERVED_LOCAL_PARTS = new Set(['admin', 'administrator', 'abuse', 'postmaster', 'hostmaster', 'webmaster', 'support', 'security', 'mailer-daemon', 'noreply', 'no-reply', 'dmarc', 'bounce']);
+const SES_MESSAGE_ID_PATTERN = /^[A-Za-z0-9._@+-]{1,256}$/;
+const OTP_CONTEXT_PATTERN = /\b(?:verification|verify|security|one[ -]?time|otp|passcode|authentication|confirm(?:ation)?|login|sign[ -]?in)\b/i;
+const OTP_SEQUENCE_PATTERN = /(?<!\d)\d{4,8}(?!\d)/g;
+const MIME_MAX_DEPTH = 8;
+const MIME_MAX_PARTS = 100;
+const MAX_STORED_BODY_CHARS = 40000;
+
+function parseBoolean(value, name, fallback = false) {
+    if (value == null || String(value).trim() === '') return fallback;
+    const normalized = String(value).trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    throw new Error(`${name} must be either true or false.`);
+}
+
+function normalizeDomain(value) {
+    if (typeof value !== 'string') return '';
+    const raw = value.trim().replace(/\.$/, '').toLowerCase();
+    if (!raw || raw.length > 253 || /[\s/@:]/.test(raw)) return '';
+    const ascii = domainToASCII(raw).toLowerCase();
+    if (!ascii || ascii.length > 253 || ascii.split('.').length < 2 || !/[a-z]/i.test(ascii.split('.').at(-1)) ||
+        !ascii.split('.').every(label => label.length > 0 && label.length <= 63 &&
+            /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) return '';
+    return ascii;
+}
+
+// Temporary-email behavior defaults are owned by the API. Change these values
+// here instead of setting per-deployment environment overrides.
+const TEMP_MAIL_DEFAULTS = Object.freeze({
+    defaultTtlHours: 24,
+    sessionTtlHours: 24,
+    maxMessageBytes: 10485760,
+    maxMessagesPerMailbox: 100,
+    pollIntervalMs: 5000,
+    randomLocalPartLength: 12,
+    customLocalPartMinLength: 6,
+    customLocalPartMaxLength: 15,
+    createRateLimitMax: 10,
+    createRateLimitWindowSeconds: 3600,
+    refreshRateLimitMax: 30,
+    refreshRateLimitWindowSeconds: 60,
+    cleanupIntervalMinutes: 15,
+    workerBatchSize: 10
+});
+
+function loadConfig(env = process.env) {
+    const enabled = parseBoolean(env.TEMP_MAIL_ENABLED, 'TEMP_MAIL_ENABLED', false);
+    const provider = String(env.TEMP_MAIL_PROVIDER || (enabled ? '' : 'disabled')).trim().toLowerCase();
+    const allowedDomains = String(env.TEMP_MAIL_ALLOWED_DOMAINS || '').split(',').map(value => value.trim())
+        .filter(Boolean).map(value => {
+            const domain = normalizeDomain(value);
+            if (!domain) throw new Error('TEMP_MAIL_ALLOWED_DOMAINS contains an invalid domain.');
+            return domain;
+        });
+    if (new Set(allowedDomains).size !== allowedDomains.length) {
+        throw new Error('TEMP_MAIL_ALLOWED_DOMAINS must not contain duplicate domains.');
+    }
+    const config = {
+        enabled,
+        provider,
+        ...TEMP_MAIL_DEFAULTS,
+        allowedDomains,
+        defaultDomain: normalizeDomain(String(env.TEMP_MAIL_DEFAULT_DOMAIN || '')),
+        awsRegion: String(env.AWS_REGION || '').trim(),
+        s3Bucket: String(env.AWS_SES_INBOUND_S3_BUCKET || '').trim(),
+        s3Prefix: String(env.AWS_SES_INBOUND_S3_PREFIX == null ? 'inbound/' : env.AWS_SES_INBOUND_S3_PREFIX).trim(),
+        sqsQueueUrl: String(env.AWS_SES_INBOUND_SQS_QUEUE_URL || '').trim(),
+        snsTopicArn: String(env.AWS_SES_INBOUND_SNS_TOPIC_ARN || '').trim()
+    };
+    if (config.customLocalPartMinLength > config.customLocalPartMaxLength) {
+        throw new Error('Temporary-email custom local-part minimum length must not exceed maximum length.');
+    }
+    if (String(env.TEMP_MAIL_DEFAULT_DOMAIN || '').trim() && !config.defaultDomain) {
+        throw new Error('TEMP_MAIL_DEFAULT_DOMAIN is invalid.');
+    }
+    if (enabled) {
+        if (provider !== 'aws-ses-sqs') throw new Error('TEMP_MAIL_PROVIDER must be aws-ses-sqs when TEMP_MAIL_ENABLED=true.');
+        if (!config.allowedDomains.length) throw new Error('TEMP_MAIL_ALLOWED_DOMAINS is required when TEMP_MAIL_ENABLED=true.');
+        if (!config.defaultDomain || !config.allowedDomains.includes(config.defaultDomain)) {
+            throw new Error('TEMP_MAIL_DEFAULT_DOMAIN must be one of the allowed domains.');
+        }
+        if (!/^[a-z0-9-]{3,32}$/i.test(config.awsRegion)) {
+            throw new Error('AWS_REGION is required and must be a valid AWS region identifier.');
+        }
+        if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i.test(config.s3Bucket)) {
+            throw new Error('AWS_SES_INBOUND_S3_BUCKET is required and must be a valid S3 bucket name.');
+        }
+        if (!config.s3Prefix || !config.s3Prefix.endsWith('/') || config.s3Prefix.startsWith('/') ||
+            /[\u0000-\u001f\u007f]/.test(config.s3Prefix) || config.s3Prefix.includes('\\') ||
+            config.s3Prefix.split('/').some(part => part === '..')) {
+            throw new Error('AWS_SES_INBOUND_S3_PREFIX must be a safe, relative object-key prefix ending in /.');
+        }
+        let queueUrl;
+        try { queueUrl = new URL(config.sqsQueueUrl); } catch (_) { queueUrl = null; }
+        if (!queueUrl || queueUrl.protocol !== 'https:' ||
+            !/^sqs(?:-fips)?[.-][a-z0-9-]+\.amazonaws\.com(?:\.cn)?$/i.test(queueUrl.hostname)) {
+            throw new Error('AWS_SES_INBOUND_SQS_QUEUE_URL must be an HTTPS AWS SQS queue URL.');
+        }
+        const queueRegion = queueUrl.hostname.match(/^sqs(?:-fips)?[.-]([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/i);
+        if (!queueRegion || queueRegion[1] !== config.awsRegion) {
+            throw new Error('AWS_SES_INBOUND_SQS_QUEUE_URL must use AWS_REGION.');
+        }
+        const topicMatch = config.snsTopicArn.match(/^arn:(aws|aws-us-gov|aws-cn):sns:([a-z0-9-]+):\d{12}:[A-Za-z0-9_-]+$/);
+        if (!topicMatch || topicMatch[2] !== config.awsRegion) {
+            throw new Error('AWS_SES_INBOUND_SNS_TOPIC_ARN must be a valid SNS topic ARN in AWS_REGION.');
+        }
+    } else if (!['disabled', 'aws-ses-sqs'].includes(provider)) {
+        throw new Error('TEMP_MAIL_PROVIDER must be disabled or aws-ses-sqs.');
+    }
+    return Object.freeze(config);
+}
+
+function sha256(value) {
+    return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function randomLocalPart(length) {
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+    let value = '';
+    for (let index = 0; index < length; index += 1) value += alphabet[crypto.randomInt(0, alphabet.length)];
+    return value;
+}
+
+function normalizeLocalPart(value, minimum, maximum) {
+    if (typeof value !== 'string') return null;
+    const normalized = value.trim().toLowerCase();
+    if (normalized.length < minimum || normalized.length > maximum || !LOCAL_PART_PATTERN.test(normalized) ||
+        normalized.includes('..') || RESERVED_LOCAL_PARTS.has(normalized)) return null;
+    return normalized;
+}
+
+function decodeBytes(bytes, charset = 'utf-8') {
+    try { return new TextDecoder(charset, { fatal: false }).decode(bytes); }
+    catch (_) {
+        try { return new TextDecoder('utf-8', { fatal: false }).decode(bytes); }
+        catch (_) { return Buffer.from(bytes).toString('utf8'); }
+    }
+}
+
+function decodeEncodedWords(value) {
+    return String(value || '').replace(/=\?([^?]+)\?([bq])\?([^?]*)\?=/gi, (whole, charset, encoding, data) => {
+        try {
+            const bytes = encoding.toLowerCase() === 'b'
+                ? Buffer.from(data, 'base64')
+                : Buffer.from(data.replace(/_/g, ' ').replace(/=([a-f0-9]{2})/gi,
+                    (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1');
+            return decodeBytes(bytes, charset);
+        } catch (_) { return whole; }
+    }).replace(/[\r\n\t ]+/g, ' ').trim();
+}
+
+function parseHeaders(rawHeaders) {
+    const headers = new Map();
+    let currentName = '';
+    for (const line of String(rawHeaders || '').split(/\r?\n/)) {
+        if (/^[ \t]/.test(line) && currentName) {
+            const values = headers.get(currentName);
+            values[values.length - 1] += ` ${line.trim()}`;
+            continue;
+        }
+        const separator = line.indexOf(':');
+        if (separator <= 0) { currentName = ''; continue; }
+        const name = line.slice(0, separator).trim().toLowerCase();
+        if (!/^[a-z0-9-]{1,78}$/.test(name)) { currentName = ''; continue; }
+        if (!headers.has(name)) headers.set(name, []);
+        headers.get(name).push(line.slice(separator + 1).trim());
+        currentName = name;
+    }
+    return headers;
+}
+
+function firstHeader(headers, name) {
+    const values = headers.get(String(name).toLowerCase());
+    return values && values[0] ? values[0] : '';
+}
+
+function parseHeaderParameters(value) {
+    const pieces = [];
+    let current = '';
+    let quoted = false;
+    let escaped = false;
+    for (const character of String(value || '')) {
+        if (escaped) { current += character; escaped = false; }
+        else if (character === '\\' && quoted) { current += character; escaped = true; }
+        else if (character === '"') { current += character; quoted = !quoted; }
+        else if (character === ';' && !quoted) { pieces.push(current); current = ''; }
+        else current += character;
+    }
+    pieces.push(current);
+    const result = { value: String(pieces.shift() || '').trim().toLowerCase(), parameters: Object.create(null) };
+    for (const piece of pieces) {
+        const separator = piece.indexOf('=');
+        if (separator <= 0) continue;
+        const name = piece.slice(0, separator).trim().toLowerCase();
+        let parameter = piece.slice(separator + 1).trim();
+        if (parameter.startsWith('"') && parameter.endsWith('"')) {
+            parameter = parameter.slice(1, -1).replace(/\\(["\\])/g, '$1');
+        }
+        if (/^[a-z0-9*_-]{1,64}$/.test(name)) result.parameters[name] = parameter;
+    }
+    return result;
+}
+
+function splitMimeEntity(raw) {
+    const value = String(raw || '');
+    let separator = value.indexOf('\r\n\r\n');
+    let separatorLength = 4;
+    if (separator < 0) { separator = value.indexOf('\n\n'); separatorLength = 2; }
+    if (separator < 0) throw new Error('MIME_SEPARATOR_MISSING');
+    return { headers: parseHeaders(value.slice(0, separator)), body: value.slice(separator + separatorLength) };
+}
+
+function splitMultipart(body, boundary) {
+    if (!boundary || boundary.length > 200 || /[\r\n\0]/.test(boundary)) return [];
+    const parts = [];
+    let started = false;
+    let current = [];
+    for (const line of String(body).split(/\r?\n/)) {
+        const marker = line.trimEnd();
+        if (marker === `--${boundary}` || marker === `--${boundary}--`) {
+            if (started && current.length) parts.push(current.join('\r\n'));
+            if (marker.endsWith('--')) break;
+            started = true;
+            current = [];
+        } else if (started) current.push(line);
+        if (parts.length >= MIME_MAX_PARTS) break;
+    }
+    if (started && current.length && parts.length < MIME_MAX_PARTS) parts.push(current.join('\r\n'));
+    return parts.slice(0, MIME_MAX_PARTS);
+}
+
+function decodeQuotedPrintable(value) {
+    return Buffer.from(String(value || '').replace(/=\r?\n/g, '').replace(/=([a-f0-9]{2})/gi,
+        (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1');
+}
+
+function decodeTransferBody(body, encoding, charset) {
+    const normalizedEncoding = String(encoding || '').trim().toLowerCase();
+    let bytes;
+    if (normalizedEncoding === 'base64') {
+        const compact = String(body || '').replace(/\s+/g, '');
+        if (compact && !/^[a-z0-9+/]*={0,2}$/i.test(compact)) throw new Error('MIME_BASE64_INVALID');
+        bytes = Buffer.from(compact, 'base64');
+    } else if (normalizedEncoding === 'quoted-printable') bytes = decodeQuotedPrintable(body);
+    else bytes = Buffer.from(String(body || ''), 'latin1');
+    return decodeBytes(bytes, charset || 'utf-8');
+}
+
+function decodeHtmlEntities(value) {
+    const named = { amp: '&', apos: "'", gt: '>', lt: '<', nbsp: ' ', quot: '"' };
+    return String(value || '').replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,10});/gi, (whole, entity) => {
+        if (entity[0] === '#') {
+            const hexadecimal = entity[1] && entity[1].toLowerCase() === 'x';
+            const codepoint = Number.parseInt(entity.slice(hexadecimal ? 2 : 1), hexadecimal ? 16 : 10);
+            if (!Number.isInteger(codepoint) || codepoint <= 0 || codepoint > 0x10ffff ||
+                (codepoint >= 0xd800 && codepoint <= 0xdfff)) return '';
+            return String.fromCodePoint(codepoint);
+        }
+        return Object.prototype.hasOwnProperty.call(named, entity.toLowerCase()) ? named[entity.toLowerCase()] : whole;
+    });
+}
+
+function htmlToPlainText(html) {
+    return decodeHtmlEntities(String(html || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/<(script|style|head|title|svg|iframe|object|form)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+        .replace(/<\s*br\b[^>]*>/gi, '\n')
+        .replace(/<\/\s*(?:p|div|li|tr|h[1-6]|blockquote|section|article)\s*>/gi, '\n')
+        .replace(/<[^>]*>/g, ' '))
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+        .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function parseMimeParts(raw, state, depth = 0) {
+    if (depth > MIME_MAX_DEPTH || state.parts >= MIME_MAX_PARTS) return [];
+    const entity = splitMimeEntity(raw);
+    state.parts += 1;
+    const contentType = parseHeaderParameters(firstHeader(entity.headers, 'content-type') || 'text/plain; charset=utf-8');
+    const disposition = parseHeaderParameters(firstHeader(entity.headers, 'content-disposition'));
+    if (disposition.value === 'attachment' || disposition.parameters.filename || contentType.parameters.name) return [];
+    if (contentType.value.startsWith('multipart/')) {
+        return splitMultipart(entity.body, contentType.parameters.boundary)
+            .flatMap(part => parseMimeParts(part, state, depth + 1)).slice(0, MIME_MAX_PARTS);
+    }
+    if (contentType.value !== 'text/plain' && contentType.value !== 'text/html') return [];
+    return [{
+        type: contentType.value,
+        text: decodeTransferBody(entity.body, firstHeader(entity.headers, 'content-transfer-encoding'),
+            contentType.parameters.charset || 'utf-8')
+    }];
+}
+
+function parseRawEmail(raw) {
+    if (!Buffer.isBuffer(raw) || raw.length === 0) throw new Error('RAW_EMAIL_EMPTY');
+    const rawText = raw.toString('latin1');
+    const entity = splitMimeEntity(rawText);
+    const parts = parseMimeParts(rawText, { parts: 0 });
+    const plain = parts.filter(part => part.type === 'text/plain').map(part => part.text);
+    const html = parts.filter(part => part.type === 'text/html').map(part => htmlToPlainText(part.text));
+    const body = (plain.length ? plain : html).join('\n\n')
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, MAX_STORED_BODY_CHARS).trim();
+    const receivedAt = Date.parse(decodeEncodedWords(firstHeader(entity.headers, 'date')));
+    const sender = decodeEncodedWords(firstHeader(entity.headers, 'from')).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').slice(0, 320).trim();
+    const subject = decodeEncodedWords(firstHeader(entity.headers, 'subject')).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').slice(0, 998).trim();
+    return {
+        sender: sender || 'Unknown sender',
+        subject: subject || '(No subject)',
+        body,
+        receivedAt: Number.isFinite(receivedAt) ? new Date(receivedAt) : new Date()
+    };
+}
+
+function detectOtpCode(subject, body) {
+    const text = `${String(subject || '')}\n${String(body || '')}`;
+    OTP_SEQUENCE_PATTERN.lastIndex = 0;
+    let match;
+    while ((match = OTP_SEQUENCE_PATTERN.exec(text))) {
+        const code = match[0];
+        const context = text.slice(Math.max(0, match.index - 80), Math.min(text.length, match.index + code.length + 80));
+        if (!OTP_CONTEXT_PATTERN.test(context)) continue;
+        if (/^(\d)\1+$/.test(code) || /^(?:012345|123456|234567|345678|456789|987654|876543|765432|654321|543210)$/.test(code)) continue;
+        if (code.length === 4 && Number(code) >= 1900 && Number(code) <= 2099) continue;
+        OTP_SEQUENCE_PATTERN.lastIndex = 0;
+        return code;
+    }
+    OTP_SEQUENCE_PATTERN.lastIndex = 0;
+    return null;
+}
+
+function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivityAfterChange, getClientIp, env = process.env }) {
+    const config = loadConfig(env);
+    const migrationSql = fs.readFileSync(path.join(__dirname, 'migrations', '20261211_temporary_email.sql'), 'utf8');
+    const state = {
+        activeDomains: new Set(), workerRunning: false, workerReady: false,
+        workerLastErrorCode: null, workerLastSuccessAt: null, workerFailureCount: 0,
+        workerPromise: null, cleanupTimer: null, stopping: false,
+        sqsClient: null, s3Client: null, sqsCommands: null, s3Commands: null
+    };
+
+    async function initialize() {
+        await pool.query(migrationSql);
+        for (const domain of config.allowedDomains) {
+            await pool.query(
+                `INSERT INTO public.temp_email_domains (domain, is_active, verified_at)
+                 VALUES ($1, TRUE, NOW()) ON CONFLICT (domain) DO NOTHING`, [domain]
+            );
+        }
+        await pool.query(
+            `UPDATE public.temp_email_domains SET is_active = FALSE, updated_at = NOW()
+             WHERE NOT (domain = ANY($1::text[])) AND is_active = TRUE`, [config.allowedDomains]
+        );
+        const { rows } = await pool.query(
+            `SELECT domain FROM public.temp_email_domains
+             WHERE is_active = TRUE AND verified_at IS NOT NULL AND domain = ANY($1::text[])`, [config.allowedDomains]
+        );
+        state.activeDomains = new Set(rows.map(row => row.domain));
+    }
+
+    function publicStatus() {
+        const domains = config.enabled ? [...state.activeDomains].sort() : [];
+        return {
+            enabled: config.enabled,
+            ready: Boolean(config.enabled && domains.length && state.workerRunning && state.workerReady && !state.workerLastErrorCode),
+            provider: config.enabled ? config.provider : 'disabled',
+            domains,
+            defaultDomain: config.enabled ? (domains.includes(config.defaultDomain) ? config.defaultDomain : (domains[0] || '')) : '',
+            ttlHours: config.defaultTtlHours,
+            customLocalPartMinLength: config.customLocalPartMinLength,
+            customLocalPartMaxLength: config.customLocalPartMaxLength,
+            maxMessagesPerMailbox: config.maxMessagesPerMailbox,
+            workerStatus: !config.enabled ? 'disabled' : state.workerReady ? 'running' :
+                state.workerLastErrorCode ? 'error' : 'starting'
+        };
+    }
+
+    async function takeRateLimit(action, subjectHash, maximum, windowSeconds) {
+        const windowMs = windowSeconds * 1000;
+        const windowStart = new Date(Math.floor(Date.now() / windowMs) * windowMs);
+        const { rows } = await pool.query(
+            `INSERT INTO public.temp_email_rate_limit_buckets (action, subject_hash, window_start, request_count)
+             VALUES ($1, $2, $3, 1)
+             ON CONFLICT (action, subject_hash, window_start) DO UPDATE
+                SET request_count = LEAST($4 + 1, temp_email_rate_limit_buckets.request_count + 1)
+             RETURNING request_count`,
+            [action, subjectHash, windowStart, maximum]
+        );
+        return Number(rows[0].request_count) <= maximum;
+    }
+
+    async function recordMetric(eventName) {
+        if (!['received', 'accepted', 'ignored', 'rejected', 'oversized', 'duplicate'].includes(eventName)) return;
+        try {
+            await pool.query(
+                `INSERT INTO public.temp_email_metrics (bucket_start, event_name, event_count)
+                 VALUES (date_trunc('hour', NOW()), $1, 1)
+                 ON CONFLICT (bucket_start, event_name) DO UPDATE
+                 SET event_count = temp_email_metrics.event_count + 1`, [eventName]
+            );
+        } catch (_) { /* Metrics must never make a valid email retry or expose its content. */ }
+    }
+
+    function hashRequestAddress(req) {
+        const address = String(req.ip || req.socket && req.socket.remoteAddress || 'unknown').slice(0, 128);
+        return crypto.createHmac('sha256', String(process.env.JWT_SECRET || 'temporary-email-rate-limit'))
+            .update(address, 'utf8').digest('hex');
+    }
+
+    async function requireMailbox(req, res) {
+        const authorization = String(req.get('Authorization') || '');
+        const token = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+        if (!/^[A-Za-z0-9_-]{40,128}$/.test(token)) {
+            res.status(401).json({ success: false, error: 'Phiên hộp thư không hợp lệ hoặc đã hết hạn.' });
+            return null;
+        }
+        const { rows } = await pool.query(
+            `SELECT m.id, m.address, m.created_at, m.expires_at, m.session_expires_at
+             FROM public.temp_email_mailboxes m
+             JOIN public.temp_email_domains d ON d.domain = LOWER(SPLIT_PART(m.address, '@', 2)) AND d.is_active = TRUE
+             WHERE m.token_hash = $1 AND m.expires_at > NOW() AND m.session_expires_at > NOW()`, [sha256(token)]
+        );
+        if (!rows.length) {
+            res.status(401).json({ success: false, error: 'Phiên hộp thư không hợp lệ hoặc đã hết hạn.' });
+            return null;
+        }
+        return rows[0];
+    }
+
+    function requireEnabled(res) {
+        if (config.enabled) return true;
+        res.status(503).json({ success: false, enabled: false, error: 'Dịch vụ hộp thư tạm thời chưa được cấu hình và kích hoạt.' });
+        return false;
+    }
+
+    function requireAvailable(res) {
+        if (!requireEnabled(res)) return false;
+        if (publicStatus().ready) return true;
+        res.status(503).json({ success: false, error: 'Dịch vụ nhận thư chưa sẵn sàng. Vui lòng thử lại sau.' });
+        return false;
+    }
+
+    function registerRoutes(app) {
+        app.get('/api/temp-email/status', (req, res) => res.json({ success: true, ...publicStatus() }));
+
+        app.post('/api/temp-email/mailboxes', async (req, res) => {
+            if (!requireAvailable(res)) return;
+            if (!await takeRateLimit('create', hashRequestAddress(req), config.createRateLimitMax, config.createRateLimitWindowSeconds)) {
+                return res.status(429).json({ success: false, error: 'Bạn đã tạo quá nhiều hộp thư. Vui lòng thử lại sau.' });
+            }
+            const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+            const custom = body.custom === true;
+            const domain = normalizeDomain(String(body.domain || '')) || (custom ? '' : config.defaultDomain);
+            if (!domain || !state.activeDomains.has(domain)) {
+                return res.status(400).json({ success: false, error: 'Tên miền này chưa được cho phép.' });
+            }
+            const localPart = custom
+                ? normalizeLocalPart(body.localPart, config.customLocalPartMinLength, config.customLocalPartMaxLength)
+                : null;
+            if (custom && !localPart) {
+                return res.status(400).json({ success: false, error: `Tên hộp thư cần dài ${config.customLocalPartMinLength}–${config.customLocalPartMaxLength} ký tự; chỉ dùng chữ và số, dấu gạch ngang hoặc gạch dưới.` });
+            }
+            const now = Date.now();
+            const expiresAt = new Date(now + config.defaultTtlHours * 60 * 60 * 1000);
+            const sessionExpiresAt = new Date(now + Math.min(config.sessionTtlHours, config.defaultTtlHours) * 60 * 60 * 1000);
+            await pool.query('DELETE FROM public.temp_email_mailboxes WHERE expires_at <= NOW()');
+            for (let attempt = 0; attempt < (custom ? 1 : 5); attempt += 1) {
+                const address = `${custom ? localPart : randomLocalPart(config.randomLocalPartLength)}@${domain}`;
+                const token = crypto.randomBytes(32).toString('base64url');
+                const { rows } = await pool.query(
+                    `INSERT INTO public.temp_email_mailboxes (id, address, token_hash, created_at, expires_at, session_expires_at)
+                     VALUES ($1, $2, $3, NOW(), $4, $5) ON CONFLICT DO NOTHING
+                     RETURNING id, address, created_at, expires_at, session_expires_at`,
+                    [crypto.randomUUID(), address, sha256(token), expiresAt, sessionExpiresAt]
+                );
+                if (rows.length) return res.status(201).json({ success: true, mailbox: rows[0], accessToken: token, status: publicStatus() });
+                if (custom) return res.status(409).json({ success: false, error: 'Địa chỉ này đã được sử dụng.' });
+            }
+            return res.status(503).json({ success: false, error: 'Không thể tạo địa chỉ lúc này. Vui lòng thử lại.' });
+        });
+
+        app.get('/api/temp-email/mailbox', async (req, res) => {
+            if (!requireEnabled(res)) return;
+            const mailbox = await requireMailbox(req, res);
+            if (mailbox) return res.json({ success: true, mailbox });
+        });
+
+        app.get('/api/temp-email/messages', async (req, res) => {
+            if (!requireEnabled(res)) return;
+            const mailbox = await requireMailbox(req, res);
+            if (!mailbox) return;
+            if (!await takeRateLimit('refresh', sha256(mailbox.id), config.refreshRateLimitMax, config.refreshRateLimitWindowSeconds)) {
+                return res.status(429).json({ success: false, error: 'Bạn đang làm mới quá nhanh. Vui lòng chờ một chút.' });
+            }
+            const { rows } = await pool.query(
+                `SELECT id, sender, subject, received_at, otp_code, LEFT(body_text, 240) AS snippet
+                 FROM public.temp_email_messages WHERE mailbox_id = $1 ORDER BY received_at DESC LIMIT $2`,
+                [mailbox.id, config.maxMessagesPerMailbox]
+            );
+            return res.json({ success: true, messages: rows });
+        });
+
+        app.get('/api/temp-email/messages/:messageId', async (req, res) => {
+            if (!requireEnabled(res)) return;
+            const mailbox = await requireMailbox(req, res);
+            if (!mailbox) return;
+            const messageId = String(req.params.messageId || '');
+            if (!/^[0-9a-f-]{36}$/i.test(messageId)) return res.status(404).json({ success: false, error: 'Không tìm thấy thư.' });
+            const { rows } = await pool.query(
+                `SELECT id, sender, subject, received_at, otp_code, body_text FROM public.temp_email_messages
+                 WHERE id = $1 AND mailbox_id = $2`, [messageId, mailbox.id]
+            );
+            if (!rows.length) return res.status(404).json({ success: false, error: 'Không tìm thấy thư.' });
+            return res.json({ success: true, message: rows[0] });
+        });
+
+        app.delete('/api/temp-email/mailbox', async (req, res) => {
+            if (!requireEnabled(res)) return;
+            const mailbox = await requireMailbox(req, res);
+            if (!mailbox) return;
+            const token = String(req.get('Authorization') || '').slice(7);
+            const result = await pool.query(
+                `DELETE FROM public.temp_email_mailboxes WHERE id = $1 AND token_hash = $2 AND session_expires_at > NOW()`,
+                [mailbox.id, sha256(token)]
+            );
+            if (!result.rowCount) return res.status(401).json({ success: false, error: 'Phiên hộp thư không hợp lệ hoặc đã hết hạn.' });
+            return res.json({ success: true });
+        });
+
+        if (typeof requireAdminToken === 'function') {
+            app.get('/api/admin/temporary-email/domains', requireAdminToken, async (req, res) => {
+                const { rows } = await pool.query(
+                    `SELECT domain, is_active, verified_at, updated_at FROM public.temp_email_domains
+                     WHERE domain = ANY($1::text[]) ORDER BY domain`, [config.allowedDomains]
+                );
+                return res.json({ success: true, domains: rows });
+            });
+
+            app.patch('/api/admin/temporary-email/domains/:domain', requireAdminToken, async (req, res) => {
+                const domain = normalizeDomain(String(req.params.domain || ''));
+                const active = req.body && req.body.active;
+                if (!domain || !config.allowedDomains.includes(domain) || typeof active !== 'boolean') {
+                    return res.status(400).json({ success: false, error: 'Tên miền hoặc trạng thái không hợp lệ.' });
+                }
+                const { rows } = await pool.query(
+                    `UPDATE public.temp_email_domains SET is_active = $2, updated_at = NOW()
+                     WHERE domain = $1 AND verified_at IS NOT NULL
+                     RETURNING domain, is_active, verified_at, updated_at`, [domain, active]
+                );
+                if (!rows.length) return res.status(409).json({ success: false, error: 'Tên miền chưa được cấu hình hoặc xác minh.' });
+                if (active) state.activeDomains.add(domain);
+                else state.activeDomains.delete(domain);
+                const auditWarning = typeof recordAdminActivityAfterChange === 'function'
+                    ? await recordAdminActivityAfterChange(req.admin && req.admin.username || 'admin', getClientIp && getClientIp(req),
+                        'temporary_email_domain_status', 'temporary_email_domain', domain, { active })
+                    : null;
+                return res.json({ success: true, domain: rows[0], auditWarning,
+                    message: `Đã ${active ? 'bật' : 'tắt'} domain nhận thư.` });
+            });
+
+            app.get('/api/admin/temporary-email/health', requireAdminToken, async (req, res) => {
+                const { rows } = await pool.query(
+                    `SELECT
+                        (SELECT COUNT(*)::int FROM public.temp_email_mailboxes m
+                         JOIN public.temp_email_domains d ON d.domain = LOWER(SPLIT_PART(m.address, '@', 2)) AND d.is_active = TRUE
+                         WHERE m.expires_at > NOW() AND m.session_expires_at > NOW()) AS active_mailboxes,
+                        (SELECT COUNT(*)::int FROM public.temp_email_messages) AS retained_messages,
+                        (SELECT COUNT(*)::int FROM public.temp_email_provider_events WHERE status = 'accepted') AS accepted_events,
+                        (SELECT COUNT(*)::int FROM public.temp_email_provider_events WHERE status IN ('ignored', 'rejected', 'oversized')) AS rejected_or_ignored_events`
+                );
+                const metricsResult = await pool.query(
+                    `SELECT event_name, SUM(event_count)::bigint AS count
+                     FROM public.temp_email_metrics WHERE bucket_start >= NOW() - INTERVAL '30 days'
+                     GROUP BY event_name`
+                );
+                const metrics = Object.fromEntries(metricsResult.rows.map(row => [row.event_name, Number(row.count)]));
+                let queue = null;
+                if (state.sqsClient && state.sqsCommands) {
+                    try {
+                        const attributes = await state.sqsClient.send(new state.sqsCommands.GetQueueAttributesCommand({
+                            QueueUrl: config.sqsQueueUrl,
+                            AttributeNames: ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible',
+                                'ApproximateNumberOfMessagesDelayed', 'ApproximateAgeOfOldestMessage']
+                        }));
+                        queue = {
+                            available: true,
+                            visibleMessages: Number(attributes.Attributes && attributes.Attributes.ApproximateNumberOfMessages || 0),
+                            inFlightMessages: Number(attributes.Attributes && attributes.Attributes.ApproximateNumberOfMessagesNotVisible || 0),
+                            delayedMessages: Number(attributes.Attributes && attributes.Attributes.ApproximateNumberOfMessagesDelayed || 0),
+                            oldestMessageAgeSeconds: Number(attributes.Attributes && attributes.Attributes.ApproximateAgeOfOldestMessage || 0)
+                        };
+                    } catch (_) { queue = { available: false }; }
+                }
+                return res.json({ success: true, ...publicStatus(), lastWorkerErrorCode: state.workerLastErrorCode,
+                    lastWorkerSuccessAt: state.workerLastSuccessAt, workerFailureCount: state.workerFailureCount,
+                    queue, counts: rows[0], metrics });
+            });
+        }
+    }
+
+    async function streamToBuffer(stream, maximumBytes) {
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of stream) {
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += bytes.length;
+            if (total > maximumBytes) throw new Error('MESSAGE_TOO_LARGE');
+            chunks.push(bytes);
+        }
+        return Buffer.concat(chunks, total);
+    }
+
+    function parseSesEnvelope(body) {
+        let envelope;
+        try { envelope = JSON.parse(body); } catch (_) { throw new Error('SQS_ENVELOPE_INVALID'); }
+        if (!envelope || envelope.Type !== 'Notification' || envelope.TopicArn !== config.snsTopicArn ||
+            typeof envelope.Message !== 'string') throw new Error('SNS_TOPIC_MISMATCH');
+        let notification;
+        try { notification = JSON.parse(envelope.Message); } catch (_) { throw new Error('SES_NOTIFICATION_INVALID'); }
+        const messageId = String(notification && notification.mail && notification.mail.messageId || '');
+        if (!SES_MESSAGE_ID_PATTERN.test(messageId)) throw new Error('SES_MESSAGE_ID_INVALID');
+        const destinations = notification && notification.mail && Array.isArray(notification.mail.destination)
+            ? notification.mail.destination.map(value => String(value || '').trim().toLowerCase()).filter(Boolean) : [];
+        const action = notification && notification.receipt && notification.receipt.action;
+        if (action && action.bucketName && action.bucketName !== config.s3Bucket) throw new Error('SES_BUCKET_MISMATCH');
+        const objectKey = action && typeof action.objectKey === 'string' ? action.objectKey : `${config.s3Prefix}${messageId}`;
+        if (objectKey.startsWith('/') || objectKey.includes('\\') || objectKey.split('/').some(part => part === '..') ||
+            !objectKey.startsWith(config.s3Prefix) || objectKey.length > 1024) throw new Error('SES_OBJECT_KEY_INVALID');
+        return { messageId, destinations: [...new Set(destinations)], objectKey };
+    }
+
+    async function processReceipt(receipt) {
+        const alreadyProcessed = await pool.query(
+            'SELECT 1 FROM public.temp_email_provider_events WHERE provider_message_id = $1', [receipt.messageId]
+        );
+        if (alreadyProcessed.rowCount) return 'duplicate';
+        const { GetObjectCommand } = state.s3Commands;
+        const response = await state.s3Client.send(new GetObjectCommand({ Bucket: config.s3Bucket, Key: receipt.objectKey }));
+        let raw;
+        try {
+            if (Number(response.ContentLength) > config.maxMessageBytes) throw new Error('MESSAGE_TOO_LARGE');
+            raw = await streamToBuffer(response.Body, config.maxMessageBytes);
+        } catch (error) {
+            if (error && error.message === 'MESSAGE_TOO_LARGE') {
+                try { response.Body && response.Body.destroy && response.Body.destroy(); } catch (_) { /* Release the bounded stream. */ }
+                await pool.query(`INSERT INTO public.temp_email_provider_events (provider_message_id, status, processed_at)
+                    VALUES ($1, 'oversized', NOW()) ON CONFLICT DO NOTHING`, [receipt.messageId]);
+                return 'oversized';
+            }
+            throw error;
+        }
+        let message;
+        try { message = parseRawEmail(raw); }
+        catch (_) {
+            await pool.query(`INSERT INTO public.temp_email_provider_events (provider_message_id, status, processed_at)
+                VALUES ($1, 'rejected', NOW()) ON CONFLICT DO NOTHING`, [receipt.messageId]);
+            return 'rejected';
+        }
+
+        const client = await pool.connect();
+        try {
+            await client.query('BEGIN');
+            const event = await client.query(`INSERT INTO public.temp_email_provider_events (provider_message_id, status, processed_at)
+                VALUES ($1, 'accepted', NOW()) ON CONFLICT DO NOTHING RETURNING provider_message_id`, [receipt.messageId]);
+            if (!event.rowCount) { await client.query('ROLLBACK'); return 'duplicate'; }
+            const { rows: mailboxes } = await client.query(
+                `SELECT m.id FROM public.temp_email_mailboxes m
+                 JOIN public.temp_email_domains d ON d.domain = LOWER(SPLIT_PART(m.address, '@', 2)) AND d.is_active = TRUE
+                 WHERE m.address = ANY($1::text[]) AND m.expires_at > NOW() AND m.session_expires_at > NOW()
+                 ORDER BY m.id LIMIT 2 FOR UPDATE OF m`, [receipt.destinations]
+            );
+            if (mailboxes.length !== 1) {
+                await client.query(`UPDATE public.temp_email_provider_events SET status = $2 WHERE provider_message_id = $1`,
+                    [receipt.messageId, mailboxes.length > 1 ? 'rejected' : 'ignored']);
+                await client.query('COMMIT');
+                return mailboxes.length > 1 ? 'rejected' : 'ignored';
+            }
+            const mailboxId = mailboxes[0].id;
+            const count = await client.query('SELECT COUNT(*)::int AS n FROM public.temp_email_messages WHERE mailbox_id = $1', [mailboxId]);
+            if (Number(count.rows[0].n) >= config.maxMessagesPerMailbox) {
+                await client.query(`UPDATE public.temp_email_provider_events SET status = 'ignored' WHERE provider_message_id = $1`, [receipt.messageId]);
+                await client.query('COMMIT');
+                return 'ignored';
+            }
+            await client.query(`INSERT INTO public.temp_email_messages
+                (id, mailbox_id, provider_message_id, sender, subject, body_text, otp_code, received_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [crypto.randomUUID(), mailboxId, receipt.messageId, message.sender, message.subject, message.body,
+                detectOtpCode(message.subject, message.body), message.receivedAt]);
+            await client.query('COMMIT');
+            return 'accepted';
+        } catch (error) {
+            try { await client.query('ROLLBACK'); } catch (_) { /* The connection may already be closed. */ }
+            throw error;
+        } finally { client.release(); }
+    }
+
+    async function processQueueMessage(queueMessage) {
+        const receipt = parseSesEnvelope(queueMessage.Body);
+        await recordMetric('received');
+        const result = await processReceipt(receipt);
+        try {
+            await state.s3Client.send(new state.s3Commands.DeleteObjectCommand({ Bucket: config.s3Bucket, Key: receipt.objectKey }));
+        } catch (error) {
+            if (!['NoSuchKey', 'NotFound', 'NoSuchBucket'].includes(error && (error.name || error.Code))) throw error;
+        }
+        await state.sqsClient.send(new state.sqsCommands.DeleteMessageCommand({
+            QueueUrl: config.sqsQueueUrl, ReceiptHandle: queueMessage.ReceiptHandle
+        }));
+        await recordMetric(result);
+        return result;
+    }
+
+    function logWorkerFailure(error) {
+        const code = String(error && (error.Code || error.code || error.name) || 'UNKNOWN')
+            .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || 'UNKNOWN';
+        state.workerLastErrorCode = code;
+        state.workerReady = false;
+        state.workerFailureCount += 1;
+        console.error(JSON.stringify({ level: 'error', event: 'temporary_email_worker_failure', errorCode: code,
+            timestamp: new Date().toISOString() }));
+    }
+
+    async function workerLoop() {
+        state.workerRunning = true;
+        while (!state.stopping) {
+            try {
+                const response = await state.sqsClient.send(new state.sqsCommands.ReceiveMessageCommand({
+                    QueueUrl: config.sqsQueueUrl, MaxNumberOfMessages: config.workerBatchSize,
+                    WaitTimeSeconds: 20, MessageAttributeNames: ['All'], AttributeNames: ['ApproximateReceiveCount']
+                }));
+                state.workerReady = true;
+                state.workerLastErrorCode = null;
+                state.workerLastSuccessAt = new Date().toISOString();
+                for (const message of response.Messages || []) {
+                    if (state.stopping) break;
+                    try {
+                        const outcome = await processQueueMessage(message);
+                        state.workerLastErrorCode = null;
+                        console.info(JSON.stringify({ level: 'info', event: 'temporary_email_message_processed', outcome,
+                            timestamp: new Date().toISOString() }));
+                    } catch (error) { logWorkerFailure(error); }
+                }
+            } catch (error) {
+                logWorkerFailure(error);
+                if (state.stopping) break;
+                await new Promise(resolve => setTimeout(resolve, config.pollIntervalMs));
+            }
+        }
+        state.workerRunning = false;
+    }
+
+    async function cleanupExpired() {
+        try {
+            const result = await pool.query(`WITH expired AS (
+                DELETE FROM public.temp_email_mailboxes WHERE expires_at <= NOW() RETURNING id
+            ) SELECT COUNT(*)::int AS deleted_count FROM expired`);
+            await pool.query("DELETE FROM public.temp_email_rate_limit_buckets WHERE window_start < NOW() - INTERVAL '2 days'");
+            await pool.query("DELETE FROM public.temp_email_provider_events WHERE processed_at < NOW() - INTERVAL '30 days'");
+            await pool.query("DELETE FROM public.temp_email_metrics WHERE bucket_start < NOW() - INTERVAL '90 days'");
+            if (Number(result.rows[0].deleted_count) > 0) console.info(JSON.stringify({ level: 'info',
+                event: 'temporary_email_cleanup', deletedMailboxes: Number(result.rows[0].deleted_count), timestamp: new Date().toISOString() }));
+        } catch (error) { logWorkerFailure(error); }
+    }
+
+    function startJobs() {
+        state.stopping = false;
+        state.cleanupTimer = setInterval(cleanupExpired, config.cleanupIntervalMinutes * 60 * 1000);
+        state.cleanupTimer.unref();
+        cleanupExpired();
+        if (!config.enabled) return;
+        let sqs;
+        let s3;
+        try {
+            sqs = require('@aws-sdk/client-sqs');
+            s3 = require('@aws-sdk/client-s3');
+        } catch (error) {
+            logWorkerFailure({ code: 'AWS_SDK_DEPENDENCY_MISSING' });
+            return;
+        }
+        state.sqsCommands = sqs;
+        state.s3Commands = s3;
+        try {
+            state.sqsClient = new sqs.SQSClient({ region: config.awsRegion });
+            state.s3Client = new s3.S3Client({ region: config.awsRegion });
+        } catch (error) {
+            logWorkerFailure(error);
+            return;
+        }
+        state.workerReady = false;
+        state.workerPromise = workerLoop().catch(logWorkerFailure);
+    }
+
+    async function stopJobs() {
+        state.stopping = true;
+        if (state.cleanupTimer) clearInterval(state.cleanupTimer);
+        state.cleanupTimer = null;
+        try { if (state.sqsClient) state.sqsClient.destroy(); } catch (_) { /* Interrupt long polling during shutdown. */ }
+        let timeout;
+        if (state.workerPromise) {
+            await Promise.race([state.workerPromise, new Promise(resolve => { timeout = setTimeout(resolve, 8000); })]);
+            if (timeout) clearTimeout(timeout);
+        }
+        try { if (state.s3Client) state.s3Client.destroy(); } catch (_) { /* Best-effort shutdown. */ }
+    }
+
+    return { config, initialize, registerRoutes, startJobs, stopJobs, publicStatus, state };
+}
+
+return { createTemporaryEmailModule, detectOtpCode, htmlToPlainText, loadConfig, normalizeDomain, normalizeLocalPart, parseRawEmail, randomLocalPart, sha256 };
+})();
+/* END TEMPORARY EMAIL MODULE */
 const dotenvLoadErrorCode = dotenvResult.error && dotenvResult.error.code !== 'ENOENT'
     ? String(dotenvResult.error.code || 'DOTENV_LOAD_FAILED')
     : null;
@@ -65,9 +885,19 @@ const { OAuth2Client } = require('google-auth-library');
 // Versioned AES-256-GCM ciphertext remains compatible with the existing
 // partner-encryption migration and stored records.
 const CIPHERTEXT_VERSION_PREFIX = 'v2:';
+const PREVIOUS_CIPHERTEXT_VERSION_PREFIX = CIPHERTEXT_VERSION_PREFIX;
+const INTERMEDIATE_PARTNER_CIPHERTEXT_VERSION_PREFIX = 'v3:';
+const PARTNER_CIPHERTEXT_VERSION_PREFIX = 'v4:';
 const CURRENT_SECRET_ENV = 'API_KEY_ENCRYPTION_SECRET';
 const LEGACY_SECRET_ENV = 'API_KEY_ENCRYPTION_LEGACY_SECRET';
+const PREVIOUS_SECRETS_ENV = 'API_KEY_ENCRYPTION_PREVIOUS_SECRETS';
+const WRITE_VERSION_ENV = 'API_KEY_ENCRYPTION_WRITE_VERSION';
 const DEFAULT_RANDOM_TOKEN_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
+
+// Keep API_KEY_ENCRYPTION_SECRET stable across restarts and instances. During
+// a deliberate rotation, put prior values in API_KEY_ENCRYPTION_PREVIOUS_SECRETS
+// (comma-separated) or temporarily use API_KEY_ENCRYPTION_LEGACY_SECRET. New
+// ciphertext records identify the active key without exposing key material.
 
 function isPlaceholderSecret(secret) {
     return /(?:replace[-_ ]?with|change[-_ ]?me|your[-_ ]?(?:secret|key)|example[-_ ]?(?:secret|key))/i
@@ -138,44 +968,166 @@ function deriveEncryptionKey(secret) {
     return crypto.createHash('sha256').update(secret, 'utf8').digest();
 }
 
-function getCurrentEncryptionKey() {
+function getPartnerLegacyEncryptionKeys() {
+    const candidates = [];
+    const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+    const configuredSecrets = [];
+    for (const [name, minimumBytes] of [[CURRENT_SECRET_ENV, 32], [LEGACY_SECRET_ENV, 1]]) {
+        try {
+            const secret = readEncryptionSecret(name, minimumBytes);
+            if (secret) configuredSecrets.push(secret);
+        } catch {
+            // Invalid compatibility keys are skipped and never logged.
+        }
+    }
+    const previousSecrets = String(process.env[PREVIOUS_SECRETS_ENV] || '')
+        .split(',')
+        .map(secret => secret.trim())
+        .filter(secret => Buffer.byteLength(secret, 'utf8') >= 32 && !isPlaceholderSecret(secret));
+    configuredSecrets.push(...previousSecrets);
+
+    for (const secret of configuredSecrets) {
+        if (secret === jwtSecret) continue;
+        const key = deriveEncryptionKey(secret);
+        if (!candidates.some(existing => existing.equals(key))) candidates.push(key);
+    }
+    return candidates;
+}
+
+function derivePartnerEncryptionKey(secret) {
+    return Buffer.from(crypto.hkdfSync(
+        'sha256',
+        Buffer.from(secret, 'utf8'),
+        Buffer.from('tyoncaommo-partner-encryption-v4', 'utf8'),
+        Buffer.from('aes-256-gcm:partner-encrypted-data:v4', 'utf8'),
+        32
+    ));
+}
+
+function getPartnerEncryptionKeyId(key) {
+    return crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
+}
+
+function createPartnerEncryptionAad(context) {
+    const purpose = String(context && context.purpose || '');
+    const recordId = String(context && context.recordId || '');
+    if (!['user_api_key', 'telegram_order_message'].includes(purpose) ||
+        !recordId || Buffer.byteLength(recordId, 'utf8') > 512) {
+        throw new Error('Partner ciphertext context is missing or invalid.');
+    }
+    return Buffer.from(JSON.stringify({
+        domain: 'tyoncaommo-partner-data',
+        version: 4,
+        purpose,
+        recordId
+    }), 'utf8');
+}
+
+function getCurrentEncryptionMaterial() {
     const secret = readEncryptionSecret(CURRENT_SECRET_ENV, 32);
     if (!secret) throw new Error(`${CURRENT_SECRET_ENV} is required for encrypted-data operations.`);
     const jwtSecret = String(process.env.JWT_SECRET || '').trim();
     if (jwtSecret && secret === jwtSecret) {
         throw new Error(`${CURRENT_SECRET_ENV} must be independent of JWT_SECRET.`);
     }
-    return deriveEncryptionKey(secret);
+    const key = derivePartnerEncryptionKey(secret);
+    return {
+        id: getPartnerEncryptionKeyId(key),
+        key,
+        legacyKey: deriveEncryptionKey(secret),
+        source: 'current'
+    };
 }
 
-function getExplicitLegacyEncryptionKey() {
-    const secret = readEncryptionSecret(LEGACY_SECRET_ENV);
-    return secret ? deriveEncryptionKey(secret) : null;
+function getPartnerEncryptionKeyring() {
+    const current = getCurrentEncryptionMaterial();
+    const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+    const configuredPreviousSecrets = String(process.env[PREVIOUS_SECRETS_ENV] || '')
+        .split(',')
+        .map(secret => secret.trim())
+        .filter(Boolean);
+    const legacySecret = readEncryptionSecret(LEGACY_SECRET_ENV);
+    if (legacySecret) configuredPreviousSecrets.push(legacySecret);
+    if (configuredPreviousSecrets.length > 8) {
+        throw new Error(`${PREVIOUS_SECRETS_ENV} supports at most 8 previous secrets.`);
+    }
+
+    const keyring = [current];
+    const seenKeysById = new Map([[current.id, current.key]]);
+    for (const secret of configuredPreviousSecrets) {
+        if (Buffer.byteLength(secret, 'utf8') < 32 && secret !== legacySecret) {
+            throw new Error(`${PREVIOUS_SECRETS_ENV} entries must contain at least 32 bytes.`);
+        }
+        if (isPlaceholderSecret(secret)) {
+            throw new Error(`${PREVIOUS_SECRETS_ENV} must not contain a template or placeholder value.`);
+        }
+        if (jwtSecret && secret === jwtSecret) {
+            throw new Error('Partner API-key encryption secrets must be independent of JWT_SECRET.');
+        }
+
+        const key = derivePartnerEncryptionKey(secret);
+        const id = getPartnerEncryptionKeyId(key);
+        const existingKey = seenKeysById.get(id);
+        if (existingKey) {
+            if (!existingKey.equals(key)) {
+                throw new Error('API-key encryption key identifier collision detected.');
+            }
+            continue;
+        }
+        seenKeysById.set(id, key);
+        keyring.push({
+            id,
+            key,
+            legacyKey: deriveEncryptionKey(secret),
+            source: 'previous'
+        });
+    }
+    return keyring;
+}
+
+function getPartnerEncryptionWriteVersion() {
+    const version = String(process.env[WRITE_VERSION_ENV] || 'v4').trim().toLowerCase();
+    if (!['v2', 'v4'].includes(version)) {
+        throw new Error(`${WRITE_VERSION_ENV} must be either v2 or v4.`);
+    }
+    return version;
 }
 
 try {
-    getCurrentEncryptionKey();
+    getPartnerEncryptionKeyring();
+    getPartnerEncryptionWriteVersion();
 } catch (error) {
-    console.error(`[CONFIG] ${CURRENT_SECRET_ENV} is unavailable; legacy API-key encryption and records encrypted with that key cannot be accessed.`);
+    console.error(`[CONFIG] Partner API-key encryption configuration is unavailable or invalid: ${String(error && error.message || 'unknown error').slice(0, 180)}`);
 }
 
-function encryptWithKey(value, key, versioned) {
+function encryptWithKey(value, key, versioned, versionPrefix = CIPHERTEXT_VERSION_PREFIX, aad = null) {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    if (aad) cipher.setAAD(aad);
     const encrypted = Buffer.concat([
         cipher.update(String(value), 'utf8'),
         cipher.final()
     ]);
     const encryptedKey = encrypted.toString('base64');
     return {
-        encryptedKey: versioned ? `${CIPHERTEXT_VERSION_PREFIX}${encryptedKey}` : encryptedKey,
+        encryptedKey: versioned ? `${versionPrefix}${encryptedKey}` : encryptedKey,
         iv: iv.toString('base64'),
         tag: cipher.getAuthTag().toString('base64')
     };
 }
 
-function encryptPartnerApiKey(value) {
-    return encryptWithKey(value, getCurrentEncryptionKey(), true);
+function encryptPartnerApiKey(value, context) {
+    const current = getCurrentEncryptionMaterial();
+    if (getPartnerEncryptionWriteVersion() === 'v2') {
+        return encryptWithKey(value, current.legacyKey, true, PREVIOUS_CIPHERTEXT_VERSION_PREFIX);
+    }
+    return encryptWithKey(
+        value,
+        current.key,
+        true,
+        `${PARTNER_CIPHERTEXT_VERSION_PREFIX}${current.id}:`,
+        createPartnerEncryptionAad(context)
+    );
 }
 
 function encryptLegacyPartnerApiKey(value, explicitLegacySecret) {
@@ -187,7 +1139,7 @@ function encryptLegacyPartnerApiKey(value, explicitLegacySecret) {
     return encryptWithKey(value, deriveEncryptionKey(secret), false);
 }
 
-function decryptWithKey(record, encryptedPayload, key) {
+function decryptWithKey(record, encryptedPayload, key, aad = null) {
     if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encryptedPayload)) {
         throw new Error('Encrypted value is not valid base64.');
     }
@@ -197,6 +1149,7 @@ function decryptWithKey(record, encryptedPayload, key) {
         throw new Error('Encrypted value has invalid AES-GCM parameters.');
     }
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    if (aad) decipher.setAAD(aad);
     decipher.setAuthTag(authTag);
     return Buffer.concat([
         decipher.update(Buffer.from(encryptedPayload, 'base64')),
@@ -204,28 +1157,254 @@ function decryptWithKey(record, encryptedPayload, key) {
     ]).toString('utf8');
 }
 
-function decryptPartnerApiKey(record) {
+function decryptPartnerApiKeyWithMetadata(record, context) {
     const encryptedValue = String(record && record.encrypted_key || '');
-    const isCurrentVersion = encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX);
-    const hasUnknownVersion = !isCurrentVersion && /^v\d+:/.test(encryptedValue);
+    const currentVersionMatch = encryptedValue.startsWith(PARTNER_CIPHERTEXT_VERSION_PREFIX)
+        ? encryptedValue.match(/^v4:([a-f0-9]{32}):(.*)$/s)
+        : null;
+    if (encryptedValue.startsWith(PARTNER_CIPHERTEXT_VERSION_PREFIX) && !currentVersionMatch) {
+        throw new Error('Encrypted value has an invalid key version header.');
+    }
+
+    const intermediateVersionMatch = encryptedValue.startsWith(INTERMEDIATE_PARTNER_CIPHERTEXT_VERSION_PREFIX)
+        ? encryptedValue.match(/^v3:([a-f0-9]{16}):(.*)$/s)
+        : null;
+    if (encryptedValue.startsWith(INTERMEDIATE_PARTNER_CIPHERTEXT_VERSION_PREFIX) && !intermediateVersionMatch) {
+        throw new Error('Encrypted value has an invalid key version header.');
+    }
+
+    const isPreviousVersion = encryptedValue.startsWith(PREVIOUS_CIPHERTEXT_VERSION_PREFIX);
+    const hasUnknownVersion = !currentVersionMatch && !intermediateVersionMatch &&
+        !isPreviousVersion && /^v\d+:/.test(encryptedValue);
     if (hasUnknownVersion) throw new Error('Encrypted value uses an unsupported key version.');
-    const payload = isCurrentVersion
-        ? encryptedValue.slice(CIPHERTEXT_VERSION_PREFIX.length)
-        : encryptedValue;
-    const currentKey = getCurrentEncryptionKey();
-    const legacyKey = isCurrentVersion ? null : getExplicitLegacyEncryptionKey();
-    const candidates = [currentKey];
-    if (legacyKey && !legacyKey.equals(currentKey)) candidates.push(legacyKey);
-    let lastError;
-    for (const key of candidates) {
+
+    const keyring = getPartnerEncryptionKeyring();
+    if (currentVersionMatch) {
+        const [, keyId, payload] = currentVersionMatch;
+        const candidate = keyring.find(material => material.id === keyId);
+        if (!candidate) {
+            const error = new Error('Encrypted value requires an unavailable API key encryption key.');
+            error.code = 'API_KEY_ENCRYPTION_KEY_UNAVAILABLE';
+            error.encryptedKeyId = keyId;
+            error.activeKeyId = keyring[0].id;
+            throw error;
+        }
         try {
-            return decryptWithKey(record, payload, key);
+            return {
+                value: decryptWithKey(record, payload, candidate.key, createPartnerEncryptionAad(context)),
+                keySource: candidate.source,
+                needsReencryption: candidate.source !== 'current'
+            };
+        } catch (cause) {
+            const error = new Error('Encrypted value could not be authenticated with the configured keyring.', { cause });
+            error.code = 'ENCRYPTED_VALUE_AUTH_FAILED';
+            error.encryptedKeyId = keyId;
+            error.activeKeyId = keyring[0].id;
+            throw error;
+        }
+    }
+
+    if (intermediateVersionMatch) {
+        const [, legacyKeyId, payload] = intermediateVersionMatch;
+        const candidate = keyring.find(material =>
+            getPartnerEncryptionKeyId(material.legacyKey).slice(0, 16) === legacyKeyId
+        );
+        if (!candidate) {
+            const error = new Error('Encrypted value requires an unavailable API key encryption key.');
+            error.code = 'API_KEY_ENCRYPTION_KEY_UNAVAILABLE';
+            error.encryptedKeyId = legacyKeyId;
+            error.activeKeyId = keyring[0].id;
+            throw error;
+        }
+        try {
+            return {
+                value: decryptWithKey(record, payload, candidate.legacyKey),
+                keySource: candidate.source,
+                needsReencryption: true
+            };
+        } catch (cause) {
+            const error = new Error('Encrypted value could not be authenticated with the configured keyring.', { cause });
+            error.code = 'ENCRYPTED_VALUE_AUTH_FAILED';
+            error.encryptedKeyId = legacyKeyId;
+            error.activeKeyId = keyring[0].id;
+            throw error;
+        }
+    }
+
+    const payload = isPreviousVersion
+        ? encryptedValue.slice(PREVIOUS_CIPHERTEXT_VERSION_PREFIX.length)
+        : encryptedValue;
+    let lastError;
+    for (const candidate of keyring) {
+        try {
+            return {
+                value: decryptWithKey(record, payload, candidate.legacyKey),
+                keySource: candidate.source,
+                needsReencryption: true
+            };
         } catch (error) {
             lastError = error;
         }
     }
-    throw new Error('Encrypted value could not be authenticated with the configured key versions.', {
+    const error = new Error('Encrypted value could not be authenticated with the configured key versions.', {
         cause: lastError
+    });
+    error.code = 'ENCRYPTED_VALUE_AUTH_FAILED';
+    error.activeKeyId = keyring[0].id;
+    throw error;
+}
+
+async function migratePartnerEncryptionTable(client, table) {
+    const batchSize = 100;
+    const activeKeyId = getCurrentEncryptionMaterial().id;
+    const currentCiphertextPattern = `${PARTNER_CIPHERTEXT_VERSION_PREFIX}${activeKeyId}:%`;
+    let cursor = null;
+    let scanned = 0;
+    let migrated = 0;
+    let failed = 0;
+    let consecutiveFailures = 0;
+
+    while (true) {
+        const { rows } = await client.query(
+            `SELECT ${table.idColumn} AS record_id,
+                    ${table.encryptedColumn} AS encrypted_key,
+                    ${table.ivColumn} AS encryption_iv,
+                    ${table.tagColumn} AS encryption_tag
+             FROM public.${table.name}
+             WHERE ($1::text IS NULL OR ${table.idColumn} > $1::text)
+               AND COALESCE(${table.encryptedColumn}, '') <> ''
+               AND ${table.encryptedColumn} NOT LIKE $2
+             ORDER BY ${table.idColumn}
+             LIMIT $3`,
+            [cursor, currentCiphertextPattern, batchSize]
+        );
+        if (!rows.length) break;
+
+        for (const row of rows) {
+            cursor = String(row.record_id);
+            scanned += 1;
+            try {
+                const context = {
+                    purpose: table.purpose,
+                    recordId: cursor
+                };
+                const decrypted = decryptPartnerApiKeyWithMetadata(row, context);
+                if (!decrypted.needsReencryption) {
+                    consecutiveFailures = 0;
+                    continue;
+                }
+                const refreshedCiphertext = encryptPartnerApiKey(decrypted.value, context);
+                const update = await client.query(
+                    `UPDATE public.${table.name}
+                     SET ${table.encryptedColumn} = $1,
+                         ${table.ivColumn} = $2,
+                         ${table.tagColumn} = $3
+                     WHERE ${table.idColumn} = $4
+                       AND ${table.encryptedColumn} = $5
+                       AND ${table.ivColumn} = $6
+                       AND ${table.tagColumn} = $7`,
+                    [
+                        refreshedCiphertext.encryptedKey,
+                        refreshedCiphertext.iv,
+                        refreshedCiphertext.tag,
+                        cursor,
+                        row.encrypted_key,
+                        row.encryption_iv,
+                        row.encryption_tag
+                    ]
+                );
+                migrated += update.rowCount || 0;
+                consecutiveFailures = 0;
+            } catch (error) {
+                failed += 1;
+                consecutiveFailures += 1;
+                if (failed <= 3) {
+                    console.warn('[ENCRYPTION] Partner ciphertext migration row failed:',
+                        error.code || error.name || 'Error');
+                }
+                if (consecutiveFailures >= 10) {
+                    console.warn('[ENCRYPTION] Partner ciphertext migration paused after repeated failures.');
+                    return { scanned, migrated, failed, paused: true };
+                }
+            }
+        }
+
+        if (rows.length < batchSize) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+
+    return { scanned, migrated, failed, paused: false };
+}
+
+async function migratePartnerEncryptedData() {
+    if (getPartnerEncryptionWriteVersion() !== 'v4') return;
+    const keyring = getPartnerEncryptionKeyring();
+    if (keyring.length < 2) return;
+
+    const client = await pool.connect();
+    let lockAcquired = false;
+    try {
+        const lockResult = await client.query(
+            'SELECT pg_try_advisory_lock(hashtext($1), hashtext($2)) AS acquired',
+            ['tyoncaommo', 'partner-encryption-migration']
+        );
+        lockAcquired = Boolean(lockResult.rows[0] && lockResult.rows[0].acquired);
+        if (!lockAcquired) return;
+
+        const tables = [
+            {
+                name: 'user_api_keys',
+                idColumn: 'username',
+                encryptedColumn: 'encrypted_key',
+                ivColumn: 'encryption_iv',
+                tagColumn: 'encryption_tag',
+                purpose: 'user_api_key'
+            },
+            {
+                name: 'telegram_order_messages',
+                idColumn: 'start_key',
+                encryptedColumn: 'message_text_encrypted',
+                ivColumn: 'message_text_iv',
+                tagColumn: 'message_text_tag',
+                purpose: 'telegram_order_message'
+            }
+        ];
+        const results = {};
+        for (const table of tables) {
+            try {
+                results[table.name] = await migratePartnerEncryptionTable(client, table);
+            } catch (error) {
+                results[table.name] = {
+                    scanned: 0,
+                    migrated: 0,
+                    failed: 1,
+                    errorCode: error.code || error.name || 'Error'
+                };
+            }
+        }
+        console.info('[ENCRYPTION] Partner ciphertext migration finished:', JSON.stringify(results));
+    } finally {
+        if (lockAcquired) {
+            try {
+                await client.query(
+                    'SELECT pg_advisory_unlock(hashtext($1), hashtext($2))',
+                    ['tyoncaommo', 'partner-encryption-migration']
+                );
+            } catch (error) {
+                console.warn('[ENCRYPTION] Partner ciphertext migration lock release failed:',
+                    error.code || error.name || 'Error');
+            }
+        }
+        client.release();
+    }
+}
+
+function startPartnerEncryptionMigration() {
+    setImmediate(() => {
+        migratePartnerEncryptedData().catch(error => {
+            console.error('[ENCRYPTION] Partner ciphertext migration could not start:',
+                error.code || error.name || 'Error');
+        });
     });
 }
 
@@ -418,14 +1597,7 @@ function isSameBankKeyMaterial(keyMaterial, otherSecret) {
 }
 
 function hasLegacyBankEncryptionKey() {
-    for (const [name, minBytes] of [[CURRENT_SECRET_ENV, 32], [LEGACY_SECRET_ENV, 1]]) {
-        try {
-            if (readEncryptionSecret(name, minBytes)) return true;
-        } catch {
-            // Invalid key material is not considered recoverable.
-        }
-    }
-    return false;
+    return getPartnerLegacyEncryptionKeys().length > 0;
 }
 
 function encryptBankAead(value, key, aad) {
@@ -555,18 +1727,7 @@ function decryptLegacyBankDetails(record) {
     const payload = encryptedValue.startsWith(CIPHERTEXT_VERSION_PREFIX)
         ? encryptedValue.slice(CIPHERTEXT_VERSION_PREFIX.length)
         : encryptedValue;
-    const candidates = [];
-    for (const name of [CURRENT_SECRET_ENV, LEGACY_SECRET_ENV]) {
-        try {
-            const secret = readEncryptionSecret(name, name === CURRENT_SECRET_ENV ? 32 : 1);
-            if (secret && secret !== String(JWT_SECRET || '').trim()) {
-                const key = deriveEncryptionKey(secret);
-                if (!candidates.some(existing => existing.equals(key))) candidates.push(key);
-            }
-        } catch {
-            // Invalid legacy key material is skipped; no secret content is exposed.
-        }
-    }
+    const candidates = getPartnerLegacyEncryptionKeys();
     for (const key of candidates) {
         try {
             return JSON.parse(decryptWithKey({
@@ -1617,7 +2778,10 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
       }
       let encryptedText = { encryptedKey: '', iv: '', tag: '' };
       try {
-        encryptedText = encryptPartnerApiKey(String(messageText || ''));
+        encryptedText = encryptPartnerApiKey(String(messageText || ''), {
+          purpose: 'telegram_order_message',
+          recordId: existingOffer.start_key
+        });
       } catch (_) {
         // The order can still be reconstructed from its source row.
       }
@@ -1658,7 +2822,10 @@ async function sendGroupOrderOffer(orderType, orderId, messageText, { terminal =
 
     let encryptedText;
     try {
-      encryptedText = encryptPartnerApiKey(String(messageText || ''));
+      encryptedText = encryptPartnerApiKey(String(messageText || ''), {
+        purpose: 'telegram_order_message',
+        recordId: startKey
+      });
       await client.query(
         `INSERT INTO public.telegram_order_messages
            (start_key, order_type, order_id, order_internal_id, chat_id, message_text_encrypted,
@@ -1854,13 +3021,44 @@ async function loadTelegramOrderOffer(startKey) {
   );
   const row = rows[0];
   if (!row) return null;
-  let messageText = String(row.message_text_encrypted || '')
-    ? decryptPartnerApiKey({
-        encrypted_key: row.message_text_encrypted,
-        encryption_iv: row.message_text_iv,
-        encryption_tag: row.message_text_tag
-      })
-    : await buildTelegramOrderMessageFromSource(row.order_type, row.order_id);
+  let messageText;
+  if (String(row.message_text_encrypted || '')) {
+    const encryptedRecord = {
+      encrypted_key: row.message_text_encrypted,
+      encryption_iv: row.message_text_iv,
+      encryption_tag: row.message_text_tag
+    };
+    const encryptionContext = {
+      purpose: 'telegram_order_message',
+      recordId: row.start_key
+    };
+    const decrypted = decryptPartnerApiKeyWithMetadata(encryptedRecord, encryptionContext);
+    messageText = decrypted.value;
+    if (decrypted.needsReencryption && getPartnerEncryptionWriteVersion() === 'v4') {
+      const refreshedCiphertext = encryptPartnerApiKey(messageText, encryptionContext);
+      try {
+        await pool.query(
+          `UPDATE public.telegram_order_messages
+           SET message_text_encrypted = $1, message_text_iv = $2, message_text_tag = $3
+           WHERE start_key = $4 AND message_text_encrypted = $5
+             AND message_text_iv = $6 AND message_text_tag = $7`,
+          [
+            refreshedCiphertext.encryptedKey,
+            refreshedCiphertext.iv,
+            refreshedCiphertext.tag,
+            row.start_key,
+            row.message_text_encrypted,
+            row.message_text_iv,
+            row.message_text_tag
+          ]
+        );
+      } catch (migrationError) {
+        console.warn('[ENCRYPTION] Telegram ciphertext migration failed:', migrationError.code || migrationError.name || 'Error');
+      }
+    }
+  } else {
+    messageText = await buildTelegramOrderMessageFromSource(row.order_type, row.order_id);
+  }
   const displayOrderNumber = await getTelegramOfferDisplayOrderNumber(row.order_type, row.order_id);
   if (displayOrderNumber) {
     messageText = messageText.replace(
@@ -10712,6 +11910,9 @@ app.use((req, res, next) => {
     };
     return next();
 });
+
+const temporaryEmail = createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivityAfterChange, getClientIp });
+temporaryEmail.registerRoutes(app);
 
 setupTelegramWebhook(app);
 
@@ -21604,26 +22805,64 @@ app.delete('/api/user/friends/blocks/:username', requireUserSession, requireActi
 app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const rotate = Boolean(req.body && req.body.rotate === true);
+    let client;
+    let transactionOpen = false;
     try {
-        const existing = await pool.query(
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transactionOpen = true;
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+            ['public-api-key', String(req.username).toLowerCase()]
+        );
+        const existing = await client.query(
             `SELECT encrypted_key, encryption_iv, encryption_tag, created_at
-             FROM public.user_api_keys WHERE username = $1`,
+             FROM public.user_api_keys WHERE username = $1 FOR UPDATE`,
             [req.username]
         );
         if (existing.rows.length && !rotate) {
+            const encryptedRecord = existing.rows[0];
+            const encryptionContext = {
+                purpose: 'user_api_key',
+                recordId: req.username
+            };
+            const decrypted = decryptPartnerApiKeyWithMetadata(encryptedRecord, encryptionContext);
+            if (decrypted.needsReencryption && getPartnerEncryptionWriteVersion() === 'v4') {
+                const refreshedCiphertext = encryptPartnerApiKey(decrypted.value, encryptionContext);
+                await client.query(
+                    `UPDATE public.user_api_keys
+                     SET encrypted_key = $1, encryption_iv = $2, encryption_tag = $3
+                     WHERE username = $4 AND encrypted_key = $5
+                       AND encryption_iv = $6 AND encryption_tag = $7`,
+                    [
+                        refreshedCiphertext.encryptedKey,
+                        refreshedCiphertext.iv,
+                        refreshedCiphertext.tag,
+                        req.username,
+                        encryptedRecord.encrypted_key,
+                        encryptedRecord.encryption_iv,
+                        encryptedRecord.encryption_tag
+                    ]
+                );
+            }
+            await client.query('COMMIT');
+            transactionOpen = false;
             return res.json({
                 success: true,
                 data: {
-                    key: decryptPartnerApiKey(existing.rows[0]),
-                    createdAt: existing.rows[0].created_at
+                    key: decrypted.value,
+                    createdAt: encryptedRecord.created_at
                 }
             });
         }
 
         const key = `tcmmo_apikey_${crypto.randomBytes(32).toString('hex')}`;
-        const encrypted = encryptPartnerApiKey(key);
+        const encrypted = encryptPartnerApiKey(key, {
+            purpose: 'user_api_key',
+            recordId: req.username
+        });
         const keyHash = crypto.createHash('sha256').update(key).digest('hex');
-        const saved = await pool.query(
+        const saved = await client.query(
             `INSERT INTO public.user_api_keys
                  (username, key_hash, encrypted_key, encryption_iv, encryption_tag, created_at)
              VALUES ($1, $2, $3, $4, $5, NOW())
@@ -21636,18 +22875,31 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
              RETURNING created_at`,
             [req.username, keyHash, encrypted.encryptedKey, encrypted.iv, encrypted.tag]
         );
+        await client.query('COMMIT');
+        transactionOpen = false;
         return res.json({
             success: true,
             data: { key, createdAt: saved.rows[0].created_at }
         });
     } catch (error) {
-        const encryptionConfigurationError = String(error && error.message || '')
-            .startsWith(`${CURRENT_SECRET_ENV} `);
+        if (client && transactionOpen) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rollbackError) {
+                console.error('[PARTNER_API_KEY] transaction_rollback_failed:', rollbackError.code || rollbackError.name || 'Error');
+            }
+            transactionOpen = false;
+        }
+        const errorMessage = String(error && error.message || '');
+        const encryptionConfigurationError = [CURRENT_SECRET_ENV, LEGACY_SECRET_ENV, PREVIOUS_SECRETS_ENV, WRITE_VERSION_ENV]
+            .some(environmentName => errorMessage.startsWith(`${environmentName} `)) ||
+            errorMessage.startsWith('Partner API-key encryption secrets ') ||
+            errorMessage.startsWith('API-key encryption key identifier collision ');
         if (encryptionConfigurationError) {
-            console.error('[PARTNER_API_KEY] API key encryption secret is missing or invalid.');
+            console.error('[PARTNER_API_KEY] API key encryption keyring is missing or invalid.');
             return res.status(503).json({
                 success: false,
-                code: 'API_KEY_ENCRYPTION_NOT_CONFIGURED',
+                code: 'API_KEY_ENCRYPTION_KEYRING_INVALID',
                 error: 'Dịch vụ API key chưa được cấu hình. Hãy đặt API_KEY_ENCRYPTION_SECRET (ít nhất 32 byte và khác JWT_SECRET) trong biến môi trường của server.'
             });
         }
@@ -21658,6 +22910,23 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
             });
         }
         const requestId = String(req.requestId || '').slice(0, 64) || null;
+        if (['API_KEY_ENCRYPTION_KEY_UNAVAILABLE', 'ENCRYPTED_VALUE_AUTH_FAILED'].includes(error && error.code)) {
+            console.warn('[PARTNER_API_KEY] stored_key_cannot_be_decrypted ' + JSON.stringify({
+                requestId,
+                encryptedKeyId: /^[a-f0-9]{16,32}$/i.test(String(error.encryptedKeyId || ''))
+                    ? error.encryptedKeyId
+                    : null,
+                activeKeyId: /^[a-f0-9]{32}$/i.test(String(error.activeKeyId || ''))
+                    ? error.activeKeyId
+                    : null
+            }));
+            return res.status(409).json({
+                success: false,
+                code: 'API_KEY_ENCRYPTION_KEY_MISMATCH',
+                requestId,
+                error: 'API key đã lưu không giải mã được bằng keyring hiện tại. Hãy cấu hình khóa cũ trong API_KEY_ENCRYPTION_PREVIOUS_SECRETS hoặc tạo key mới nếu không còn khóa cũ.'
+            });
+        }
         console.error('[PARTNER_API_KEY] request_failed ' + JSON.stringify({
             requestId,
             errorName: String(error && error.name || 'Error').slice(0, 64),
@@ -21676,6 +22945,8 @@ app.post('/api/user/public-api-key', requireUserSession, requireActiveUser, asyn
                 ? `Không thể tải hoặc tạo API key. Mã yêu cầu: ${requestId}`
                 : 'Không thể tải hoặc tạo API key.'
         });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -29566,6 +30837,7 @@ app.use((err, req, res, next) => {
 async function startServer() {
     initializeBankEncryptionCrypto();
     await initDB();
+    await temporaryEmail.initialize();
     await validateBankEncryptionDatabaseConnection(pool);
     await initApiRateLimitTables();
     await initSePayPaymentIndexes();
@@ -29600,6 +30872,8 @@ async function startServer() {
         console.warn('[TG] Could not clean up duplicate order messages:', error.message);
     }
 
+    temporaryEmail.startJobs();
+
     const adminIpBlockRefresh = setInterval(() => {
         refreshAdminIpBlockSet().catch(error => {
             console.error('Không thể đồng bộ danh sách chặn IP admin:', error.message);
@@ -29626,6 +30900,7 @@ async function startServer() {
             `BOT_ENCRYPTION_CONNECTION=${bankHealth.diagnostics.BOT_ENCRYPTION_CONNECTION} ` +
             `errorCode=${bankHealth.lastErrorCode || bankHealth.botEncryptionErrorCode || 'none'}`);
         startBackgroundJobs();
+        startPartnerEncryptionMigration();
         if (SEPAY_CHECKOUT_CONFIGURED) {
             runSepayReconciliationSweep();
             sepayReconciliationInterval = setInterval(runSepayReconciliationSweep, 60000);
@@ -29685,6 +30960,7 @@ async function startServer() {
         server.close(async closeError => {
             try {
                 if (closeError) throw closeError;
+                await temporaryEmail.stopJobs();
                 await Promise.all([pool.end(), emailLogPool.end()]);
                 clearTimeout(forceExit);
                 process.exit(finalExitCode);
