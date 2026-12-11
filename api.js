@@ -80,12 +80,21 @@ function loadConfig(env = process.env) {
         ...TEMP_MAIL_DEFAULTS,
         allowedDomains,
         defaultDomain: normalizeDomain(String(env.TEMP_MAIL_DEFAULT_DOMAIN || '')),
-        awsRegion: String(env.AWS_REGION || '').trim(),
+        // AWS SDK deployments commonly use AWS_DEFAULT_REGION, and the queue
+        // URL is itself an authoritative source when AWS_REGION is omitted.
+        awsRegion: String(env.AWS_REGION || env.AWS_DEFAULT_REGION || '').trim(),
         s3Bucket: String(env.AWS_SES_INBOUND_S3_BUCKET || '').trim(),
         s3Prefix: String(env.AWS_SES_INBOUND_S3_PREFIX == null ? 'inbound/' : env.AWS_SES_INBOUND_S3_PREFIX).trim(),
         sqsQueueUrl: String(env.AWS_SES_INBOUND_SQS_QUEUE_URL || '').trim(),
         snsTopicArn: String(env.AWS_SES_INBOUND_SNS_TOPIC_ARN || '').trim()
     };
+    if (!config.awsRegion && config.sqsQueueUrl) {
+        try {
+            const queueUrl = new URL(config.sqsQueueUrl);
+            const queueRegion = queueUrl.hostname.match(/^sqs(?:-fips)?[.-]([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/i);
+            if (queueRegion) config.awsRegion = queueRegion[1];
+        } catch (_) { /* The standard validation below reports an invalid queue URL. */ }
+    }
     if (config.customLocalPartMinLength > config.customLocalPartMaxLength) {
         throw new Error('Temporary-email custom local-part minimum length must not exceed maximum length.');
     }
@@ -93,36 +102,39 @@ function loadConfig(env = process.env) {
         throw new Error('TEMP_MAIL_DEFAULT_DOMAIN is invalid.');
     }
     if (enabled) {
-        if (provider !== 'aws-ses-sqs') throw new Error('TEMP_MAIL_PROVIDER must be aws-ses-sqs when TEMP_MAIL_ENABLED=true.');
-        if (!config.allowedDomains.length) throw new Error('TEMP_MAIL_ALLOWED_DOMAINS is required when TEMP_MAIL_ENABLED=true.');
+        const configurationIssues = [];
+        if (provider !== 'aws-ses-sqs') configurationIssues.push('TEMP_MAIL_PROVIDER must be aws-ses-sqs');
+        if (!config.allowedDomains.length) configurationIssues.push('TEMP_MAIL_ALLOWED_DOMAINS is required');
         if (!config.defaultDomain || !config.allowedDomains.includes(config.defaultDomain)) {
-            throw new Error('TEMP_MAIL_DEFAULT_DOMAIN must be one of the allowed domains.');
+            configurationIssues.push('TEMP_MAIL_DEFAULT_DOMAIN must be one of TEMP_MAIL_ALLOWED_DOMAINS');
         }
         if (!/^[a-z0-9-]{3,32}$/i.test(config.awsRegion)) {
-            throw new Error('AWS_REGION is required and must be a valid AWS region identifier.');
+            configurationIssues.push('AWS_REGION (or AWS_DEFAULT_REGION / region in AWS_SES_INBOUND_SQS_QUEUE_URL) is required and must be valid');
         }
         if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i.test(config.s3Bucket)) {
-            throw new Error('AWS_SES_INBOUND_S3_BUCKET is required and must be a valid S3 bucket name.');
+            configurationIssues.push('AWS_SES_INBOUND_S3_BUCKET is required and must be a valid S3 bucket name');
         }
         if (!config.s3Prefix || !config.s3Prefix.endsWith('/') || config.s3Prefix.startsWith('/') ||
             /[\u0000-\u001f\u007f]/.test(config.s3Prefix) || config.s3Prefix.includes('\\') ||
             config.s3Prefix.split('/').some(part => part === '..')) {
-            throw new Error('AWS_SES_INBOUND_S3_PREFIX must be a safe, relative object-key prefix ending in /.');
+            configurationIssues.push('AWS_SES_INBOUND_S3_PREFIX must be a safe relative prefix ending in /');
         }
         let queueUrl;
         try { queueUrl = new URL(config.sqsQueueUrl); } catch (_) { queueUrl = null; }
         if (!queueUrl || queueUrl.protocol !== 'https:' ||
             !/^sqs(?:-fips)?[.-][a-z0-9-]+\.amazonaws\.com(?:\.cn)?$/i.test(queueUrl.hostname)) {
-            throw new Error('AWS_SES_INBOUND_SQS_QUEUE_URL must be an HTTPS AWS SQS queue URL.');
-        }
-        const queueRegion = queueUrl.hostname.match(/^sqs(?:-fips)?[.-]([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/i);
-        if (!queueRegion || queueRegion[1] !== config.awsRegion) {
-            throw new Error('AWS_SES_INBOUND_SQS_QUEUE_URL must use AWS_REGION.');
+            configurationIssues.push('AWS_SES_INBOUND_SQS_QUEUE_URL must be an HTTPS AWS SQS queue URL');
+        } else {
+            const queueRegion = queueUrl.hostname.match(/^sqs(?:-fips)?[.-]([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/i);
+            if (!queueRegion || queueRegion[1] !== config.awsRegion) {
+                configurationIssues.push('AWS_SES_INBOUND_SQS_QUEUE_URL must use the configured AWS region');
+            }
         }
         const topicMatch = config.snsTopicArn.match(/^arn:(aws|aws-us-gov|aws-cn):sns:([a-z0-9-]+):\d{12}:[A-Za-z0-9_-]+$/);
         if (!topicMatch || topicMatch[2] !== config.awsRegion) {
-            throw new Error('AWS_SES_INBOUND_SNS_TOPIC_ARN must be a valid SNS topic ARN in AWS_REGION.');
+            configurationIssues.push('AWS_SES_INBOUND_SNS_TOPIC_ARN must be a valid SNS topic ARN in the configured AWS region');
         }
+        if (configurationIssues.length) throw new Error(configurationIssues.join('; '));
     } else if (!['disabled', 'aws-ses-sqs'].includes(provider)) {
         throw new Error('TEMP_MAIL_PROVIDER must be disabled or aws-ses-sqs.');
     }
@@ -347,48 +359,95 @@ function detectOtpCode(subject, body) {
 }
 
 function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivityAfterChange, getClientIp, env = process.env }) {
-    const config = loadConfig(env);
-    const migrationSql = fs.readFileSync(path.join(__dirname, 'migrations', '20261211_temporary_email.sql'), 'utf8');
+    let config;
+    let configurationErrorCode = null;
+    try {
+        config = loadConfig(env);
+    } catch (error) {
+        // Temporary email is an optional subsystem. An incomplete AWS/SES
+        // setup must not prevent the main API from starting; keep the endpoint
+        // available in its normal disabled state and make the reason visible.
+        configurationErrorCode = 'TEMP_MAIL_CONFIGURATION_INVALID';
+        console.error(`[TEMP_MAIL] Disabled because its configuration is incomplete or invalid: ${error.message}`);
+        config = loadConfig({
+            ...env,
+            TEMP_MAIL_ENABLED: 'false',
+            TEMP_MAIL_PROVIDER: 'disabled',
+            TEMP_MAIL_ALLOWED_DOMAINS: '',
+            TEMP_MAIL_DEFAULT_DOMAIN: ''
+        });
+    }
     const state = {
         activeDomains: new Set(), workerRunning: false, workerReady: false,
         workerLastErrorCode: null, workerLastSuccessAt: null, workerFailureCount: 0,
         workerPromise: null, cleanupTimer: null, stopping: false,
+        initialized: false, initializationErrorCode: configurationErrorCode, initializationAttempts: 0,
         sqsClient: null, s3Client: null, sqsCommands: null, s3Commands: null
     };
 
     async function initialize() {
-        await pool.query(migrationSql);
-        for (const domain of config.allowedDomains) {
-            await pool.query(
-                `INSERT INTO public.temp_email_domains (domain, is_active, verified_at)
-                 VALUES ($1, TRUE, NOW()) ON CONFLICT (domain) DO NOTHING`, [domain]
-            );
+        if (!config.enabled) return;
+        const maximumAttempts = 3;
+        for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+            state.initializationAttempts = attempt;
+            try {
+                const migrationSql = fs.readFileSync(path.join(__dirname, 'migrations', '20261211_temporary_email.sql'), 'utf8');
+                await pool.query(migrationSql);
+                for (const domain of config.allowedDomains) {
+                    await pool.query(
+                        `INSERT INTO public.temp_email_domains (domain, is_active, verified_at)
+                         VALUES ($1, TRUE, NOW()) ON CONFLICT (domain) DO NOTHING`, [domain]
+                    );
+                }
+                await pool.query(
+                    `UPDATE public.temp_email_domains SET is_active = FALSE, updated_at = NOW()
+                     WHERE NOT (domain = ANY($1::text[])) AND is_active = TRUE`, [config.allowedDomains]
+                );
+                const { rows } = await pool.query(
+                    `SELECT domain FROM public.temp_email_domains
+                     WHERE is_active = TRUE AND verified_at IS NOT NULL AND domain = ANY($1::text[])`, [config.allowedDomains]
+                );
+                state.activeDomains = new Set(rows.map(row => row.domain));
+                state.initialized = true;
+                state.initializationErrorCode = null;
+                if (attempt > 1) {
+                    console.info(JSON.stringify({ level: 'info', event: 'temporary_email_initialization_recovered',
+                        attempt, timestamp: new Date().toISOString() }));
+                }
+                return;
+            } catch (error) {
+                const errorCode = String(error && (error.code || error.name) || 'INITIALIZATION_FAILED')
+                    .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || 'INITIALIZATION_FAILED';
+                state.initializationErrorCode = errorCode;
+                state.activeDomains.clear();
+                if (attempt === maximumAttempts) {
+                    console.error(JSON.stringify({ level: 'error', event: 'temporary_email_initialization_skipped',
+                        attempts: maximumAttempts, errorCode, timestamp: new Date().toISOString() }));
+                    return;
+                }
+                console.warn(JSON.stringify({ level: 'warn', event: 'temporary_email_initialization_retry',
+                    attempt, maximumAttempts, errorCode, timestamp: new Date().toISOString() }));
+                await new Promise(resolve => setTimeout(resolve, 250 * (2 ** (attempt - 1))));
+            }
         }
-        await pool.query(
-            `UPDATE public.temp_email_domains SET is_active = FALSE, updated_at = NOW()
-             WHERE NOT (domain = ANY($1::text[])) AND is_active = TRUE`, [config.allowedDomains]
-        );
-        const { rows } = await pool.query(
-            `SELECT domain FROM public.temp_email_domains
-             WHERE is_active = TRUE AND verified_at IS NOT NULL AND domain = ANY($1::text[])`, [config.allowedDomains]
-        );
-        state.activeDomains = new Set(rows.map(row => row.domain));
     }
 
     function publicStatus() {
-        const domains = config.enabled ? [...state.activeDomains].sort() : [];
+        const enabled = Boolean(config.enabled && state.initialized && !state.initializationErrorCode);
+        const domains = enabled ? [...state.activeDomains].sort() : [];
         return {
-            enabled: config.enabled,
-            ready: Boolean(config.enabled && domains.length && state.workerRunning && state.workerReady && !state.workerLastErrorCode),
-            provider: config.enabled ? config.provider : 'disabled',
+            enabled,
+            ready: Boolean(enabled && domains.length && state.workerRunning && state.workerReady && !state.workerLastErrorCode),
+            provider: enabled ? config.provider : 'disabled',
             domains,
-            defaultDomain: config.enabled ? (domains.includes(config.defaultDomain) ? config.defaultDomain : (domains[0] || '')) : '',
+            defaultDomain: enabled ? (domains.includes(config.defaultDomain) ? config.defaultDomain : (domains[0] || '')) : '',
             ttlHours: config.defaultTtlHours,
             customLocalPartMinLength: config.customLocalPartMinLength,
             customLocalPartMaxLength: config.customLocalPartMaxLength,
             maxMessagesPerMailbox: config.maxMessagesPerMailbox,
-            workerStatus: !config.enabled ? 'disabled' : state.workerReady ? 'running' :
-                state.workerLastErrorCode ? 'error' : 'starting'
+            workerStatus: !enabled ? 'disabled' : state.workerReady ? 'running' :
+                state.workerLastErrorCode ? 'error' : 'starting',
+            ...(state.initializationErrorCode ? { errorCode: state.initializationErrorCode } : {})
         };
     }
 
@@ -445,7 +504,7 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
     }
 
     function requireEnabled(res) {
-        if (config.enabled) return true;
+        if (publicStatus().enabled) return true;
         res.status(503).json({ success: false, enabled: false, error: 'Dịch vụ hộp thư tạm thời chưa được cấu hình và kích hoạt.' });
         return false;
     }
@@ -546,6 +605,7 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
 
         if (typeof requireAdminToken === 'function') {
             app.get('/api/admin/temporary-email/domains', requireAdminToken, async (req, res) => {
+                if (!publicStatus().enabled) return res.status(503).json({ success: false, ...publicStatus() });
                 const { rows } = await pool.query(
                     `SELECT domain, is_active, verified_at, updated_at FROM public.temp_email_domains
                      WHERE domain = ANY($1::text[]) ORDER BY domain`, [config.allowedDomains]
@@ -554,6 +614,7 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
             });
 
             app.patch('/api/admin/temporary-email/domains/:domain', requireAdminToken, async (req, res) => {
+                if (!publicStatus().enabled) return res.status(503).json({ success: false, ...publicStatus() });
                 const domain = normalizeDomain(String(req.params.domain || ''));
                 const active = req.body && req.body.active;
                 if (!domain || !config.allowedDomains.includes(domain) || typeof active !== 'boolean') {
@@ -576,6 +637,7 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
             });
 
             app.get('/api/admin/temporary-email/health', requireAdminToken, async (req, res) => {
+                if (!publicStatus().enabled) return res.status(503).json({ success: false, ...publicStatus() });
                 const { rows } = await pool.query(
                     `SELECT
                         (SELECT COUNT(*)::int FROM public.temp_email_mailboxes m
@@ -740,12 +802,14 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
 
     async function workerLoop() {
         state.workerRunning = true;
+        let consecutiveReceiveFailures = 0;
         while (!state.stopping) {
             try {
                 const response = await state.sqsClient.send(new state.sqsCommands.ReceiveMessageCommand({
                     QueueUrl: config.sqsQueueUrl, MaxNumberOfMessages: config.workerBatchSize,
                     WaitTimeSeconds: 20, MessageAttributeNames: ['All'], AttributeNames: ['ApproximateReceiveCount']
                 }));
+                consecutiveReceiveFailures = 0;
                 state.workerReady = true;
                 state.workerLastErrorCode = null;
                 state.workerLastSuccessAt = new Date().toISOString();
@@ -759,8 +823,17 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
                     } catch (error) { logWorkerFailure(error); }
                 }
             } catch (error) {
+                consecutiveReceiveFailures += 1;
                 logWorkerFailure(error);
                 if (state.stopping) break;
+                if (consecutiveReceiveFailures >= 3) {
+                    state.initializationErrorCode = 'TEMP_MAIL_WORKER_UNAVAILABLE';
+                    state.activeDomains.clear();
+                    console.error(JSON.stringify({ level: 'error', event: 'temporary_email_worker_skipped',
+                        consecutiveFailures: consecutiveReceiveFailures,
+                        errorCode: state.workerLastErrorCode || 'UNKNOWN', timestamp: new Date().toISOString() }));
+                    break;
+                }
                 await new Promise(resolve => setTimeout(resolve, config.pollIntervalMs));
             }
         }
@@ -782,10 +855,10 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
 
     function startJobs() {
         state.stopping = false;
+        if (!publicStatus().enabled) return;
         state.cleanupTimer = setInterval(cleanupExpired, config.cleanupIntervalMinutes * 60 * 1000);
         state.cleanupTimer.unref();
         cleanupExpired();
-        if (!config.enabled) return;
         let sqs;
         let s3;
         try {
@@ -793,6 +866,8 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
             s3 = require('@aws-sdk/client-s3');
         } catch (error) {
             logWorkerFailure({ code: 'AWS_SDK_DEPENDENCY_MISSING' });
+            state.initializationErrorCode = 'AWS_SDK_DEPENDENCY_MISSING';
+            state.activeDomains.clear();
             return;
         }
         state.sqsCommands = sqs;
@@ -802,6 +877,8 @@ function createTemporaryEmailModule({ pool, requireAdminToken, recordAdminActivi
             state.s3Client = new s3.S3Client({ region: config.awsRegion });
         } catch (error) {
             logWorkerFailure(error);
+            state.initializationErrorCode = 'AWS_CLIENT_INITIALIZATION_FAILED';
+            state.activeDomains.clear();
             return;
         }
         state.workerReady = false;
