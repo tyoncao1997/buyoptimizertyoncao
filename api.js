@@ -1162,6 +1162,13 @@ function getPartnerEncryptionKeyring() {
     return keyring;
 }
 
+function hasConfiguredPreviousPartnerEncryptionSecrets() {
+    const previousSecrets = String(process.env[PREVIOUS_SECRETS_ENV] || '')
+        .split(',')
+        .some(secret => secret.trim());
+    return previousSecrets || Boolean(String(process.env[LEGACY_SECRET_ENV] || '').trim());
+}
+
 function getPartnerEncryptionWriteVersion() {
     const version = String(process.env[WRITE_VERSION_ENV] || 'v4').trim().toLowerCase();
     if (!['v2', 'v4'].includes(version)) {
@@ -1415,6 +1422,10 @@ async function migratePartnerEncryptionTable(client, table) {
 
 async function migratePartnerEncryptedData() {
     if (getPartnerEncryptionWriteVersion() !== 'v4') return;
+    // This migration only has work to do during a key rotation. Avoid requiring
+    // the active keyring (and attempting a DB connection) on ordinary startup,
+    // where no previous decryption keys are configured.
+    if (!hasConfiguredPreviousPartnerEncryptionSecrets()) return;
     const keyring = getPartnerEncryptionKeyring();
     if (keyring.length < 2) return;
 
@@ -5989,7 +6000,17 @@ async function getOrdersFromSupabase() {
              FROM public.orders AS legacy_order
              LEFT JOIN public.unified_orders AS unified_order
                ON unified_order.order_code = legacy_order.order_code
-             ORDER BY legacy_order.created_at DESC`
+             ORDER BY CASE legacy_order.status
+                          WHEN 'processing' THEN 0
+                          WHEN 'paid' THEN 1
+                          ELSE 2
+                      END ASC,
+                      CASE WHEN legacy_order.status IN ('processing', 'paid')
+                           THEN legacy_order.created_at END ASC NULLS LAST,
+                      CASE WHEN legacy_order.status IN ('processing', 'paid')
+                           THEN COALESCE(unified_order.order_number, 0) END ASC NULLS LAST,
+                      legacy_order.created_at DESC,
+                      COALESCE(unified_order.order_number, 0) DESC`
         );
         return rows.map(o => ({
             ...serializeOrderIdentifierFields(o),
@@ -16295,12 +16316,18 @@ app.get('/api/admin/dashboard/orders', requireAdminToken, async (req, res) => {
              LEFT JOIN public.telegram_employees AS employee_assignment
                     ON employee_assignment.telegram_id = legacy_order.assigned_employee_telegram_id
              WHERE ${whereClause}
-             ORDER BY CASE
+              ORDER BY CASE
                           WHEN u_order.legacy_status = 'processing' THEN 0
                           WHEN u_order.legacy_status = 'paid' THEN 1
                           WHEN u_order.legacy_status = 'completed' THEN 2
                           ELSE 1
                       END ASC,
+                       CASE WHEN u_order.legacy_status IN ('processing', 'paid')
+                            THEN u_order.created_at END ASC NULLS LAST,
+                       CASE WHEN u_order.legacy_status IN ('processing', 'paid')
+                            THEN COALESCE(u_order.order_number, 0) END ASC NULLS LAST,
+                       CASE WHEN u_order.legacy_status IN ('processing', 'paid')
+                            THEN u_order.order_code END ASC NULLS LAST,
                       u_order.created_at DESC,
                        COALESCE(u_order.order_number, 0) DESC
              LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
@@ -17365,6 +17392,7 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
                 `SELECT account_order.order_code, unified_order.order_number,
                         unified_order.internal_id AS unified_internal_id,
                         account_order.status, account_order.amount, account_order.paid_amount,
+                        account_order.created_at,
                         account_order.assigned_employee, account_order.assigned_employee_telegram_id,
                         account_order.customer_name, account_order.customer_username,
                         account_order.customer_phone
@@ -17393,6 +17421,16 @@ app.post('/api/telegram/order-offer', requireAdminToken, requireTelegramInternal
                 } else if (order.status !== 'paid' || order.assigned_employee || order.assigned_employee_telegram_id != null) {
                     return res.status(409).json({ success: false, error: 'Đơn đã được tiếp nhận hoặc không còn khả dụng.' });
                 } else {
+                    const olderOrder = await findOlderPaidUnassignedOrder(pool, order);
+                    if (olderOrder) {
+                        return res.status(409).json({
+                            success: false,
+                            code: 'ORDER_QUEUE_PRIORITY',
+                            error: olderPaidUnassignedOrderMessage(olderOrder),
+                            olderOrderCode: olderOrder.order_code,
+                            olderOrderNumber: Number(olderOrder.order_number) || null
+                        });
+                    }
                     const active = await pool.query(
                         `SELECT order_code FROM public.orders
                          WHERE assigned_employee_telegram_id = $1 AND status = 'processing'
@@ -17647,6 +17685,47 @@ function createTelegramClaimError(message, statusCode, apiCode) {
     return error;
 }
 
+async function findOlderPaidUnassignedOrder(queryable, order) {
+    if (!order || !order.order_code || !order.created_at) return null;
+    const { rows } = await queryable.query(
+        `SELECT older_order.order_code, unified_order.order_number
+         FROM public.orders AS older_order
+         LEFT JOIN public.unified_orders AS unified_order
+           ON unified_order.order_code = older_order.order_code
+         LEFT JOIN public.unified_orders AS target_unified_order
+           ON target_unified_order.order_code = $2
+         WHERE older_order.status = 'paid'
+           AND COALESCE(older_order.paid_amount, 0) >= COALESCE(older_order.amount, 0)
+           AND NULLIF(BTRIM(older_order.assigned_employee), '') IS NULL
+           AND older_order.assigned_employee_telegram_id IS NULL
+           AND (
+               older_order.created_at < $1::timestamptz
+               OR (
+                   older_order.created_at = $1::timestamptz
+                   AND (
+                       (target_unified_order.order_number IS NOT NULL
+                        AND COALESCE(unified_order.order_number, 0) < target_unified_order.order_number)
+                       OR (target_unified_order.order_number IS NULL
+                           AND older_order.order_code < $2::text)
+                       OR (unified_order.order_number IS NOT DISTINCT FROM target_unified_order.order_number
+                           AND older_order.order_code < $2::text)
+                   )
+               )
+           )
+         ORDER BY older_order.created_at ASC,
+                  unified_order.order_number ASC NULLS FIRST,
+                  older_order.order_code ASC
+         LIMIT 1`,
+        [order.created_at, order.order_code]
+    );
+    return rows[0] || null;
+}
+
+function olderPaidUnassignedOrderMessage(order) {
+    const orderLabel = formatOfficialOrderLabel(order.order_number, order.order_code);
+    return `Còn đơn cũ hơn ${orderLabel} đang chờ. Vui lòng nhận đơn cũ trước.`;
+}
+
 async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = '' }) {
     const normalizedOrderCode = String(orderCode || '').trim();
     const normalizedTelegramId = String(telegramId || '').trim();
@@ -17702,6 +17781,7 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
                     account_order.customer_name, account_order.customer_username,
                     account_order.customer_phone, account_order.remote_tool,
                     account_order.remote_id, account_order.remote_pass,
+                    account_order.created_at,
                     account_order.assigned_employee, account_order.assigned_employee_telegram_id,
                     account_order.employee_claimed_at, account_order.employee_commission_rate_bps,
                     (SELECT unified_order.internal_id FROM public.unified_orders AS unified_order
@@ -17764,6 +17844,16 @@ async function claimTelegramEmployeeOrder({ orderCode, telegramId, startKey = ''
         if (order.assigned_employee || order.assigned_employee_telegram_id != null) {
             throw createTelegramClaimError(
                 'Đơn này đã được một nhân viên khác tiếp nhận.', 409, 'ORDER_ALREADY_ASSIGNED'
+            );
+        }
+
+        claimStage = 'queue-priority-check';
+        const olderOrder = await findOlderPaidUnassignedOrder(client, order);
+        if (olderOrder) {
+            throw createTelegramClaimError(
+                olderPaidUnassignedOrderMessage(olderOrder),
+                409,
+                'ORDER_QUEUE_PRIORITY'
             );
         }
 
@@ -18674,6 +18764,22 @@ app.post('/api/admin/processing-order', requireAdminToken, async (req, res) => {
                 error: 'Đơn chưa được thanh toán đủ nên chưa thể tiếp nhận.',
                 currentStatus: order.status
             });
+        }
+
+        if (String(order.status || '').toLowerCase() === 'paid') {
+            const olderOrder = await findOlderPaidUnassignedOrder(client, order);
+            if (olderOrder) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({
+                    success: false,
+                    code: 'ORDER_QUEUE_PRIORITY',
+                    requestId: req.requestId || null,
+                    retryable: false,
+                    error: olderPaidUnassignedOrderMessage(olderOrder),
+                    olderOrderCode: olderOrder.order_code,
+                    olderOrderNumber: Number(olderOrder.order_number) || null
+                });
+            }
         }
 
         const unifiedIdentity = orderIdentifier.order && orderIdentifier.order.internal_id
